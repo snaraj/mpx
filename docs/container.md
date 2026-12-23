@@ -9,6 +9,17 @@ umask 077
 /usr/bin/python3 -I -B packaging/build.py "$ARCHIVE" "$REVISION"
 ```
 
+On the supported ARM64 builder, run
+`/usr/bin/python3 -IB packaging/verify.py "$ARCHIVE" "$REVISION" source.tar "$SOURCE_SHA256"`
+before any import. Use the checksum from the trusted checkout. The verifier checks
+the Git commit header, source contents, canonical OCI descriptor graph, config,
+entry points, platform, layer bytes, file modes and package owners. It records
+file hashes, versions and any missing package notices beside the archive in a
+private inventory. The installed OS and tools remain trusted inputs. This is
+not an independent audit of the distribution or a license to redistribute.
+The [combined gate](ci.md) invokes verification before its isolated smoke test.
+Use a fresh staging directory per run, including when retrying after a failure.
+
 Use a new archive path. The builder prints the expected manifest reference. Import using the node's authorized local runtime with digest registration. Confirm the reference and manifest digest from the runtime. Never substitute a tag, multi-platform index digest or config ID. The image is platform-specific. Rebuilding on a different distribution version may change the digest.
 
 The default command starts the private workspace at `/var/lib/mpx`. The chart supplies an empty writable volume there. The remainder of the root filesystem is read-only. A trusted operator can use these commands inside the container via the existing private execution path.

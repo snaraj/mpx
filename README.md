@@ -53,6 +53,10 @@ The browser and decoder tests expect the generated demo in `.local/demo` and a m
 
 ## Design and evidence
 
+- [Source and integration checks](docs/ci.md)
+- [Offline OCI build](docs/container.md)
+- [Restricted development deployment](docs/cluster.md)
+- [Workload threat model](docs/threat-model.md)
 - [Architecture and boundaries](docs/architecture.md)
 - [Direct listener reports and product documentation](docs/listening-research.md)
 - [Ownership and publication options](docs/ownership.md)

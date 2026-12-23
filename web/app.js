@@ -10,6 +10,9 @@ const format=t=>[t.mime.slice(6).toUpperCase(),t.audio.bits?t.audio.bits+' BIT':
 const cache=new Map(),artUrls=new Map();
 let items=[],selected,current,saved=[],next=null,layout='grid',view='library',online=false;
 let state={rev:-1,queue:[]},recoverLibrary=false,isLocal=false,busy=false,timer,serial=0,loading=0,changing=false;
+// Commands use the newest observed revision. Only a completed transition can
+// suppress another poll of that revision (detail may be temporarily unavailable).
+let appliedRev=-1,loadedOccurrence,pendingPause=null;
 const remote=()=>state.owner&&state.owner!==id&&!isLocal;
 function notify(msg) {
   clearTimeout(timer); $('notice').hidden=false; $('notice').textContent=msg;
@@ -162,17 +165,27 @@ async function play(){
   try{await audio.play();}catch(e){if(e.name!=='AbortError')notify('Press Play here to enable audio, or check codec support.');}
 }
 async function apply(nextState,force=false){
-  if(nextState.rev<state.rev||(nextState.rev===state.rev&&!force))return;
+  if(nextState.rev<state.rev||(nextState.rev===appliedRev&&!force))return;
   state=nextState;
+  if(pendingPause&&(!state.playing||state.owner!==id||
+      state.track!==pendingPause.track||state.occurrence!==pendingPause.occurrence))pendingPause=null;
   if(isLocal&&!force)return;
-  if(!state.track){updateControls();return;}
-  const t=await track(state.track);
-  if(state.rev!==nextState.rev)return;
-  if(state.owner!==id)audio.pause();
-  if(current?.id!==t.id||current.sha256!==t.sha256||isLocal)await load(t,false);
-  if(state.owner===id&&state.playing){
+  const replace=isLocal||current?.id!==state.track||loadedOccurrence!==state.occurrence;
+  if(replace||state.owner!==id||!state.playing||pendingPause)audio.pause();
+  updateControls();
+  if(state.track&&replace){
+    const tick=loading;
+    const t=await track(state.track);
+    if(state!==nextState||tick!==loading)return;
+    await load(t,false);
+    if(state!==nextState||isLocal)return;
+    loadedOccurrence=state.occurrence;
+  }
+  if(state.track&&state.owner===id&&state.playing&&!pendingPause){
     if(audio.paused)await play();
   }else audio.pause();
+  if(state!==nextState)return;
+  appliedRev=state.rev;
   updateControls();
 }
 async function command(action,params={}) {
@@ -194,10 +207,17 @@ async function start(t) {
   }else await command('select',{track:t.id,here:!remote()});
 }
 async function toggle(){
+  if(remote()&&!online)return notify('Reconnect to control the other player.');
   if(!current)return start(selected);
-  if(isLocal||!online){
+  if(isLocal){
     if(audio.paused)await play();else audio.pause();
-  } else await command((remote()?state.playing:!audio.paused)?'pause':'play');
+  }else if(state.owner===id&&!audio.paused){
+    // Stop buffered sound even if the network fails before the next poll.
+    pendingPause=state;
+    audio.pause();
+    if(online)await command('pause');
+  }else if(!online)notify('Reconnect to resume streaming.');
+  else if(!pendingPause)await command(remote()&&state.playing?'pause':'play');
 }
 function adjacent(step){
   if(state.queue.length&&step===1&&!isLocal)return command('next');
@@ -214,6 +234,8 @@ async function sync(){
     if(!changing) {
       try {await apply(fresh);}
       catch {notify('The active recording is unavailable. Choose another track.');}
+      // Retry with the latest revision after a disconnect or a queue-only race.
+      if(pendingPause&&!changing)await command('pause');
     }
     if(recoverLibrary&&!isLocal) {
       recoverLibrary=false;
@@ -245,6 +267,8 @@ $('download').onclick=async()=>{
   busy=true;$('download').disabled=true;
   try{
     const record=await call('detail',{track:t.id});
+    if(record.id!==t.id||!t.sha256||record.sha256!==t.sha256)
+      throw Error('Recording changed. Refresh the library before downloading.');
     await save(record,p=>$('download').querySelector('span').textContent=p+'%');
     saved=await savedItems();notify('Saved and verified on this device');
   }catch(e){notify(e.message||'Could not save this copy.');}

@@ -1,5 +1,6 @@
 """Build small display derivatives from the index. Never write beside a source file."""
 from pathlib import Path
+import os
 import shutil
 import subprocess
 import tempfile
@@ -36,7 +37,8 @@ def render(tool, data, mime):
         else:
             return None
         result = subprocess.run(cmd,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-                                stdin=subprocess.DEVNULL,timeout=8,check=False)
+                                stdin=subprocess.DEVNULL,timeout=8,check=False,
+                                env={'PATH':os.environ['PATH'],'HOME':tmp,'TMPDIR':tmp,'LC_ALL':'C'})
         if result.returncode or not preview.is_file() or preview.stat().st_size > MAX_BYTES:
             return None
         raw = preview.read_bytes()

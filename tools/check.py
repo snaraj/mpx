@@ -1,0 +1,133 @@
+"""Offline checks for a trusted local MPX checkout."""
+
+import argparse
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# Explicit public inputs. Never walk the repository, export Git state or copy
+# private runtime data into the scan. Update this list when adding source.
+PUBLIC = {
+    "": ("Makefile", "README.md", ".gitignore"),
+    "docs": ("architecture.md", "ci.md", "listening-research.md",
+             "ownership.md", "transfer.md", "verification.md", "cluster.md", "container.md", "threat-model.md"),
+    "mpx": ("__init__.py", "__main__.py", "catalog.py", "probe.py",
+            "service.py", "sleeves.py", "runtime.py"),
+    "tests": ("__init__.py", "player.cjs", "test_probe.py", "test_server.py",
+              "test_transfer.py", "test_runtime.py", "test_image.py", "recovery.cjs"),
+    "tools": ("bench.py", "check.py", "delivery.sh", "client.cjs", "demo.py", "play",
+              "transfer.py", "verify_audio.py"),
+    "packaging": ("build.py", "verify.py", "smoke.sh"),
+    "deploy": ("namespace.yaml", "verify.sh"),
+    "deploy/mpx": ("values.schema.json", "Chart.yaml", "values.yaml"),
+    "deploy/mpx/templates": ("_helpers.tpl", "deployment.yaml", "networkpolicy.yaml"),
+    "web": ("app.js", "index.html", "local.js", "style.css"),
+}
+
+
+def snapshot(dest):
+    paths = []
+    for folder, names in PUBLIC.items():
+        source = ROOT / folder
+        if not stat.S_ISDIR(source.lstat().st_mode):
+            raise SystemExit(f"Expected a real source directory: {folder}")
+        # A new test or module must never silently disappear from the gate.
+        if folder:
+            for entry in source.iterdir():
+                if (entry.name not in names and not entry.name.startswith(".")
+                        and entry.suffix in {".py", ".js", ".mjs", ".cjs", ".sh"}):
+                    raise SystemExit(f"Review new source in {folder}/ and update PUBLIC")
+        (dest / folder).mkdir(exist_ok=True)
+        for name in names:
+            rel = Path(folder) / name
+            path = ROOT / rel
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise SystemExit(f"Refusing linked or non-regular input: {rel}")
+            data = path.read_bytes()
+            if path.suffix == ".md" and not data.decode("utf-8").strip():
+                raise SystemExit(f"Empty required document: {rel}")
+            (dest / rel).write_bytes(data)
+            paths.append(rel)
+    return paths
+
+
+def run_gate(work, env):
+    paths = snapshot(work)
+    if (ROOT / ".git").exists():
+        files = subprocess.check_output(["git", "ls-files", "--cached", "-z"],
+                                        cwd=ROOT, env=env)
+        if set(files.rstrip(b"\0").split(b"\0")) != {os.fsencode(path) for path in paths}:
+            sys.exit("Tracked files differ from the public manifest. Review coverage before continuing.")
+    print(f"Gitleaks: {len(paths)} public files", flush=True)
+    subprocess.run(["gitleaks", "dir", "--redact=100", "--no-banner",
+                    "--no-color", "--ignore-gitleaks-allow", "."],
+                   cwd=work, env=env, check=True)
+
+    for rel in paths:
+        if rel.suffix == ".py":
+            compile((work / rel).read_bytes(), str(rel), "exec", dont_inherit=True)
+        elif rel.suffix in {".js", ".mjs", ".cjs"}:
+            mode = "commonjs" if rel.suffix == ".cjs" else "module"
+            print(f"Checking {rel}", flush=True)
+            subprocess.run(["node", "--check", f"--input-type={mode}"],
+                           input=(work / rel).read_bytes(), cwd=work, env=env, check=True)
+    subprocess.run(["shellcheck", "--norc", "tools/play", "deploy/verify.sh", "tools/delivery.sh", "packaging/smoke.sh"], cwd=work, env=env, check=True)
+    subprocess.run([sys.executable, "-B", "-m", "unittest", "discover",
+                    "-s", "tests", "-t", ".", "-v"], cwd=work, env=env, check=True)
+
+
+def integration(work, env):
+    demo = ROOT / ".local" / "demo"
+    if (demo.parent.is_symlink() or demo.is_symlink() or not demo.is_dir()
+            or not any(demo.iterdir())):
+        raise SystemExit("Expected the existing synthetic demo in .local/demo")
+    for exe in ("ffmpeg", "ffprobe"):
+        if not shutil.which(exe):
+            raise SystemExit(f"Missing local prerequisite: {exe}")
+    # The player reads its reference FLAC relative to cwd and writes screenshots
+    # there. Both stdio servers must share the disposable index and queue.
+    local = work / ".local"
+    local.mkdir()
+    (local / "demo").symlink_to(demo, target_is_directory=True)
+    server = [sys.executable, "-B", "-m", "mpx", "--db", str(local / "test.sqlite")]
+    subprocess.run([*server, "scan", demo], cwd=ROOT, env=env, check=True)
+    subprocess.run(["node", ROOT / "tests/player.cjs", *server, "serve"],
+                   cwd=work, env=env, check=True, timeout=120)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--integration", action="store_true")
+    args = parser.parse_args()
+    if sys.version_info < (3, 12):
+        raise SystemExit("Python 3.12+ required")
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix="mpx-check-") as tmp:
+        work = Path(tmp).resolve()
+        env = dict(PATH=os.environ["PATH"], HOME=str(work), PYTHONNOUSERSITE="1",
+                   PYTHONDONTWRITEBYTECODE="1", TZ="UTC")
+        if args.integration:
+            for key in ("HOME", "NODE_PATH", "PLAYWRIGHT_BROWSERS_PATH", "XDG_CACHE_HOME"):
+                if key in os.environ:
+                    env[key] = os.environ[key]
+            integration(work, env)
+        else:
+            run_gate(work, env)
+    print("MPX player integration passed" if args.integration else "MPX local checks passed")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as exc:
+        sys.exit(f"{Path(exc.cmd[0]).name} failed (exit {exc.returncode})")
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
+        sys.exit(f"Check failed: {exc}")

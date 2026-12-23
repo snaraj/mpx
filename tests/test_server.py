@@ -3,6 +3,7 @@ import errno
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import random
 from tempfile import TemporaryDirectory
@@ -116,6 +117,42 @@ class ServerTests(TestCase):
         with self.assertRaises(OSError):
             catalog.scan(self.db,self.root/'unmounted')
         self.assertEqual(catalog.lookup(self.db)['items'],[self.a,self.b])
+        self.assertEqual(catalog.scan(self.db, self.root)['indexed'], 2)
+
+    def test_unstable_or_unreadable_second_copy_rolls_back_index_and_search(self):
+        def rows():
+            return self.db.execute('SELECT * FROM copies ORDER BY seq').fetchall()
+
+        before = rows()
+        write_wav(self.one, 3200)
+        probe = catalog.metadata.probe
+        for fault in ('rewrite', 'replace', 'unsupported'):
+            with self.subTest(fault=fault):
+                write_wav(self.two, 3300)
+
+                def inspect(stream, suffix):
+                    info = probe(stream, suffix)
+                    if os.path.samestat(os.fstat(stream.fileno()), self.one.stat()):
+                        info['tags']['title'] = ['Transient']
+                        return info
+                    self.assertEqual(len(catalog.lookup(self.db, 'transient')['items']), 1)
+                    if fault == 'unsupported':
+                        raise catalog.metadata.UnsupportedAudio('cannot inspect')
+                    if fault == 'replace':
+                        replacement = self.root / 'replacement'
+                        write_wav(replacement, 4000)
+                        replacement.replace(self.two)
+                    else:
+                        write_wav(self.two, 4000)
+                    return info
+
+                with mock.patch.object(catalog.metadata, 'probe', inspect):
+                    with self.assertRaises(OSError):
+                        catalog.scan(self.db, self.root)
+                self.assertFalse(self.db.in_transaction)
+                self.assertEqual(rows(), before)
+                self.assertEqual(catalog.lookup(self.db, 'café')['items'], [self.a, self.b])
+                self.assertEqual(catalog.lookup(self.db, 'transient')['items'], [])
         self.assertEqual(catalog.scan(self.db, self.root)['indexed'], 2)
 
     def test_disconnected_mount_or_empty_scan_preserves_catalog(self):

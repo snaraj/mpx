@@ -62,21 +62,45 @@ and other admission changes before use. NetworkPolicy does not restrict
 Kubernetes API access to exec.
 
 Use only the existing trusted host and its authorized `kubectl exec -i` path.
-Each connection launches a separate `mpx serve` process inside the pod.
+Each connection launches a separate `mpx.runtime serve` process inside the pod.
 Use stdin without a TTY so newline-delimited JSON stays intact. The Deployment's
 main process remains independent of the connection. Anyone with exec access
 can run other commands in the container and access the workspace. Keep that
 permission limited to trusted operators.
 
 For example, after staging and indexing a sample, the following is the transport
-command for release `trial`. Supply the existing namespace and the absolute
-in-container path to the scanned database under `/var/lib/mpx` on the trusted
-host. The CLI's default relative database path is on the read-only filesystem.
+command for release `trial`. Supply the existing namespace. Readiness, scan and
+serve must use the same runtime entry point, with `catalog.sqlite` and
+`transport.sqlite` under `/var/lib/mpx`.
 
 ```sh
 kubectl -n "$NAMESPACE" exec -i deployment/trial-mpx -c mpx -- \
-  /usr/bin/python3 -m mpx --db "$MPX_DB" serve
+  /usr/bin/python3 -m mpx.runtime serve
 ```
+
+## Restricted development procedure
+
+1. Confirm a dedicated namespace, authority to run the disposable application,
+   matching architecture, and no existing conflicting objects or injected
+   sidecars. Check the restricted labels in `deploy/namespace.yaml` with strict
+   server-side dry run before applying. Avoid adopting another namespace.
+2. Verify the private image and check the digest with the local runtime.
+   Register that digest in the node runtime without a registry pull.
+   Render `helm template trial deploy/mpx --namespace mpx --set-string "image=$IMAGE"`.
+   Run strict server-side dry runs in the target namespace for each object.
+   Compare admitted fields against the chart. Stop on rejection or unexpected
+   changes. Do not loosen admission, network or credential boundaries.
+3. Apply the deny-all policy first. Inspect its selector and rules before
+   applying the Deployment. Verify rollout, live pod security fields,
+   image identity, token absence and readiness. A policy object alone
+   cannot prove data-plane enforcement.
+4. Use the [container commands](container.md) to stage a small generated
+   sample, scan it and serve the browser tests via the trusted pipe. Confirm
+   that a repeat copy transfers no media. Keep original recordings elsewhere.
+5. For an approved rollback, render and validate the preceding reviewed
+   digest and chart, repeat the same order and re-stage the sample. For an
+   initial failed rollout leave the workload stopped and the policy intact.
+   Pod recreation removes all disposable test state.
 
 ## Offline verification
 
@@ -91,7 +115,7 @@ resources and rejects missing, malformed, tagged and unrecognized inputs.
 For strict Kubernetes schema validation, set `KUBECONFORM_SCHEMA_DIR` to the
 absolute local path of the target version's standalone-strict JSON schemas
 and rerun with kubeconform installed. Without a configured directory the
-script reports a skip. A configured directory with missing schemas fails.
+script reports a skip for development. `make delivery` requires all schemas. A configured directory with missing schemas fails.
 No registry, schema download or cluster connection is required.
 
 These checks exercise chart rendering only. They do not establish node image

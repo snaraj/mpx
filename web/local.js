@@ -21,6 +21,10 @@ export const savedItems=()=>read('catalog');
 export const localAudio=id=>read('audio',id);
 export const localCover=hash=>read('covers',hash);
 export const audioUrl=item=>'/audio/'+item.id+'/'+item.sha256+'/'+item.size;
+async function sha256(blob) {
+  const digest=await crypto.subtle.digest('SHA-256',await blob.arrayBuffer());
+  return Array.from(new Uint8Array(digest),n=>n.toString(16).padStart(2,'0')).join('');
+}
 export async function save(item,progress) {
   const chunks=[];
   for(let start=0;start<item.size;) {
@@ -34,21 +38,20 @@ export async function save(item,progress) {
     progress(Math.floor(start/item.size*100));
   }
   const audio=new Blob(chunks,{type:item.mime});
-  const bytes=await crypto.subtle.digest('SHA-256',await audio.arrayBuffer());
-  const hex=Array.from(new Uint8Array(bytes),n=>n.toString(16).padStart(2,'0')).join('');
-  if(hex!==item.sha256) throw Error('File changed. Download cancelled.');
+  if(await sha256(audio)!==item.sha256) throw Error('File changed. Download cancelled.');
   let cover;
   if(item.cover) {
     const res=await fetch('/art/'+item.cover);
     if(!res.ok) throw Error('Artwork unavailable. Try again.');
     cover=await res.blob();
+    if(await sha256(cover)!==item.cover) throw Error('Artwork changed. Download cancelled.');
   }
   const tx=(await db).transaction(['audio','covers','catalog'],'readwrite');
   // A replaced file at the same path is a new version. Retain every prior device edit.
   const id=item.id+':'+item.sha256;
   tx.objectStore('audio').add(audio,id);
   if(cover) tx.objectStore('covers').put(cover,item.cover);
-  tx.objectStore('catalog').add({...item,sourceId:item.id,id,originalTitle:item.title});
+  tx.objectStore('catalog').add({...item,sourceId:item.id,id,originalTitle:item.title,editRevision:0});
   await complete(tx);
 }
 function complete(tx) {
@@ -99,8 +102,21 @@ export async function rename(item,title) {
   const copy=await localAudio(item.id);
   if(!copy) throw Error('Save a copy on this device first.');
   const edited=item.mime==='audio/flac'?titleBlob(await copy.arrayBuffer(),title):copy;
+  // Blob conversion is async. Compare the editor snapshot only after acquiring
+  // the write transaction, so another tab cannot commit between check and put.
   const tx=(await db).transaction(['audio','catalog'],'readwrite');
-  tx.objectStore('audio').put(edited,item.id);
-  tx.objectStore('catalog').put({...item,title,tags:{...item.tags,title:[title]}});
-  return complete(tx);
+  const catalog=tx.objectStore('catalog'), request=catalog.get(item.id);
+  let conflict=false;
+  request.onsuccess=()=>{
+    const stored=request.result;
+    // Copies saved before revision tracking start at zero.
+    if(!stored||(stored.editRevision??0)!==(item.editRevision??0)){
+      conflict=true;
+      return;
+    }
+    tx.objectStore('audio').put(edited,item.id);
+    catalog.put({...stored,title,tags:{...stored.tags,title:[title]},editRevision:(stored.editRevision??0)+1});
+  };
+  await complete(tx);
+  if(conflict)throw Error('This copy changed in another window. Reopen Saved to review the latest title.');
 }

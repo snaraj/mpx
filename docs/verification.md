@@ -2,6 +2,15 @@
 
 Measured 23 December 2026 with generated music. The source library on the Windows computer was unavailable during these runs. No personal recordings, playlists or images were used.
 
+## Review regressions
+
+The revised local gate passed 79 tests. Its browser run verified immediate
+pause on ownership loss, recovery at the same revision, a disconnected pause
+racing a queue edit, repeated track starts, stale edit rejection, a replaced
+source and a wrong but valid cover. The last case left all three offline stores
+empty. The original measurements below describe the earlier synthetic
+prototype. The private PR records delivery results for each reviewed commit.
+
 ## Evidence by workflow
 
 | Check | Observation |

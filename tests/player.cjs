@@ -1,19 +1,28 @@
 // Integration against the real byte-range bridge. Always use the synthetic test DB.
 const {chromium}=require('playwright');
-const {Bridge,attach,origin,byteRange}=require('../tools/client.cjs');
+const {Bridge,attach,origin,byteRange,childEnv}=require('../tools/client.cjs');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const {performance}=require('node:perf_hooks');
 const {execFileSync}=require('node:child_process');
 const {createHash}=require('node:crypto');
+const {transportRecovery,staleRename,changedDownload,mismatchedCover}=require('./recovery.cjs');
 async function exercise() {
+  process.env.MPX_ISOLATION_SENTINEL='synthetic';
+  const probe=new Bridge([process.execPath,'-e',
+    "process.stdin.once('data',()=>console.log(JSON.stringify({isolated: !('MPX_ISOLATION_SENTINEL' in process.env)})))"]);
+  try {
+    assert.deepEqual(await probe.call({}),{isolated:true});
+    assert.equal(probe.child?.stderr ?? null,null);
+    assert.equal(childEnv().MPX_ISOLATION_SENTINEL,undefined);
+  } finally {probe.close();delete process.env.MPX_ISOLATION_SENTINEL;}
   assert.deepEqual(byteRange('bytes=-20',100),[80,99]);
   assert.deepEqual(byteRange('bytes=30-40',100),[30,40]);
   assert.equal(byteRange('bytes=40-30',100),null);
   const args=process.argv.slice(2);
   const bridge=new Bridge(args.length?args:undefined);
   const second=process.env.MPX_ONE_PIPE==='1'?bridge:new Bridge(args.length?args:undefined);
-  const browser=await chromium.launch({headless:true,chromiumSandbox:true,args:['--autoplay-policy=no-user-gesture-required','--host-resolver-rules=MAP * ~NOTFOUND']});
+  const browser=await chromium.launch({env:childEnv(),headless:true,chromiumSandbox:true,args:['--autoplay-policy=no-user-gesture-required','--host-resolver-rules=MAP * ~NOTFOUND']});
   const errors=[];
   let fault=false;
   const ctx=await browser.newContext({viewport:{width:1380,height:920},serviceWorkers:'block'});
@@ -43,7 +52,7 @@ async function exercise() {
     console.log('releases:',count);
     assert.equal(count,6);
     console.log('art loaded:',await p.locator('.tile img').count());
-    await p.screenshot({path:'.local/desktop.png'});
+    if(!process.env.MPX_NO_SCREENSHOTS)await p.screenshot({path:'.local/desktop.png'});
     await p.locator('#list').click();
     assert.equal(await p.locator('#collection .track').count(),8);
     await p.locator('#grid').click();
@@ -80,6 +89,9 @@ async function exercise() {
     await q.locator('#next').click();
     await p.waitForFunction(()=>document.querySelector('#song').textContent==='Low Sun Choir' && document.querySelector('audio').currentTime>0);
     console.log('remote pause, resume, queue and next passed');
+    fault=true;
+    await transportRecovery(p,q,bridge);
+    fault=false;
     await other.close();if(second!==bridge)second.close();
     await p.locator('#toggle').click();
     await p.waitForFunction(()=>document.querySelector('audio').paused);
@@ -95,20 +107,29 @@ async function exercise() {
     assert.equal(await p.evaluate(async()=>(await (await import('/local.js')).savedItems()).length),0);
     bridge.call=originalCall;fault=false;
     console.log('interrupted download left no partial track');
+    await mismatchedCover(p,bridge);
     start=now();
     await p.locator('#download').click();
     await p.waitForFunction(()=>document.getElementById('download').innerText==='Saved');
     metrics.download=now()-start;
+    await changedDownload(p,bridge);
     bridge.offline=true;
     bridge.art.clear();
     bridge.artBytes=0;
     await p.reload();
     await p.waitForSelector('.tile');
     await p.waitForFunction(()=>document.querySelector('.tile img')?.naturalWidth>0);
+    const stale=await ctx.newPage();listen(stale);
+    await stale.goto(origin);
+    await stale.waitForSelector('.tile');
+    await stale.locator('#download').click();
+    await stale.locator('dialog input').fill('Stale edit');
     await p.locator('#download').click();
     await p.locator('dialog input').fill('Changed offline');
     await p.locator('dialog button.action').click();
     await p.waitForFunction(()=>document.querySelector('#tracks').textContent.includes('Changed offline'));
+    await staleRename(stale);
+    await stale.close();
     await p.reload();
     await p.waitForFunction(()=>document.querySelector('#tracks').textContent.includes('Changed offline'));
     await p.locator('#play').click();
@@ -172,7 +193,7 @@ async function exercise() {
     await p.setViewportSize({width:390,height:844});
     await p.waitForFunction(()=>document.getElementById('notice').hidden);
     await p.evaluate(()=>Promise.all([...document.images].map(i=>{i.loading='eager';return i.decode();})));
-    await p.screenshot({path:'.local/mobile.png'});
+    if(!process.env.MPX_NO_SCREENSHOTS)await p.screenshot({path:'.local/mobile.png'});
     assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     // Simulate a new source version at the first path using the second fixture's
     // bytes. Both versions go through production digest checks and IDB commits.

@@ -8,6 +8,10 @@ const origin = 'https://mpx.invalid';
 const files = {'/':'index.html','/style.css':'style.css','/app.js':'app.js','/local.js':'local.js'};
 const mime = {css:'text/css',js:'text/javascript',html:'text/html'};
 const policy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+function childEnv() {
+  const keys = ['PATH','HOME','TMPDIR','LANG','LC_ALL','TZ','DISPLAY','XDG_RUNTIME_DIR','WAYLAND_DISPLAY'];
+  return Object.fromEntries(keys.filter(key=>key in process.env).map(key=>[key,process.env[key]]));
+}
 class Bridge {
   constructor(command=['python3','-m','mpx','serve']) {
     this.command = command;
@@ -20,7 +24,7 @@ class Bridge {
     this.artBytes = 0;
   }
   connect() {
-    const proc = spawn(this.command[0], this.command.slice(1), {cwd:root,stdio:['pipe','pipe','inherit']});
+    const proc = spawn(this.command[0], this.command.slice(1), {cwd:root,env:childEnv(),stdio:['pipe','pipe','ignore']});
     this.child = proc;
     const failed = () => {
       if(this.child !== proc) return;
@@ -128,7 +132,7 @@ async function attach(context,bridge) {
     } catch {return send(503);}
   });
 }
-module.exports={Bridge,attach,origin,byteRange};
+module.exports={Bridge,attach,origin,byteRange,childEnv};
 if(require.main===module) {
   (async()=>{
     const {chromium}=require('playwright');
@@ -138,7 +142,7 @@ if(require.main===module) {
     if(!/^[a-z0-9][a-z0-9-]{0,32}$/.test(name))throw Error('Invalid profile');
     const profile=path.join(root,'.local','profiles',name);
     const ctx=await chromium.launchPersistentContext(profile,{
-      headless:false, chromiumSandbox:true, viewport:null,serviceWorkers:'block',
+      env:childEnv(),headless:false, chromiumSandbox:true, viewport:null,serviceWorkers:'block',
       args:['--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND','--disable-sync','--no-first-run','--app=about:blank'],
     });
     await attach(ctx,bridge);

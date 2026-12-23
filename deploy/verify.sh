@@ -33,6 +33,10 @@ printf '%s\n' "$manifest" | yq eval -o=json '.' - | jq -se --arg image "$image" 
     ($pod.containers | length) == 1 and
     $c.image == $image and $c.imagePullPolicy == "Never" and
     $c.workingDir == "/app" and $c.command == $cmd and
+    ($c | has("envFrom") or has("lifecycle") or has("startupProbe") or has("livenessProbe") | not) and
+    ($pod | has("imagePullSecrets") or has("serviceAccountName") or has("ephemeralContainers") | not) and
+    $c.env == [{name:"PYTHONDONTWRITEBYTECODE",value:"1"},{name:"PYTHONUNBUFFERED",value:"1"},
+      {name:"TMPDIR",value:"/tmp"},{name:"HOME",value:"/tmp"}] and
     $c.readinessProbe.exec.command == ($cmd + ["check"]) and
     ([$c.ports,$c.args,$c.stdin,$c.tty] | any | not) and
     $c.securityContext == {allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,
@@ -67,8 +71,11 @@ echo "PASS: missing, unpinned and malformed images and unsupported overrides rej
 
 if [[ -n ${KUBECONFORM_SCHEMA_DIR:-} ]]; then
   schemas=$(cd "$KUBECONFORM_SCHEMA_DIR" && pwd -P)
-  printf '%s\n' "$manifest" | kubeconform -strict -summary \
+  { cat namespace.yaml; printf '\n---\n%s\n' "$manifest"; } | kubeconform -strict -summary \
     -schema-location "$schemas/{{.ResourceKind}}{{.KindSuffix}}.json"
+elif [[ ${MPX_REQUIRE_SCHEMA:-0} == 1 ]]; then
+  echo "Missing required schema directory" >&2
+  exit 1
 else
   echo "SKIP: set KUBECONFORM_SCHEMA_DIR to a local standalone-strict schema directory" >&2
 fi

@@ -1,6 +1,7 @@
 """Black-box transfer tests. All media and both endpoints are temporary."""
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,9 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
+
+from tools import transfer
 
 
 TOOL = Path(__file__).resolve().parents[1] / "tools" / "transfer.py"
@@ -179,6 +183,103 @@ class TransferTests(unittest.TestCase):
         self.reject(request + data + frame("stop"))
         self.reject(request + b"X" * len(data) + frame("commit"))
         self.reject(header(["private.wav"], b"MZabc") + b"MZabc" + frame("commit"))
+
+    def test_budget_refuses_before_request_and_counts_existing_bytes_on_retry(self):
+        for size in (384 * 1024**2 + 1, 2**62):
+            result = subprocess.run(self.peer, input=frame([["large.wav"], size, "0"*64]),
+                                    capture_output=True, timeout=8)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", b""))
+        self.assertFalse(list(self.dest.iterdir()))
+        self.peer += ["--capacity-mib", "129"]
+        data = b"a" * (600 * 1024)
+        fixture(self.source / "first.wav", data)
+        fixture(self.source / "second.wav", data)
+        self.assertEqual(self.invoke(copy=True, rc=1)["copied"], 1)
+        self.assertEqual(self.invoke(copy=True, rc=1)["skipped"], 1)
+        self.assertEqual([p.name for p in self.dest.iterdir()], ["first.wav"])
+        self.assertEqual((self.dest / "first.wav").read_bytes(), data)
+
+    def test_free_space_loss_during_staging_discards_partial_file(self):
+        data = b"a" * (transfer.BLOCK + 1)
+        out = io.BytesIO()
+        with transfer.root_dir(str(self.dest)) as root:
+            full = mock.Mock(f_bavail=128, f_frsize=1024**2)
+            normal = os.fstatvfs(root)
+            with mock.patch.object(os, "fstatvfs", side_effect=[normal, normal, normal, full]):
+                with self.assertRaises(transfer.Invalid):
+                    transfer.receive(root, io.BytesIO(header(["a.wav"], data) + data), out)
+        self.assertEqual(out.getvalue(), frame("send"))
+        self.assertFalse(list(self.dest.iterdir()))
+
+    def test_receiver_timeout_removes_partial_stage(self):
+        with subprocess.Popen([*self.peer, "--idle-seconds", "1"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            proc.stdin.write(header(["song.wav"], b"partial") + b"p")
+            proc.stdin.flush()
+            self.assertEqual(proc.stdout.readline(), frame("send"))
+            self.assertEqual(proc.wait(timeout=5), 1)
+            self.assertEqual(proc.stderr.read(), b"")
+        self.assertFalse(list(self.dest.iterdir()))
+
+    def test_sender_timeout_on_stalled_reply_and_blocked_body(self):
+        fixture(self.source / "track.wav", b"x" * (2 * 1024**2))
+        for reply in ("", '"send"'):
+            with self.subTest(reply=reply):
+                self.peer = [sys.executable, "-B", "-c", """
+import sys, time
+sys.stdin.buffer.readline()
+if sys.argv[1]:
+    print(sys.argv[1], flush=True)
+time.sleep(15)
+""", reply]
+                self.assertEqual(self.invoke("--idle-seconds", "1", copy=True, rc=1)["errors"], 1)
+
+    def test_transport_receives_home_and_path_without_parent_marker(self):
+        self.peer = [sys.executable, "-B", "-c", """
+import os, sys
+assert os.environ['HOME'] == sys.argv[1] and os.environ['PATH'] == sys.argv[2]
+assert 'MPX_TEST_MARKER' not in os.environ
+assert sys.stdin.buffer.readline().strip() == b'"done"'
+print('"done"', flush=True)
+""", str(self.base), os.environ["PATH"]]
+        with mock.patch.dict(os.environ, HOME=str(self.base), MPX_TEST_MARKER="just-a-test"):
+            self.assertEqual(self.invoke(copy=True)["errors"], 0)
+
+    def test_directory_sync_failure_after_link_is_unacknowledged_and_retryable(self):
+        data = b"complete"
+        target = self.dest / "track.wav"
+        fixture(self.source / target.name, data)
+        out = io.BytesIO()
+        request = header([target.name], data) + data + frame("commit") + frame("done")
+        real_sync = os.fsync
+        with transfer.root_dir(str(self.dest)) as root:
+            def fail_sync(fd):
+                if fd == root or os.path.samestat(os.fstat(fd), os.fstat(root)):
+                    self.assertTrue(target.exists())
+                    raise OSError("directory sync failed")
+                real_sync(fd)
+            with mock.patch.object(os, "fsync", side_effect=fail_sync):
+                with self.assertRaises(OSError):
+                    transfer.receive(root, io.BytesIO(request), out)
+        self.assertEqual(out.getvalue(), frame("send"))
+        self.assertEqual(target.read_bytes(), data)
+        self.assertEqual(self.invoke(copy=True)["skipped"], 1)
+
+    def test_interrupted_staging_cleanup_recovers_only_matching_alias(self):
+        fixture(self.source / "track.wav")
+        target = fixture(self.dest / "track.wav")
+        target.chmod(0o600)
+        alias = self.dest / (".mpx-" + "a"*32)
+        os.link(target, alias)
+        orphan = fixture(self.dest / (".mpx-" + "b"*32), b"unfinished")
+        fixture(self.source / "track.wav", b"different")
+        self.assertEqual(self.invoke(copy=True, rc=1)["conflicts"], 1)
+        self.assertTrue(alias.exists())
+        fixture(self.source / "track.wav")
+        self.assertEqual(self.invoke(copy=True)["skipped"], 1)
+        self.assertFalse(alias.exists())
+        self.assertEqual(target.read_bytes(), b"synthetic")
+        self.assertEqual(orphan.read_bytes(), b"unfinished")
 
     def test_no_clobber_if_peer_creates_target_during_copy(self):
         with subprocess.Popen(self.peer, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

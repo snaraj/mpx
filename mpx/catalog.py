@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -79,7 +80,7 @@ def open_source(root, rel):
         stream = os.fdopen(os.open(parts[-1], flags, dir_fd=fd), 'rb')
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             stream.close()
-            raise ValueError('unexpected media type')
+            raise OSError('unexpected media type')
         return stream
     finally:
         os.close(fd)
@@ -117,18 +118,29 @@ def number(v):
     return int(m.group()) if m else 0
 
 
+@contextmanager
+def snapshot(root, path, expected):
+    """Even a failed probe must distinguish unstable input from unsupported media."""
+    with open_source(root, path.relative_to(root).as_posix()) as stream:
+        if signature(os.fstat(stream.fileno())) != expected:
+            raise OSError('source changed before inspection')
+        try:
+            yield stream
+        finally:
+            # The descriptor can still refer to the old file after a path replacement.
+            if (signature(os.fstat(stream.fileno())) != expected
+                    or signature(path.lstat()) != expected):
+                raise OSError('source changed during inspection')
+
+
 def read_copy(db, root, path, sig, folder_sig, side_art, old):
     suffix = path.suffix.lower()
     rel = path.relative_to(root).as_posix()
-    with open_source(root, rel) as f:
-        if signature(os.fstat(f.fileno())) != sig:
-            raise ValueError('source changed')
+    with snapshot(root, path, sig) as f:
         info = metadata.probe(f, suffix)
         f.seek(0)
         digest = hashlib.file_digest(f, 'sha256').hexdigest()
         st = os.fstat(f.fileno())
-        if signature(st) != sig:
-            raise ValueError('source changed')
     tags = info.pop('tags')
     art = put_art(db, info.pop('art', None)) or side_art
     artist = text(tags, 'artist', 'performer', 'album_artist', 'albumartist', default='Unknown artist')
@@ -192,26 +204,31 @@ def scan(db, source):
                 if name not in covers:
                     continue
                 art_path = directory/covers[name]
-                if not stat.S_ISREG(art_path.lstat().st_mode):
+                art_stat = art_path.lstat()
+                if not stat.S_ISREG(art_stat.st_mode):
                     continue
-                with open_source(root, art_path.relative_to(root).as_posix()) as f:
-                    folder_sig = signature(os.fstat(f.fileno()))
+                folder_sig = signature(art_stat)
+                with snapshot(root, art_path, folder_sig) as f:
                     side = put_art(db, f.read(MAX_ART + 1))
                 if side:
                     break
             for path in files:
                 st = path.lstat()
-                if not stat.S_ISREG(st.st_mode):
-                    continue
-                sig = signature(st)
                 rel = path.relative_to(root).as_posix()
                 old = db.execute('SELECT id,seq,sig,folder_sig,present FROM copies WHERE path=?',(rel,)).fetchone()
+                if not stat.S_ISREG(st.st_mode):
+                    if old:
+                        raise OSError('cataloged source is no longer a regular file')
+                    continue
+                sig = signature(st)
                 if old and old['sig'] == sig and old['folder_sig'] == folder_sig and old['present']:
                     stats['unchanged'] += 1
                 else:
                     try:
                         read_copy(db, root, path, sig, folder_sig, side, old)
-                    except (ValueError, EOFError, OverflowError):
+                    except (ValueError, EOFError, OverflowError) as error:
+                        if old:
+                            raise OSError('cannot inspect cataloged source') from error
                         stats['skipped'] += 1
                         continue
                     stats['indexed'] += 1
