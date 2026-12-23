@@ -19,7 +19,7 @@ from typing import BinaryIO
 
 
 class UnsupportedAudio(ValueError):
-    """Unknown, malformed, unavailable or over-budget audio input."""
+    """Unknown, malformed or over-budget audio input, or a missing decoder."""
 
 
 _ART_LIMIT = 8 * 1024 * 1024
@@ -477,7 +477,7 @@ def _attached_cover(file, args, streams, meta):
                    "-c:v", "copy", "-f", "image2pipe", "pipe:1"]
         try:
             image = _run(file, "ffmpeg", command, _ART_LIMIT, meta.deadline)
-        except (UnsupportedAudio, OSError):
+        except UnsupportedAudio:
             return  # A missing extractor or oversized image needn't lose the track.
         if _image_type(image) == mime:
             meta.art = image
@@ -531,6 +531,7 @@ def probe(file: BinaryIO, suffix: str) -> dict:
     Duration is in seconds (0.0 if unknown). Art is encoded image data, never
     decoded pixels. Tag values are kept in source order as exposed by the format
     reader; ffprobe itself may coalesce duplicate fields in fallback formats.
+    Propagate OS errors so the scanner can roll back a failed storage read.
     """
     try:
         st = os.fstat(file.fileno())
@@ -555,6 +556,6 @@ def probe(file: BinaryIO, suffix: str) -> dict:
             file.seek(position)
     except UnsupportedAudio:
         raise
-    except (OSError, ValueError, OverflowError, TypeError, KeyError, AttributeError,
+    except (ValueError, OverflowError, TypeError, KeyError, AttributeError,
             RecursionError, struct.error, subprocess.SubprocessError):
         raise UnsupportedAudio("Cannot read audio metadata") from None

@@ -12,7 +12,7 @@ ROOM_SCHEMA = """
 CREATE TABLE IF NOT EXISTS transport(
  slot INTEGER PRIMARY KEY CHECK(slot=1), rev INTEGER NOT NULL, state TEXT NOT NULL
 );
-INSERT OR IGNORE INTO transport VALUES(1,0,'{"track":null,"playing":false,"queue":[],"owner":null}');
+INSERT OR IGNORE INTO transport VALUES(1,0,'{"track":null,"playing":false,"queue":[],"owner":null,"occurrence":0}');
 """
 LEASE_SECONDS = 15
 HEARTBEAT_SECONDS = 3
@@ -26,12 +26,18 @@ def room(path):
     return channel
 
 
+def _decode_room(data):
+    payload = json.loads(data)
+    payload.setdefault('occurrence', 0)  # Rooms saved before occurrence tracking.
+    return payload
+
+
 def state(channel, client=None, *, now=None):
     """Only the active player can refresh its lease. Expiration preserves the queue."""
     now = time.time() if now is None else now
     for _ in range(3):
         rev, data = channel.execute('SELECT rev,state FROM transport WHERE slot=1').fetchone()
-        payload = json.loads(data)
+        payload = _decode_room(data)
         last = payload.pop('heartbeat', 0)
         owner = payload['owner']
         stale = owner and (now < last or now - last >= LEASE_SECONDS)
@@ -50,6 +56,11 @@ def state(channel, client=None, *, now=None):
     raise RuntimeError('Concurrent update')
 
 
+def _start(current, item):
+    # A new occurrence restarts even the same recording. Queue edits only change rev.
+    current.update(track=item, playing=True, occurrence=current['occurrence'] + 1)
+
+
 def control(db, channel, req, *, now=None):
     """Commands are conditional on the last state observed by this client."""
     now = time.time() if now is None else now
@@ -60,27 +71,30 @@ def control(db, channel, req, *, now=None):
     with channel:
         channel.execute('BEGIN IMMEDIATE')
         rev, data = channel.execute('SELECT rev,state FROM transport WHERE slot=1').fetchone()
-        current = json.loads(data)
+        current = _decode_room(data)
         if type(req['rev']) is not int or rev != req['rev']:
             raise RuntimeError
         if action in ('select','enqueue'):
             item = req['track']
-            if not isinstance(item,str) or not db.execute(
-                    'SELECT 1 FROM copies WHERE id=? AND present=1',(item,)).fetchone():
+            if not isinstance(item, str) or not catalog.available(db, item):
                 raise LookupError
             if action == 'select':
-                current.update(track=item, playing=True)
-                if req.get('here') or not current['owner']:
+                _start(current, item)
+                if req.get('here'):
                     current['owner'] = client
             elif len(current['queue']) < 500:
                 current['queue'].append(item)
             else:
                 raise ValueError
         elif action == 'next':
-            if current['queue']:
-                current.update(track=current['queue'].pop(0),playing=True)
-                current['owner'] = current['owner'] or client
+            queue = current['queue']
+            for index, item in enumerate(queue):
+                if catalog.available(db, item):
+                    _start(current, item)
+                    del queue[:index + 1]
+                    break
             else:
+                queue.clear()
                 current['playing'] = False
         elif action == 'clear':
             current['queue'] = []

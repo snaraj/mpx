@@ -1,7 +1,8 @@
+from contextlib import contextmanager
+import errno
 import hashlib
 import io
 import json
-import os
 from pathlib import Path
 import random
 from tempfile import TemporaryDirectory
@@ -78,20 +79,44 @@ class ServerTests(TestCase):
         self.assertEqual(len(catalog.lookup(self.db)['items']),2)
 
     def test_disconnected_or_interrupted_scan_rolls_back(self):
-        write_wav(self.one,3300)
-        write_wav(self.two,3200)
-        original=catalog.metadata.probe
-        def fail_second(f,suffix):
-            if os.fstat(f.fileno()).st_size==self.two.stat().st_size:
-                raise OSError('interrupted')
-            return original(f,suffix)
-        with mock.patch.object(catalog.metadata,'probe',fail_second):
-            with self.assertRaises(OSError):
-                catalog.scan(self.db,self.root)
+        def snapshot():
+            return self.db.execute('SELECT * FROM copies ORDER BY seq').fetchall()
+
+        before = snapshot()
+        write_wav(self.one, 3300)
+        write_wav(self.two, 3200)
+        original = catalog.open_source
+        failure = OSError(errno.EIO, 'interrupted WAV header read')
+
+        @contextmanager
+        def fail_second(root, rel):
+            with original(root, rel) as stream:
+                if rel != self.two.relative_to(self.root).as_posix():
+                    yield stream
+                    return
+                read = stream.read
+
+                def interrupted_read(size):
+                    if stream.tell() == 12:  # Inside the WAV parser, after RIFF/size/WAVE.
+                        first = catalog.detail(self.db, self.a['id'])
+                        self.assertEqual(first['size'], self.one.stat().st_size)
+                        raise failure
+                    return read(size)
+
+                with mock.patch.object(stream, 'read', side_effect=interrupted_read):
+                    yield stream
+
+        with mock.patch.object(catalog, 'open_source', fail_second):
+            with self.assertRaises(OSError) as raised:
+                catalog.scan(self.db, self.root)
+        self.assertIs(raised.exception, failure)
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(snapshot(), before)
         self.assertEqual(catalog.lookup(self.db)['items'],[self.a,self.b])
         with self.assertRaises(OSError):
             catalog.scan(self.db,self.root/'unmounted')
         self.assertEqual(catalog.lookup(self.db)['items'],[self.a,self.b])
+        self.assertEqual(catalog.scan(self.db, self.root)['indexed'], 2)
 
     def test_disconnected_mount_or_empty_scan_preserves_catalog(self):
         moved = self.root.with_name('original-root')
@@ -126,6 +151,79 @@ class ServerTests(TestCase):
             with self.assertRaises(ValueError):
                 catalog.chunk(self.db,self.a['id'],offset,count)
 
+    def command(self, action, client='speaker', **kwargs):
+        rev = service.state(self.channel)['rev']
+        return service.handle(self.db, self.channel,
+                              dict(op='control', action=action, client=client, rev=rev, **kwargs))
+
+    def test_next_skips_missing_entries_in_order_and_keeps_tail(self):
+        write_wav(self.root / 'C' / 'Another.wav')
+        catalog.scan(self.db, self.root)
+        a, b = self.a['id'], self.b['id']
+        c = catalog.lookup(self.db, 'Another')['items'][0]['id']
+        self.command('select', track=a)
+        for item in (b, b, c, b, a):
+            self.command('enqueue', track=item)
+        self.two.unlink()
+        catalog.scan(self.db, self.root)
+
+        advanced = self.command('next', client='phone')
+        self.assertEqual(advanced['track'], c)
+        self.assertEqual(advanced['queue'], [b, a])
+        self.assertEqual(advanced['owner'], 'speaker')
+        self.assertTrue(advanced['playing'])
+        self.assertEqual(advanced['occurrence'], 2)
+        following = self.command('next', client='phone')
+        self.assertEqual(following['track'], a)
+        self.assertEqual(following['queue'], [])
+        self.assertEqual(following['occurrence'], 3)
+
+    def test_next_exhausts_unavailable_queue_without_starting_an_occurrence(self):
+        self.command('select', track=self.a['id'])
+        for _ in range(2):
+            self.command('enqueue', track=self.b['id'])
+        self.two.unlink()
+        catalog.scan(self.db, self.root)
+        before = service.state(self.channel)
+        with self.assertRaises(LookupError):
+            self.command('select', track=self.b['id'])
+        self.assertEqual(service.state(self.channel), before)
+        stopped = self.command('next', client='phone')
+        self.assertEqual(stopped['track'], self.a['id'])
+        self.assertEqual(stopped['owner'], 'speaker')
+        self.assertFalse(stopped['playing'])
+        self.assertEqual(stopped['queue'], [])
+        self.assertEqual(stopped['occurrence'], 1)
+        self.assertEqual(service.state(self.channel), stopped)
+
+    def test_repeated_occurrences_are_independent_of_command_revisions(self):
+        initial = service.handle(self.db, self.channel, dict(op='state'))
+        self.assertIs(type(initial['occurrence']), int)
+        self.assertEqual(initial['occurrence'], 0)
+        a = self.a['id']
+        self.assertEqual(self.command('select', track=a)['occurrence'], 1)
+        self.assertEqual(self.command('select', track=a)['occurrence'], 2)
+        for _ in range(2):
+            self.assertEqual(self.command('enqueue', track=a)['occurrence'], 2)
+        for action in ('pause', 'play', 'take'):
+            self.assertEqual(self.command(action, client='phone')['occurrence'], 2)
+        for occurrence in (3, 4):
+            advanced = self.command('next')
+            self.assertEqual(advanced['track'], a)
+            self.assertEqual(advanced['occurrence'], occurrence)
+        self.assertEqual(self.command('enqueue', track=a)['occurrence'], 4)
+        self.assertEqual(self.command('clear')['occurrence'], 4)
+        self.assertEqual(self.command('next')['occurrence'], 4)
+        self.assertEqual(service.state(self.channel)['occurrence'], 4)
+
+    def test_legacy_room_defaults_occurrence_without_losing_state(self):
+        legacy = dict(owner=None, playing=False, track=self.a['id'], queue=[self.a['id']])
+        with self.channel:
+            self.channel.execute('UPDATE transport SET rev=9, state=?', (json.dumps(legacy),))
+        self.assertEqual(service.state(self.channel), dict(legacy, rev=9, occurrence=0))
+        self.assertEqual(self.command('play')['occurrence'], 0)
+        self.assertEqual(self.command('next')['occurrence'], 1)
+
     def test_remote_ordering_and_reconnect(self):
         def command(action,client,rev,**kwargs):
             return service.control(self.db,self.channel,dict(action=action,client=client,rev=rev,**kwargs))
@@ -156,6 +254,7 @@ class ServerTests(TestCase):
         self.assertIsNone(expired['owner'])
         self.assertFalse(expired['playing'])
         self.assertEqual(expired['queue'],[self.b['id']])
+        self.assertEqual(expired['occurrence'], 1)
         with self.assertRaises(RuntimeError):
             send(2,'speaker','play',36)
         restored=send(3,'remote','play',36)

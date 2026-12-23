@@ -1,5 +1,6 @@
 """All fixtures are synthetic. No collection, network, or media paths needed."""
 
+import errno
 import io
 import json
 import os
@@ -186,6 +187,34 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(result["bits"], 16)
             self.assertTrue(all(0 <= call.args[0] <= 16 for call in read.call_args_list))
             self.assertEqual(file.tell(), 10)
+
+    def test_media_read_error_propagates_and_restores_cursor(self):
+        with tempfile.TemporaryFile() as file:
+            file.write(_flac())
+            file.seek(3)
+            read = file.read
+            failure = OSError(errno.EIO, "failed to read STREAMINFO")
+
+            def fail_in_block(size):
+                if file.tell() == 8:  # FLAC signature and first block header read
+                    raise failure
+                return read(size)
+
+            with patch.object(file, "read", side_effect=fail_in_block):
+                with self.assertRaises(OSError) as raised:
+                    probe(file, ".flac")
+            self.assertIs(raised.exception, failure)
+            self.assertEqual(file.tell(), 3)
+
+    def test_optional_cover_does_not_hide_io_failure(self):
+        streams = [dict(codec_type="audio", codec_name="aac", channels=2, sample_rate="48000"),
+                   dict(index=1, codec_name="png", disposition={"attached_pic": 1})]
+        metadata = json.dumps({"streams": streams}).encode()
+        with patch.object(reader, "_run", side_effect=[metadata, UnsupportedAudio()]):
+            self.assertNotIn("art", self.check_probe(b"synthetic", ".m4a"))
+        with patch.object(reader, "_run", side_effect=[metadata, OSError(errno.EIO, "cover")]):
+            with self.assertRaises(OSError):
+                self.check_probe(b"synthetic", ".m4a")
 
     def test_malformed_flac(self):
         for data in (b"fLaC", _flac(info=b""), _flac(info=_streaminfo(0)),

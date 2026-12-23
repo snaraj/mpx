@@ -264,6 +264,11 @@ def public(row):
     return item
 
 
+def available(db, copy):
+    """Check current catalog availability without loading tags or artwork."""
+    return db.execute('SELECT 1 FROM copies WHERE id=? AND present=1', (copy,)).fetchone() is not None
+
+
 def detail(db, copy):
     return public(db.execute(f'SELECT {PUBLIC},tags FROM copies WHERE id=? AND present=1',(copy,)).fetchone())
 
