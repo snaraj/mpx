@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+umask 077
+if ! node -e 'require("playwright")' 2>/dev/null; then
+  printf '%s\n' 'Set NODE_PATH to an existing trusted Playwright installation. Nothing was downloaded.' >&2
+  exit 1
+fi
+exec node tools/client.cjs "$@"

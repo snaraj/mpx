@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MPX · Collection</title>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<svg class="defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+<symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M6 3.8a1 1 0 0 1 1.5-.87l14 8.2a1 1 0 0 1 0 1.74l-14 8.2A1 1 0 0 1 6 20.2z"/></symbol>
+<symbol id="i-pause" viewBox="0 0 24 24"><path stroke-width="4" d="M8 5v14m8-14v14"/></symbol>
+<symbol id="i-next" viewBox="0 0 24 24"><path fill="currentColor" d="m5 5 10 7-10 7z"/><path d="M18 5v14"/></symbol>
+<symbol id="i-prev" viewBox="0 0 24 24"><path fill="currentColor" d="M19 5 9 12l10 7z"/><path d="M6 5v14"/></symbol>
+<symbol id="i-save" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+<symbol id="i-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+<symbol id="i-queue" viewBox="0 0 24 24"><path d="M3 6h18M3 12h11M3 18h8m5-3 5 3-5 3z"/></symbol>
+<symbol id="i-remote" viewBox="0 0 24 24"><rect x="14" y="9" width="7" height="12" rx="1"/><path d="M10 16H3V4h16v1M5 20h5"/></symbol>
+<symbol id="i-list" viewBox="0 0 24 24"><path d="M4 6h1m4 0h11M4 12h1m4 0h11M4 18h1m4 0h11"/></symbol>
+<symbol id="i-grid" viewBox="0 0 24 24"><path d="M4 4h6v6H4zm10 0h6v6h-6zM4 14h6v6H4zm10 0h6v6h-6z"/></symbol>
+<symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></symbol>
+</svg>
+<header><div class="wrap top">
+<div class="brand"><svg viewBox="0 0 36 30"><path d="M2 11v8m6-14v20M14 2v26m6-20v14m6-17v20m6-15v10"/></svg>MPX</div>
+<nav><button id="library" aria-pressed="true">Collection</button><button id="saved" aria-pressed="false">Offline</button></nav>
+<label class="search"><svg><use href="#i-search"/></svg><input type="search" id="query" placeholder="Search your music" aria-label="Search your music" maxlength="256"></label>
+<button id="connection" title="Reconnect to library"><span></span><b>Connecting</b></button>
+</div></header>
+<main class="wrap">
+<section id="featured" hidden>
+<div class="sleeve"><div class="vinyl"></div><div class="art" id="hero"></div></div>
+<div id="description">
+<div class="kicker" id="edition"></div>
+<h1 id="album"></h1>
+<div id="artist"></div>
+<div class="actions">
+<button id="play"><svg><use href="#i-play"/></svg><span>Play</span></button>
+<button id="download"><svg><use href="#i-save"/></svg><span>Save offline</span></button>
+<button id="info" aria-label="Recording details" title="Recording details"><svg><use href="#i-info"/></svg></button>
+</div>
+<div id="tracks"></div>
+</div>
+</section>
+<div class="section"><h2 id="heading">Your collection</h2><div class="layouts"><button id="grid" aria-label="Sleeve view" aria-pressed="true"><svg><use href="#i-grid"/></svg></button><button id="list" aria-label="Track list" aria-pressed="false"><svg><use href="#i-list"/></svg></button></div></div>
+<div id="collection"></div>
+<p id="empty" role="status">Opening your library…</p>
+<button hidden id="more">Show more</button>
+</main>
+<footer><div class="wrap bar">
+<div id="now"><div class="art" id="thumb"></div><div><strong id="song">Ready to play</strong><small id="by"></small></div></div>
+<div class="transport"><button id="prev" aria-label="Previous track"><svg><use href="#i-prev"/></svg></button><button id="toggle" aria-label="Play"><svg><use href="#i-play"/></svg></button><button id="next" aria-label="Next track"><svg><use href="#i-next"/></svg></button></div>
+<div class="timeline"><time id="elapsed">0:00</time><input id="seek" aria-label="Seek" type="range" min="0" max="100" value="0" step=".1"><time id="duration">0:00</time></div>
+<div class="right"><span id="format"></span><button id="device" title="Playback devices" aria-label="Playback devices"><svg><use href="#i-remote"/></svg></button><button id="queue" title="Up next" aria-label="Up next"><svg><use href="#i-queue"/></svg></button></div>
+</div></footer>
+<dialog id="panel"><form method="dialog"><button aria-label="Close">×</button></form><div id="body"></div></dialog>
+<p id="notice" role="status" hidden></p><audio id="audio" preload="none"></audio>
+</body>
+</html>

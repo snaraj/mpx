@@ -1,0 +1,64 @@
+# First working milestone
+
+Measured 23 December 2026 with generated music. The source library on the Windows computer was unavailable during these runs. No personal recordings, playlists or images were used.
+
+## Review regressions
+
+The revised local gate passed 79 tests. Its browser run verified immediate
+pause on ownership loss, recovery at the same revision, a disconnected pause
+racing a queue edit, repeated track starts, stale edit rejection, a replaced
+source and a wrong but valid cover. The last case left all three offline stores
+empty. The original measurements below describe the earlier synthetic
+prototype. The private PR records delivery results for each reviewed commit.
+
+## Evidence by workflow
+
+| Check | Observation |
+|---|---|
+| Ingest | 8 recordings, 6 releases, 5 invented artists. Six FLACs, a PCM WAV and an MP3. The Mac indexed all eight. The Pi initially skipped MP3 without FFprobe. The native MP3 reader brought its total to eight. A subsequent scan found eight unchanged, zero skipped. |
+| Preservation | Transfer of three synthetic recordings and three accompanying images sent 15,731,296 bytes. An identical repeat skipped six files and sent zero media bytes. Automated checks cover name conflicts, altered sources, links, interrupted transfers and hash failures. |
+| Select the right copy | Two *Light Between Islands* recordings share artist, title and album. Search returned two sleeves, and selecting Night Edition reported the intended release. The list showed eight tracks. |
+| Server bytes | Retrieved 33,942,290 bytes in 68 requests from the ARM64 server through the private pipe. All eight SHA-256 values matched the independent local originals. Per-request median 98.21 ms and p95 144.45 ms, including framing and decoding base64. |
+| Audio | macOS Core Audio decoded each of six streamed FLACs to integer PCM at the source rate and depth. FFmpeg decoded the matching originals. All 7,844,264 stereo frames matched. |
+| Remote playback | Two isolated browser contexts shared a private server connection. The first rendered and sought past 70% of the song. The second paused, resumed, queued another recording and advanced the first. A separate test used two independent local server processes on the same database. Two concurrent SSH channels were intermittently unavailable. |
+| Disconnect | The test bridge refused server requests. The client reloaded from its local shell, selected its saved copy, edited TITLE, reloaded again, and advanced playback from a local blob. This simulates transport loss without changing network policy. |
+| Offline integrity | FFprobe read the edited FLAC title. Before and after decoding with FFmpeg gave identical PCM. The Chromium Web Audio offline test also reproduced all 1,078,560 stereo frames of the 16-bit song. |
+| Restore | After the bridge came back, the server title and the edited title were both visible in their respective libraries. A subsequent live run lost its SSH window while disconnected. After restoration, the full live test passed again with the playback lease enabled. |
+| Display | A sandboxed Chromium build ran the actual desktop window and opened a second controller. Screenshots were checked at 1380 × 920 and 390 × 844 CSS pixels. The narrow view is a simulated viewport. |
+| Test suite | 46 tests passed on the Mac. The Pi passed 45 with one optional external FFprobe test skipped. Tests include randomized bounded reads, malformed tags, conflicting controllers, derivative/original image separation, mount substitution and rescan rollback. |
+
+### Why an initial browser hash differed
+
+The first test multiplied every floating-point value by 32768. On the 16-bit stereo fixture this shifted 1,274 positive samples by one integer step. The tested decoder maps its positive and negative range differently. A second synthetic FLAC contains all 65,536 signed 16-bit integers. The integration test verifies the conversion on that independent ramp before comparing the edited track with its reference. See the [Chromium fixed-point sample conversion](https://chromium.googlesource.com/chromium/src/+/refs/tags/129.0.6668.75/media/base/audio_sample_types.h).
+
+The browser comparison uses OfflineAudioContext at the source sample rate. It says nothing about an audio device's output, Bluetooth codec, OS mixer, resampling during live playback, effects, or the accuracy of playback hardware. No claim of bit-perfect speaker or DAC output is made.
+
+## Index-only measurements
+
+Each cell contains median and 95th-percentile milliseconds over 40 queries, returning up to 48 items with a changing cursor. These generated databases contain metadata and index rows, with no audio or art blobs. The common term occurs in every title. The selective query is a two-token prefix. The synthetic fixture has uniform album lengths and a limited vocabulary. Measurements use `python3 tools/bench.py` and temporary databases.
+
+| Machine | Rows | Insert seconds | DB MiB | Browse | Common | Selective | Peak process RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Mac | 10,000 | 0.59 | 7.4 | 0.27 / 0.28 | 0.45 / 0.50 | 0.22 / 0.31 | 29.4 |
+| Mac | 100,000 | 6.19 | 75.4 | 0.27 / 0.28 | 1.95 / 2.30 | 2.15 / 2.38 | 30.4 |
+| Mac | 1,000,000 | 64.53 | 754.0 | 0.26 / 0.27 | 18.22 / 20.29 | 18.47 / 20.97 | 40.4 |
+| Pi | 10,000 | 0.90 | 7.4 | 0.62 / 0.89 | 1.17 / 1.23 | 0.66 / 0.94 | 20.8 |
+| Pi | 100,000 | 10.06 | 75.4 | 0.65 / 0.88 | 6.40 / 6.71 | 6.64 / 7.42 | 21.5 |
+
+A first query materialized every matching row ID. At 100,000 rows on the Mac, its common-query p95 was 24.79 ms. Driving the join from the FTS cursor reduced it to 2.30 ms. Prefix search cost continues to grow. This does not establish capacity for 100 million files.
+
+## Client timing
+
+One completed two-profile run against the Pi measured 327 ms from navigation to first sleeve DOM, 1,400 ms to decoded artwork, 654 ms from the automation's play action to media time progression, 1,135 ms for a remote pause and 1,817 ms for the first download. These include the harness and Wi-Fi path. No microphone or system audio was recorded. The pause delay is an open issue. Polling, background tabs and transferring full-resolution art compete on the same pipe.
+
+A separate local run with the calibrated reference test took 3.67 s wall time, 3.33 s user and 0.74 s system CPU time. The platform time tool reported a maximum resident set size of 454,950,912 bytes for the run. That includes test instrumentation and decoder work. It is not a measurement of an idle client or total memory across every child process.
+
+A later Pi run with the separate playback database and 15-second lease measured 327 ms to shelf DOM, 2,935 ms to decoded artwork, 1,018 ms to media time progression, 218 ms for remote pause and 1,550 ms for verified download. Wall time for the complete test was 17.10 seconds, with 3.67 s user CPU, 0.80 s system CPU and maximum reported RSS 427,720,704 bytes on the client machine. The repeated file verification still matched all eight digests and all six FLAC decodes. This run saw slower network service times, with p95 of 223.34 ms per chunk and 69.97 ms per search over the pipe. Two runs are insufficient to establish a latency improvement. Full-sized artwork was a measurable cost. The Pi now generates 384-pixel previews when possible, while the selected sleeve retains its original image. Six previews weighed 1,300,493 bytes compared with 8,659,184 bytes of source covers, about 85% smaller before transport encoding. This excludes the selected full-size image. A later single run loaded visible art in 1,672 ms and passed the same playback and offline checks. Network variability limits timing comparisons.
+
+## Recovery regressions
+
+The browser suite now interrupts the second range of a download and confirms the device catalog stays empty. It retries, clears the in-memory art cache and verifies the offline image. The second profile pauses with its main button. Both player elements must be paused, avoiding accidental output transfer. A simulated path replacement then serves the second fixture at the first ID. The verified new download coexists with the original locally edited title. These checks passed with the local server and over the Pi pipe. Server tests separately replace a real fixture file at a stable path and check stale digests. In a final repeat run the browser used a deny-all DNS resolution rule. Both the two-process local workflow and the two-profile Pi workflow passed. Twelve server, test and utility source digests matched on the two machines.
+
+## Remaining boundaries
+
+Real source formats, actual collection permissions, mobile devices, physical audio output, WAN performance, battery life, user studies and a durable hosting deployment remain unverified. The user study proposals in [listening research](listening-research.md) have no participants or results yet.
