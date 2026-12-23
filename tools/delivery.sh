@@ -13,7 +13,10 @@ cd "$(dirname "$0")/.."
 git merge-base --is-ancestor "$MPX_BASE" "$MPX_HEAD"
 range="$MPX_BASE..$MPX_HEAD"
 check_revision() {
-  [[ $(git rev-parse HEAD) == "$MPX_HEAD" && -z $(git status --porcelain --untracked-files=normal) ]]
+  local revision changes
+  revision=$(git rev-parse HEAD) || return 1
+  changes=$(git status --porcelain --untracked-files=normal) || return 1
+  [[ $revision == "$MPX_HEAD" && -z $changes ]] || return 1
   git diff --check "$range"
   git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$MPX_SIGNERS" log '--format=%G?' "$range" |
     awk '$1!="G"{bad=1}END{exit bad || !NR}'

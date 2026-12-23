@@ -86,6 +86,22 @@ async function transportRecovery(p,q,bridge){
   }
   console.log('queue edits preserve position and both repeated occurrences restart');
 
+  // Both clients already hold this occurrence. Explicit take must start at zero.
+  await seek();
+  await q.locator('#device').click();
+  const moved=await command(q,'take','dialog button.action:first-of-type');
+  await q.waitForFunction(audioPlaying);
+  await observed(p,moved.rev);
+  await p.waitForFunction(()=>document.querySelector('audio').paused);
+  await p.locator('#device').click();
+  const returned=await command(p,'take','dialog button.action:first-of-type');
+  assert.equal(returned.occurrence,moved.occurrence);
+  await p.waitForFunction(audioPlaying);
+  assert.ok(await p.evaluate(()=>document.querySelector('audio').currentTime<4),
+    'retaking the same occurrence resumed stale position');
+  await q.waitForFunction(()=>document.querySelector('audio').paused);
+  console.log('same occurrence retaken from the start by the original owner');
+
   // Limit q's search so the handoff target is absent from its metadata cache.
   const first=(await bridge.call({op:'search'})).result.items[0];
   let details=0,pausedAtRequest;

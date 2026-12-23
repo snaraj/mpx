@@ -170,7 +170,7 @@ async function apply(nextState,force=false){
   if(pendingPause&&(!state.playing||state.owner!==id||
       state.track!==pendingPause.track||state.occurrence!==pendingPause.occurrence))pendingPause=null;
   if(isLocal&&!force)return;
-  const replace=isLocal||current?.id!==state.track||loadedOccurrence!==state.occurrence;
+  const replace=force||isLocal||current?.id!==state.track||loadedOccurrence!==state.occurrence;
   if(replace||state.owner!==id||!state.playing||pendingPause)audio.pause();
   updateControls();
   if(state.track&&replace){
