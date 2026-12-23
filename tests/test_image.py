@@ -305,6 +305,17 @@ class DistributionTests(unittest.TestCase):
         })
         self.assertEqual(files[LIBRARY], (Path("/usr") / LIBRARY, PACKAGE))
 
+    def test_extension_with_no_dynamic_dependencies(self):
+        extension = verifier.LIB / "lib-dynload/_json.cpython-312-aarch64-linux-gnu.so"
+        with patch.object(verifier, "command", return_value=["\tstatically linked"]):
+            self.assertEqual(list(verifier.dependencies(extension)), [])
+            with self.assertRaises(ValueError):
+                list(verifier.dependencies(verifier.PYTHON))
+        for unexpected in ([], ["libc.so.6 => not found"], ["statically linked", "unexpected"]):
+            with patch.object(verifier, "command", return_value=unexpected):
+                with self.assertRaises(ValueError):
+                    list(verifier.dependencies(extension))
+
     def test_package_query_requires_installed_arm64_and_exact_ownership(self):
         path = Path("/fixture/lib.so")
         with patch.object(verifier, "command", return_value=["fixture:arm64: /fixture/lib.so"]):

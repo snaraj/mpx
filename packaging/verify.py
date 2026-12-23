@@ -119,7 +119,13 @@ def package_info(package):
 
 def dependencies(executable):
     # ldd is only given installed, package-listed executables, never image bytes.
-    for line in command("/usr/bin/ldd", str(executable)):
+    lines = command("/usr/bin/ldd", str(executable))
+    # A distribution extension can have no DT_NEEDED entries on ARM64.
+    if (executable.suffix == ".so" and len(lines) == 1
+            and lines[0].strip() == "statically linked"):
+        return
+    require(lines)
+    for line in lines:
         parts = line.split("=>")[-1].split()
         if not parts or parts[0].startswith("linux-vdso."):
             continue
