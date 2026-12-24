@@ -246,6 +246,11 @@ def linked_inputs(work, compiler):
     for line in read_archive(work / "mpx.map", 64 << 20).splitlines():
         if not line.startswith(b"LOAD "):
             continue
+        # GNU BFD marks its generated AArch64 veneers with this exact
+        # synthetic LOAD record. Never exempt a real file or any other name.
+        if line == b"LOAD linker stubs":
+            require(not os.path.lexists(work / "linker stubs"))
+            continue
         path = (work / os.fsdecode(line[5:].strip())).resolve()
         if path.is_relative_to(work):
             require(path.suffix == ".o")

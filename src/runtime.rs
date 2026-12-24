@@ -90,7 +90,8 @@ fn check_layout(dir: &Path) -> Result<()> {
     if !inspect(&dir.join("media"))?.is_some_and(|m| m.is_dir()) {
         return Err("missing");
     }
-    require_catalog(dir)
+    require_catalog(dir)?;
+    crate::room::validate(dir)
 }
 
 fn check(dir: &Path) -> Result<Engine> {
@@ -119,6 +120,7 @@ fn first_scan(dir: &Path, startup: bool) -> Result<bool> {
         match entry.file_name().to_str().ok_or("invalid")? {
             "media" if kind.is_dir() => media = true,
             "migration.mpx" if kind.is_file() => manifest = true,
+            name if kind.is_file() && bootstrap::orphan_marker(dir, name)? => {}
             name if kind.is_file()
                 && (matches!(
                     name,
@@ -169,7 +171,10 @@ fn rescan(dir: &Path, startup: bool) -> Result<Engine> {
         // Never overwrite an unreadable or incomplete retained catalog.
         drop(check(dir)?);
     }
-    crate::scan(dir, &media, false)?;
+    // Only Linux startup passes startup=true. A retained manifest must
+    // never turn a later startup or an explicit scan into a deferred scan.
+    let defer = startup && first && inspect(&dir.join("migration.mpx"))?.is_some();
+    crate::scan(dir, &media, defer)?;
     check(dir)
 }
 

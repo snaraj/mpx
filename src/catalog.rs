@@ -145,6 +145,7 @@ fn release(fields: [&str; 5]) -> String {
     sha256(format!("[{parts}]").as_bytes())[..32].into()
 }
 fn make_row(
+    root: &Path,
     rel: &str,
     sig: &str,
     folder: &str,
@@ -177,6 +178,7 @@ fn make_row(
         &["album"],
         parent
             .file_name()
+            .or_else(|| root.file_name())
             .and_then(|x| x.to_str())
             .unwrap_or("Singles"),
     );
@@ -198,7 +200,11 @@ fn make_row(
         .take(4)
         .collect();
     let release = release([
-        parent.to_str().ok_or(BAD)?,
+        if parent.as_os_str().is_empty() {
+            "."
+        } else {
+            parent.to_str().ok_or(BAD)?
+        },
         &album,
         &aa,
         &edition,
@@ -633,7 +639,11 @@ impl Scanner<'_> {
                 (Some(row), _) => row.seq,
                 (_, Some((_, seq))) => *seq,
                 _ => {
-                    self.high = self.high.checked_add(1).ok_or(BAD)?;
+                    self.high = self
+                        .high
+                        .checked_add(1)
+                        .filter(|n| *n <= 9_007_199_254_740_991)
+                        .ok_or("range")?;
                     self.high
                 }
             };
@@ -650,6 +660,17 @@ impl Scanner<'_> {
                     .and_then(V::as_str)
                     .ok_or(BAD)?
                     .to_owned();
+                let hash = if row.sig == sig && hash.is_empty() && !self.defer {
+                    let prepared = cached(
+                        self.dir,
+                        data.get("version").and_then(V::as_str).ok_or(BAD)?,
+                    )?
+                    .unwrap_or_default();
+                    data.insert("sha256".into(), prepared.clone().into());
+                    prepared
+                } else {
+                    hash
+                };
                 if row.sig == sig
                     && row.folder.as_ref() == folder
                     && (self.defer || !hash.is_empty())
@@ -701,7 +722,17 @@ impl Scanner<'_> {
             } else {
                 side.clone()
             };
-            let item = make_row(rel, &sig, &folder, cover, seq, info, key, m.len())?;
+            let item = make_row(
+                &self.media.path,
+                rel,
+                &sig,
+                &folder,
+                cover,
+                seq,
+                info,
+                key,
+                m.len(),
+            )?;
             frame(out, item.stringify().as_bytes())?;
             self.absent.remove(&path_key);
             self.count += 1;
@@ -788,7 +819,9 @@ fn migration(dir: &Path, root: &Root, scanner: &mut Scanner) -> Result<Option<V>
                         path.into(),
                         Key {
                             id: id.into(),
-                            hash: hash.into(),
+                            // Copy identity and signature are migration hints. Never
+                            // accept an exported digest as verification of the audio.
+                            hash: String::new(),
                             sig: string(&value, "sig")?.into(),
                         },
                     )
@@ -803,6 +836,20 @@ fn migration(dir: &Path, root: &Root, scanner: &mut Scanner) -> Result<Option<V>
         || ids.len() as u64 != entries.unwrap_or(expected)
     {
         return Err(BAD);
+    }
+    let room = state.as_ref().ok_or(BAD)?;
+    let member = |v: &V| v.as_str().is_some_and(|id| ids.contains(id));
+    if room
+        .get("track")
+        .is_some_and(|t| t != &V::Null && !member(t))
+        || !room
+            .get("queue")
+            .and_then(V::as_array)
+            .ok_or(BAD)?
+            .iter()
+            .all(member)
+    {
+        return Err(CHANGED);
     }
     Ok(state)
 }
@@ -1008,7 +1055,23 @@ impl Engine {
                 {
                     return Err(CHANGED);
                 }
-                organizer.request(&self.dir, req)
+                let mut reply = organizer.request(&self.dir, req)?;
+                // The same path can refer to new bytes in another window.
+                // Pair every returned ID with its version from THIS snapshot.
+                let versions = reply
+                    .get("ids")
+                    .and_then(V::as_array)
+                    .ok_or(IO)?
+                    .iter()
+                    .map(|id| {
+                        let r = index.entry(id.as_str().ok_or(IO)?)?;
+                        Ok(V::from(sha256(format!("{}{}", r.id, r.sig).as_bytes())))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if let V::Object(ref mut fields) = reply {
+                    fields.insert("versions".into(), V::Array(versions));
+                }
+                Ok(reply)
             }
             "detail" => {
                 let r = row()?;

@@ -187,10 +187,18 @@ impl Store {
         Ok(Self { dir, _lock: lock })
     }
 
-    fn load(&self) -> Result<Option<Room>> {
-        let file = match private_file(&self.dir, DATA, 0) {
+    fn load(dir: &File) -> Result<Option<Room>> {
+        let file = match private_file(dir, DATA, 0) {
             Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Only catalogs predating the two-file transaction may
+                // create a room lazily on the first transport request.
+                return match private_file(dir, c".mpx-rust-initialized", 0) {
+                    Ok(marker) if marker.metadata().map_err(|_| IO)?.len() == 0 => Ok(None),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                    _ => Err("changed"),
+                };
+            }
             Err(_) => return Err(IO),
         };
         let mut data = String::new();
@@ -513,6 +521,18 @@ fn basename(name: &str) -> Result<CString> {
     CString::new(name).map_err(|_| "invalid")
 }
 
+/// Room snapshots are atomically replaced. Inspect a pinned snapshot without
+/// creating a lock or room, refreshing a heartbeat, or expiring a stale lease.
+pub(crate) fn validate(dir: &Path) -> Result<()> {
+    let dir = crate::storage::state_fd(dir)?;
+    match private_file(&dir, LOCK, 0) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(IO),
+    }
+    Store::load(&dir).map(drop)
+}
+
 pub fn request(dir: &Path, req: &Value, available: impl Fn(&str) -> bool) -> Result<Value> {
     transact(dir, req, available, || {
         SystemTime::now()
@@ -542,17 +562,8 @@ fn transact(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         _ => return Err("changed"),
     }
-    let saved = store.load()?;
+    let saved = Store::load(&store.dir)?;
     let new = saved.is_none();
-    if new {
-        // The former empty initialized marker predates eager room creation.
-        // A committed two-file transaction, however, can never lack its room.
-        match private_file(&store.dir, c".mpx-rust-initialized", 0) {
-            Ok(marker) if marker.metadata().map_err(|_| IO)?.len() == 0 => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            _ => return Err("changed"),
-        }
-    }
     let mut room = saved.unwrap_or_default();
     // Read the clock under lock: a waiting process must not appear to predate
     // the heartbeat just written by another process.
@@ -656,12 +667,8 @@ mod tests {
             .unwrap();
         dir.state(12.99, "one");
         let heartbeat = || {
-            Store::lock(&dir.0)
-                .unwrap()
-                .load()
-                .unwrap()
-                .unwrap()
-                .heartbeat
+            let store = Store::lock(&dir.0).unwrap();
+            Store::load(&store.dir).unwrap().unwrap().heartbeat
         };
         assert_eq!(heartbeat(), Some(10.));
         dir.state(13., "one");

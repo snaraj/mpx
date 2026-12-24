@@ -1042,3 +1042,63 @@ fn nonregular_substitution_cannot_silently_mark_a_record_absent() {
     assert_eq!(f.scan(false), Ok(1));
     assert_eq!(items(&search(&db, "")).len(), 1);
 }
+
+#[test]
+fn same_signature_migration_does_not_certify_supplied_digests_or_exhaust_cursors() {
+    let f = Fixture::new();
+    let name = "entry.flac";
+    let bytes = flac(&["ARTIST=Collector", "TITLE=Root"], false);
+    f.put(name, &bytes);
+    let identity = storage::identity(&f.media.metadata().unwrap());
+    let sig = storage::signature(&f.media.join(name).metadata().unwrap());
+    let map = mapping(name, LEGACY_ID, 9_007_199_254_740_991, true).replace("0/0/0/0/0", &sig);
+    let manifest = format!("{}\n{map}\n", header(&identity, 1, 1));
+    storage::store(&f.state.join("migration.mpx"), manifest.as_bytes()).unwrap();
+    let db = f.index(false, 1);
+    let item = track(&db, "detail", LEGACY_ID).unwrap();
+    assert_eq!(text(&item, "sha256"), sha256(&bytes));
+    assert_eq!(text(&item, "album"), "source");
+    let expected = sha256(br#"[".", "source", "Collector", "", ""]"#);
+    assert_eq!(text(&item, "release"), &expected[..32]);
+    let path = f.state.join("library.mpx");
+    let before = fs::read(&path).unwrap();
+    f.put("another.flac", &flac(&["TITLE=Second"], false));
+    assert_eq!(f.scan(false), Err("range"));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(track(&f.open(), "detail", LEGACY_ID).unwrap(), item);
+}
+
+#[test]
+fn migration_rejects_unknown_track_in_room() {
+    let f = Fixture::new();
+    f.put("one.flac", &flac(&["TITLE=First"], false));
+    let identity = storage::identity(&f.media.metadata().unwrap());
+    let manifest = format!(
+        "{}\n{}\n",
+        header(&identity, 1, 1),
+        mapping("one.flac", &"b".repeat(32), 1, true)
+    );
+    storage::store(&f.state.join("migration.mpx"), manifest.as_bytes()).unwrap();
+    assert_eq!(f.scan(false), Err("changed"));
+    assert!(!f.state.join("library.mpx").exists());
+    assert!(!f.state.join("room.json").exists());
+}
+
+#[test]
+fn organized_rows_follow_the_version_not_only_the_path() {
+    let f = Fixture::new();
+    f.put("first.flac", &flac(&["TITLE=Before"], false));
+    let db = f.index(true, 1);
+    let before = search(&db, "before");
+    let original = &items(&before)[0];
+    let req = json::parse(r#"{"op":"organize","field":"genre","limit":40}"#).unwrap();
+    let first = db.request(&req).unwrap();
+    let version = |reply: &V| reply.get("versions").unwrap().as_array().unwrap()[0].clone();
+    assert_eq!(Some(&version(&first)), original.get("version"));
+    f.put("first.flac", &flac(&["TITLE=Replacement"], false));
+    f.scan(true).unwrap();
+    let next = db.request(&req).unwrap();
+    assert_eq!(first.get("ids"), next.get("ids"));
+    assert_ne!(version(&first), version(&next));
+    assert_ne!(first.get("revision"), next.get("revision"));
+}

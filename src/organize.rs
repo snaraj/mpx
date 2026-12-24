@@ -86,6 +86,55 @@ const AUDIO: &[&str] = &[
 type Text = Arc<str>;
 type Values = Arc<[Text]>;
 
+// The encoded file limit alone is too late for a bulk Add. Thousands of
+// slightly different lists can each contain the same long source strings.
+// Charge each distinct vector once, including space for its references,
+// allocations and group entry. The file, row and posting caps also apply.
+#[derive(Default)]
+struct ValueBudget(usize);
+
+impl ValueBudget {
+    fn reserve<'a>(&mut self, labels: impl Iterator<Item = &'a str>) -> Result<()> {
+        // Each input list already has at most MAX_VALUES bounded strings.
+        let bytes = 128 + labels.map(|label| 48 + label.len()).sum::<usize>();
+        if bytes > MAX_FILE - self.0 {
+            return Err("range");
+        }
+        self.0 += bytes;
+        Ok(())
+    }
+}
+
+// Borrow labels until the entire edit fits. On failure no per-group copies
+// of the source text have been made and the current overlay stays intact.
+#[derive(Default)]
+struct GroupPlan<'a> {
+    groups: BTreeMap<Vec<&'a str>, u32>,
+    budget: ValueBudget,
+}
+
+impl<'a> GroupPlan<'a> {
+    fn intern(&mut self, labels: Vec<&'a str>) -> Result<u32> {
+        let next = self.groups.len() as u32;
+        match self.groups.entry(labels) {
+            std::collections::btree_map::Entry::Occupied(e) => Ok(*e.get()),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                self.budget.reserve(e.key().iter().copied())?;
+                e.insert(next);
+                Ok(next)
+            }
+        }
+    }
+
+    fn materialize(self) -> Vec<Values> {
+        let mut groups = vec![Values::from([]); self.groups.len()];
+        for (labels, group) in self.groups {
+            groups[group as usize] = labels.into_iter().map(Text::from).collect();
+        }
+        groups
+    }
+}
+
 fn valid_id(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
@@ -257,6 +306,9 @@ struct Column {
     labels: Pool,
     rows: Option<Vec<u32>>,
     codes: Vec<u8>,
+    // Sorted catalog rows whose full source list cannot be reconstructed
+    // from this index. Only an explicit replacement or reset is safe.
+    incomplete: Vec<u32>,
 }
 
 impl Column {
@@ -432,33 +484,43 @@ impl Organizer {
             _ => return Err(BAD),
         };
         let mut fields: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        let mut incomplete = BTreeSet::new();
         for (raw, values) in tags.into_iter().flatten() {
             let Ok(k) = key(raw) else { continue };
             if !metadata(&k) {
                 continue;
             }
             let Some(items) = values.as_array() else {
+                if !matches!(values, Value::Null) {
+                    incomplete.insert(k);
+                }
                 continue;
             };
-            let mut strings = items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| usable(s))
-                .peekable();
-            if strings.peek().is_none() {
-                continue;
-            }
-            let list = fields.entry(k).or_default();
-            for s in strings {
-                if !list.contains(&s) {
-                    if list.len() >= MAX_VALUES {
-                        return Err("range");
-                    }
+            let mut partial = false;
+            let list = fields.entry(k.clone()).or_default();
+            for item in items {
+                let Some(s) = item.as_str().map(str::trim) else {
+                    partial |= !matches!(item, Value::Null);
+                    continue;
+                };
+                if s.is_empty() || list.contains(&s) {
+                    continue;
+                }
+                if list.len() == MAX_VALUES {
+                    partial = true;
+                    break;
+                }
+                if usable(s) {
                     list.push(s);
+                } else {
+                    partial = true;
                 }
             }
+            if partial {
+                incomplete.insert(k);
+            }
         }
+        fields.retain(|_, list| !list.is_empty());
         for (obj, names) in [
             (data, PUBLIC),
             (data.get("audio").unwrap_or(&Value::Null), AUDIO),
@@ -471,9 +533,15 @@ impl Organizer {
                     let value = s.trim();
                     if usable(value) && !(matches!(name, "disc_no" | "track_no") && value == "0") {
                         fields.insert(name.to_string(), vec![value]);
+                    } else if !value.is_empty() && !usable(value) && metadata(name) {
+                        incomplete.insert(name.to_string());
                     }
                 }
             }
+        }
+        // Even a field containing only excluded values needs a row marker.
+        for k in &incomplete {
+            fields.entry(k.clone()).or_default();
         }
         let count = fields.values().map(Vec::len).sum::<usize>();
         let new_keys = fields
@@ -510,11 +578,18 @@ impl Organizer {
         self.fingerprint(data.get("version").and_then(Value::as_str).unwrap_or(""));
         for (k, values) in fields {
             self.fingerprint(&k);
+            let partial = incomplete.contains(&k);
+            if partial {
+                self.fingerprint("\0"); // never a usable value
+            }
             for value in &values {
                 self.fingerprint(value);
             }
             self.fingerprint("");
             let col = self.fields.entry(k).or_default();
+            if partial {
+                col.incomplete.push(row);
+            }
             for value in values {
                 col.push(row, value);
             }
@@ -610,6 +685,7 @@ impl Organizer {
         let mut fields: BTreeMap<String, Patch> = BTreeMap::new();
         let mut cells = 0;
         let mut postings = 0;
+        let mut budget = ValueBudget::default();
         for line in lines.lines() {
             let (field, rest) = line.split_once('\t').ok_or(IO)?;
             if !metadata(field) || key(field)? != field {
@@ -619,7 +695,11 @@ impl Organizer {
             if json.len() > MAX_VALUES * (MAX_VALUE_BYTES * 6 + 4) + 2 {
                 return Err(IO);
             }
-            let values: Values = edit_values(&json::parse(json)?)?.into();
+            let values = edit_values(&json::parse(json)?)?;
+            budget
+                .reserve(values.iter().map(AsRef::as_ref))
+                .map_err(|_| IO)?;
+            let values: Values = values.into();
             if !fields.contains_key(field) && fields.len() >= MAX_EDITS {
                 return Err(IO);
             }
@@ -1037,7 +1117,7 @@ impl Organizer {
         state: &Overlay,
         edit: &Value,
         selection: &Selection,
-    ) -> Result<Option<Overlay>> {
+    ) -> Result<Option<(Overlay, usize)>> {
         let revision = text(edit, "revision")?;
         let total = edit.get("total").and_then(Value::as_u64).ok_or(BAD)?;
         if revision != selection.revision || total != selection.total as u64 {
@@ -1060,17 +1140,22 @@ impl Organizer {
         }
         let prior = state.fields.get(&field);
         let base = self.fields.get(&field);
-        let names: BTreeSet<_> = values.iter().map(|s| fold(s)).collect();
+        if matches!(mode, "add" | "remove")
+            && base.is_some_and(|c| c.incomplete.iter().any(|&row| selection.rows[row as usize]))
+        {
+            return Err("range");
+        }
+        let folded: Vec<_> = values.iter().map(|s| fold(s)).collect();
+        let names: BTreeSet<_> = folded.iter().collect();
         let mut patch = Patch::default();
-        let mut intern = BTreeMap::<Values, u32>::new();
-        let mut groups = Vec::new();
-        let mut group = |list: Values| {
-            *intern.entry(list.clone()).or_insert_with(|| {
-                let n = groups.len() as u32;
-                groups.push(list);
-                n
-            })
-        };
+        let mut plan = GroupPlan::default();
+        for (other, patch) in &state.fields {
+            if *other != field {
+                for list in &patch.groups {
+                    plan.budget.reserve(list.iter().map(AsRef::as_ref))?;
+                }
+            }
+        }
         let mut cells = 0;
         let mut postings = 0;
         if let Some(previous) = prior {
@@ -1079,32 +1164,37 @@ impl Organizer {
                 let n = ids.split(' ').count();
                 cells += n;
                 postings += n * list.len();
-                let saved = patch.absent.entry(group(list.clone())).or_default();
+                let group = plan.intern(list.iter().map(AsRef::as_ref).collect())?;
+                let saved = patch.absent.entry(group).or_default();
                 if !saved.is_empty() {
                     saved.push(' ');
                 }
                 saved.push_str(ids);
             }
         }
-        let mut changed = false;
+        let mut changed_count = 0;
         for (i, &keep) in selection.rows.iter().enumerate() {
             let row = i as u32;
             let existing = prior.and_then(|p| p.group(row));
+            let current = || existing.map(|v| v.iter().map(AsRef::as_ref).collect::<Vec<&str>>());
+            let source = || base.into_iter().flat_map(|c| c.row(row));
             let result = if !keep {
-                existing.cloned()
+                current()
             } else if mode == "reset" {
                 None
             } else if mode == "set" {
-                Some(values.clone())
+                // A matching prefix of an incomplete source is still a real
+                // replacement. Otherwise avoid pinning an unchanged list.
+                if existing.is_none()
+                    && !base.is_some_and(|c| c.incomplete.binary_search(&row).is_ok())
+                    && source().eq(values.iter().map(|s| s.as_ref()))
+                {
+                    None
+                } else {
+                    Some(values.iter().map(AsRef::as_ref).collect())
+                }
             } else {
-                let mut list: Vec<Text> = match existing {
-                    Some(group) => group.to_vec(),
-                    None => base
-                        .into_iter()
-                        .flat_map(|c| c.row(row))
-                        .map(Text::from)
-                        .collect(),
-                };
+                let mut list = current().unwrap_or_else(|| source().collect());
                 let mut seen = BTreeSet::new();
                 let mut modified = false;
                 list.retain(|v| {
@@ -1117,9 +1207,10 @@ impl Organizer {
                     }
                 });
                 if mode == "add" {
-                    for v in values.iter() {
-                        if seen.insert(fold(v)) {
-                            list.push(v.clone());
+                    // edit_values already deduplicated the requested values.
+                    for (v, name) in values.iter().zip(&folded) {
+                        if !seen.contains(name) {
+                            list.push(v.as_ref());
                             modified = true;
                         }
                     }
@@ -1128,33 +1219,38 @@ impl Organizer {
                     return Err("range");
                 }
                 if modified {
-                    Some(list.into())
+                    Some(list)
                 } else {
-                    existing.cloned()
+                    current()
                 }
             };
-            changed |= existing != result.as_ref();
+            let changed = match (existing, &result) {
+                (Some(old), Some(new)) => old.iter().map(|s| s.as_ref()).ne(new.iter().copied()),
+                (None, None) => false,
+                _ => true,
+            };
+            changed_count += usize::from(changed);
             if let Some(list) = result {
                 cells += 1;
                 postings += list.len();
                 if cells > MAX_CELLS || postings > MAX_POSTINGS / 4 {
                     return Err("range");
                 }
-                let g = group(list);
+                let g = plan.intern(list)?;
                 patch.add(row, g);
             }
         }
-        if !changed {
+        if changed_count == 0 {
             return Ok(None);
         }
         let mut updated = state.clone();
-        patch.groups = groups;
+        patch.groups = plan.materialize();
         if patch.groups.is_empty() {
             updated.fields.remove(&field);
         } else {
             updated.fields.insert(field, Arc::new(patch));
         }
-        Ok(Some(updated))
+        Ok(Some((updated, changed_count)))
     }
     pub fn request(&self, dir: &Path, req: &Value) -> Result<Value> {
         let view = View::parse(req)?;
@@ -1175,15 +1271,21 @@ impl Organizer {
             let state = self.load(dir)?;
             let stamp = snapshot(&catalog)?.0;
             let selection = self.select(&state, req, &stamp)?;
-            let Some(updated) = self.apply(&state, edit, &selection)? else {
-                return Ok(self.response(&state, selection, &view));
+            let (mut response, changed_count) = match self.apply(&state, edit, &selection)? {
+                None => (self.response(&state, selection, &view), 0),
+                Some((updated, count)) => {
+                    if snapshot(&catalog)?.0 != stamp {
+                        return Err(CHANGED);
+                    }
+                    let saved = self.save(dir, updated)?;
+                    let refreshed = self.select(&saved, req, &stamp)?;
+                    (self.response(&saved, refreshed, &view), count)
+                }
             };
-            if snapshot(&catalog)?.0 != stamp {
-                return Err(CHANGED);
+            if let Value::Object(ref mut fields) = response {
+                fields.insert("changed_count".into(), changed_count.into());
             }
-            let saved = self.save(dir, updated)?;
-            let refreshed = self.select(&saved, req, &stamp)?;
-            return Ok(self.response(&saved, refreshed, &view));
+            return Ok(response);
         }
         let stamp = snapshot(&catalog)?.0;
         let state = self.load(dir)?;
@@ -1402,6 +1504,7 @@ mod tests {
             .request(&dir.0, &edit(&req, &before, "genre", "remove", &["blue"]))
             .unwrap();
         assert_eq!(after.get("total"), Some(&0usize.into()));
+        assert_eq!(after.get("changed_count"), Some(&2usize.into()));
         assert_eq!(
             org.tags(&dir.0, "a", &tags()).unwrap().get("genre"),
             Some(&parse(r#"["red"]"#))
@@ -1419,6 +1522,151 @@ mod tests {
         assert_eq!(
             org.request(&dir.0, &query).unwrap().get("ids"),
             Some(&parse(r#"["b","c"]"#))
+        );
+    }
+
+    #[test]
+    fn incomplete_sources_preserve_detail_and_block_only_unsafe_edits() {
+        let dir = Temp::new();
+        let all = view("genre");
+        let first = index();
+        let preview = first.request(&dir.0, &all).unwrap();
+        first
+            .request(&dir.0, &edit(&all, &preview, "mood", "set", &["ok"]))
+            .unwrap();
+        drop(first);
+
+        let mut org = Organizer::new();
+        let big = "x".repeat(MAX_VALUE_BYTES + 1);
+        let many = object([(
+            "GENRE",
+            Value::Array((0..65).map(|i| format!("g{i}").into()).collect()),
+        )]);
+        let mixed = object([
+            ("Genre", Value::Array(vec!["kept".into()])),
+            ("genre", Value::Array(vec![big.clone().into()])),
+        ]);
+        let only = object([("GENRE", Value::Array(vec![big.into()]))]);
+        let normal = object([("genre", Value::Array(vec!["kept".into(); 65]))]);
+        for (id, raw) in [("a", &many), ("b", &mixed), ("c", &only), ("d", &normal)] {
+            org.add(id, &object([("title", id.into())]), raw).unwrap();
+        }
+        assert_eq!(org.fields["genre"].row(0).count(), 64);
+        assert_eq!(org.fields["genre"].incomplete, [0, 1, 2]);
+        let before = fs::read(dir.0.join(OVERLAY)).unwrap();
+        for (id, raw) in [("a", &many), ("b", &mixed), ("c", &only)] {
+            let mut expected = raw.clone();
+            put(&mut expected, "mood", parse(r#"["ok"]"#));
+            assert_eq!(org.tags(&dir.0, id, raw).unwrap(), expected);
+            let req = with_filter("title", "is", id);
+            let preview = org.request(&dir.0, &req).unwrap();
+            for mode in ["add", "remove"] {
+                assert_eq!(
+                    org.request(&dir.0, &edit(&req, &preview, "GENRE", mode, &["kept"])),
+                    Err("range")
+                );
+            }
+        }
+        let preview = org.request(&dir.0, &all).unwrap();
+        assert_eq!(
+            org.request(&dir.0, &edit(&all, &preview, "genre", "add", &["new"])),
+            Err("range")
+        );
+        assert_eq!(fs::read(dir.0.join(OVERLAY)).unwrap(), before);
+        let clean = with_filter("title", "is", "d");
+        let preview = org.request(&dir.0, &clean).unwrap();
+        org.request(&dir.0, &edit(&clean, &preview, "genre", "add", &["new"]))
+            .unwrap();
+        assert_eq!(
+            org.tags(&dir.0, "d", &normal).unwrap().get("genre"),
+            Some(&parse(r#"["kept","new"]"#))
+        );
+
+        // Replace with the exact visible prefix. This intentionally hides
+        // the oversized source value. Reset must expose both aliases again.
+        let req = with_filter("title", "is", "b");
+        let preview = org.request(&dir.0, &req).unwrap();
+        let replaced = org
+            .request(&dir.0, &edit(&req, &preview, "genre", "set", &["kept"]))
+            .unwrap();
+        assert_eq!(replaced.get("changed_count"), Some(&1usize.into()));
+        let merged = org.tags(&dir.0, "b", &mixed).unwrap();
+        assert_eq!(merged.get("genre"), Some(&parse(r#"["kept"]"#)));
+        assert!(merged.get("Genre").is_none());
+        assert_eq!(
+            org.request(&dir.0, &edit(&req, &replaced, "genre", "remove", &["kept"])),
+            Err("range")
+        );
+        let reset = org
+            .request(&dir.0, &edit(&req, &replaced, "genre", "reset", &[]))
+            .unwrap();
+        assert_eq!(reset.get("changed_count"), Some(&1usize.into()));
+        let restored = org.tags(&dir.0, "b", &mixed).unwrap();
+        assert_eq!(restored.get("genre"), mixed.get("genre"));
+        assert_eq!(restored.get("Genre"), mixed.get("Genre"));
+    }
+
+    #[test]
+    fn edit_counts_only_changed_tracks_and_preserves_no_op_revisions() {
+        let dir = Temp::new();
+        let org = index();
+        let mut req = view("my_group");
+        put(&mut req, "limit", 1usize.into());
+        let mut preview = org.request(&dir.0, &req).unwrap();
+        assert!(preview.get("changed_count").is_none());
+        for (mode, values, count) in [
+            ("remove", &["absent"][..], 0usize),
+            ("reset", &[], 0),
+            ("add", &["One", "ONE"], 2),
+            ("add", &["one"], 0),
+            ("remove", &["Two"], 1),
+            ("remove", &["Two"], 0),
+            ("reset", &[], 2),
+            ("set", &["One"], 2),
+            ("set", &["One"], 0),
+            ("reset", &[], 2),
+            ("reset", &[], 0),
+        ] {
+            let after = org
+                .request(&dir.0, &edit(&req, &preview, "My Group", mode, values))
+                .unwrap();
+            assert_eq!(after.get("changed_count"), Some(&count.into()), "{mode}");
+            assert_eq!(after.get("total"), Some(&3usize.into()));
+            assert_eq!(preview.get("revision") == after.get("revision"), count == 0);
+            preview = after;
+        }
+    }
+
+    #[test]
+    fn bulk_add_budgets_unique_vectors_before_copying_or_publishing() {
+        let dir = Temp::new();
+        let mut org = Organizer::new();
+        for i in 0..20_000 {
+            let id = format!("r{i}");
+            org.add(&id, &object([("title", id.clone().into())]), &Value::Null)
+                .unwrap();
+        }
+        let req = view("genre");
+        let preview = org.request(&dir.0, &req).unwrap();
+        let long = ["a", "b", "c"].map(|s| s.repeat(MAX_VALUE_BYTES));
+        let values = long.each_ref().map(String::as_str);
+        // One distinct group over 20k rows fits. Combining the same values
+        // with 20k distinct titles exceeds the aggregate construction budget
+        // even though the encoded file alone would fit in 64 MiB.
+        let saved = org
+            .request(&dir.0, &edit(&req, &preview, "genre", "add", &values))
+            .unwrap();
+        assert_eq!(saved.get("changed_count"), Some(&20_000usize.into()));
+        assert_eq!(org.load(&dir.0).unwrap().fields["genre"].groups.len(), 1);
+        let before = fs::read(dir.0.join(OVERLAY)).unwrap();
+        assert_eq!(
+            org.request(&dir.0, &edit(&req, &saved, "title", "add", &values)),
+            Err("range")
+        );
+        assert_eq!(fs::read(dir.0.join(OVERLAY)).unwrap(), before);
+        assert_eq!(
+            org.request(&dir.0, &req).unwrap().get("revision"),
+            saved.get("revision")
         );
     }
 

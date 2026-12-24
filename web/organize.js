@@ -51,7 +51,9 @@ function readViews(key) {
 function checked(reply) {
   if (!reply || !integer(reply.total) || !clean(reply.revision,512) || !reply.revision ||
       !Array.isArray(reply.fields) || !Array.isArray(reply.values) ||
-      !Array.isArray(reply.ids) || reply.ids.length > PAGE || reply.ids.length > reply.total ||
+      !Array.isArray(reply.ids) || !Array.isArray(reply.versions) ||
+      reply.ids.length !== reply.versions.length || !reply.versions.every(v=>/^[0-9a-f]{64}$/.test(v)) ||
+      reply.ids.length > PAGE || reply.ids.length > reply.total ||
       !reply.ids.every(id => clean(id,128) && id) || new Set(reply.ids).size !== reply.ids.length ||
       !(reply.next === null || integer(reply.next))) throw Error();
   return reply;
@@ -626,6 +628,11 @@ export function organize({panel,button,el,call,select,items,scope=defaultScope})
         const t = rows[indexed++];
         if (t && !t.sourceId) tracks.set(t.id,t);
       }
+      if (result.ids.some((id,i)=>tracks.has(id) && tracks.get(id).version!==result.versions[i])) {
+        dispose();
+        root.replaceChildren(el('p','A recording changed. Refresh the collection before editing.','org-empty'));
+        return;
+      }
       const nodes = document.createDocumentFragment();
       let missing = false;
       result.ids.forEach((id,index)=>{
@@ -845,9 +852,11 @@ export function organize({panel,button,el,call,select,items,scope=defaultScope})
           apply.disabled = revise.disabled = cancel.disabled = true;
           message('Updating MPX…');
           try {
-            checked(await call('organize',payload));
+            const applied = checked(await call('organize',payload));
             if (!alive(stamp)) return;
-            refresh(0,'Updated '+count(total)+' in MPX. Original files are unchanged.');
+            if (!integer(applied.changed_count) || applied.changed_count>total) throw Error();
+            refresh(0,(applied.changed_count?'Updated '+count(applied.changed_count)+' in MPX.':'No changes needed.')+
+              ' Original files are unchanged.');
             query.focus();
           } catch (error) {
             if (!alive(stamp)) return;

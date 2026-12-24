@@ -15,6 +15,7 @@ async function run() {
   const base = {op:'organize',field,filters:[],limit:40};
   const values = ['<b>Test</b>','Second'];
   const calls = [], writes = [], errors = [];
+  let stale = true;
   let browser, restore = false, race = true;
   async function read(req=base) {
     const response = await send(req);
@@ -49,7 +50,12 @@ async function run() {
         }
         restore = true;
       }
-      return send({...req,limit:1});
+      const reply = await send({...req,limit:1});
+      if (stale && reply.ok && reply.result.ids.length) {
+        const versions = reply.result.versions;
+        versions[0]=(versions[0][0]==='a'?'b':'a')+versions[0].slice(1);
+      }
+      return reply;
     };
     browser = await chromium.launch({headless:true,chromiumSandbox:true,env:childEnv(),
       args:['--host-resolver-rules=MAP * ~NOTFOUND']});
@@ -75,6 +81,14 @@ async function run() {
     };
     const visible = async locator => locator.waitFor({state:'visible'});
     await p.goto(origin);
+    await p.waitForSelector('#collection[aria-busy=false] .tile');
+    await p.click('#organize');
+    await visible(root.getByText('A recording changed.',{exact:false}));
+    assert.equal(await action('edit').count(),0);
+    assert.equal(await root.locator('.org-track').count(),0);
+    assert.equal(writes.length,0);
+    stale = false;
+    await p.keyboard.press('Escape');
     await open();
     assert.equal(await root.locator('.org-facet').count(),3);
     assert.equal(await root.locator('.org-track').count(),1);

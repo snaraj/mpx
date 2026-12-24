@@ -18,6 +18,7 @@ use std::path::Path;
 const CATALOG: &str = "library.mpx";
 const ROOM: &str = "room.json";
 const MANIFEST: &str = "migration.mpx";
+const MAX_RECORD: u64 = 512;
 
 #[derive(PartialEq)]
 struct Transaction {
@@ -42,6 +43,16 @@ fn hex(s: &str, size: usize) -> bool {
     s.len() == size
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+// A crash in the first store() can leave a partial record before PENDING
+// exists. Never promote or delete it, or accept named transaction outputs.
+pub(super) fn orphan_marker(dir: &Path, name: &str) -> Result<bool> {
+    if !name.strip_prefix(".mpx-").is_some_and(|id| hex(id, 32)) {
+        return Ok(false);
+    }
+    let meta = private_file(&dir.join(name))?.metadata().map_err(|_| IO)?;
+    Ok(meta.mode() & 0o7777 == 0o600 && meta.len() <= MAX_RECORD)
 }
 
 // Compare the file identity as well as its bytes. A rename changes ctime,
@@ -93,8 +104,10 @@ impl Transaction {
         let file = private_file(&dir.join(PENDING))?;
         check(file.metadata().map_err(|_| IO)?.mode() & 0o7777 == 0o600)?;
         let mut data = String::new();
-        file.take(513).read_to_string(&mut data).map_err(|_| IO)?;
-        check(data.len() <= 512)?;
+        file.take(MAX_RECORD + 1)
+            .read_to_string(&mut data)
+            .map_err(|_| IO)?;
+        check(data.len() as u64 <= MAX_RECORD)?;
         let fields: Vec<_> = data.split('\n').collect();
         let ["MPXBOOT1", id, inputs, room, catalog, ""] = fields[..] else {
             return Err(CHANGED);
@@ -188,13 +201,11 @@ pub(super) fn validate_pending(dir: &Path, source: &Path) -> Result<()> {
 pub(crate) fn resume_catalog(dir: &Path, source: &Path) -> Result<Option<usize>> {
     if !exists(dir, PENDING)? {
         if !exists(dir, CATALOG)? {
-            check(!exists(dir, INITIALIZED)?)?;
-            if exists(dir, MANIFEST)? {
-                // Standalone index has no lifecycle owner. Serialize creation
-                // with startup and bind the manifest before the scanner reads it.
-                let _owner = storage::lock(dir)?;
-                begin(dir, source)?;
-            }
+            // Standalone index needs the same durable first-use record even
+            // without a manifest. Otherwise losing the catalog resets all IDs.
+            let _owner = storage::lock(dir)?;
+            check(!exists(dir, "catalog.sqlite")? || exists(dir, MANIFEST)?)?;
+            begin(dir, source)?;
         }
         return Ok(None);
     }
@@ -216,7 +227,7 @@ pub(crate) fn publish_catalog(
     fill: impl FnOnce(&mut File) -> Result<()>,
 ) -> Result<()> {
     if !exists(dir, PENDING)? {
-        check(state.is_none())?;
+        check(state.is_none() && exists(dir, CATALOG)?)?;
         return storage::publish(&dir.join(CATALOG), fill);
     }
     let mut txn = Transaction::read(dir)?;

@@ -84,6 +84,36 @@ fn legacy_needs_manifest_and_cannot_repeat_bootstrap() {
     }
 }
 
+#[test]
+fn first_scan_ignores_only_private_marker_temporaries() {
+    use crate::storage;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = migration_volume();
+    let root = &dir.0;
+    let name = format!(".mpx-{}", storage::nonce().unwrap());
+    let orphan = root.join(&name);
+    storage::store(&orphan, b"MPXBOOT1\npartial").unwrap();
+    for extra in [".mpx-short".to_owned(), format!("{name}-room.json")] {
+        let other = root.join(extra);
+        storage::store(&other, b"unrelated").unwrap();
+        assert!(rescan(root, true).is_err());
+        assert!(!root.join(PENDING).exists());
+        fs::remove_file(other).unwrap();
+    }
+    fs::set_permissions(&orphan, fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(first_scan(root, true).is_err());
+    fs::set_permissions(&orphan, fs::Permissions::from_mode(0o600)).unwrap();
+    let alias = root.join("media/alias");
+    fs::hard_link(&orphan, &alias).unwrap();
+    assert!(first_scan(root, true).is_err());
+    fs::remove_file(alias).unwrap();
+    rescan(root, true).unwrap();
+    assert!(root.join(INITIALIZED).is_file());
+    assert_eq!(fs::read(orphan).unwrap(), b"MPXBOOT1\npartial");
+}
+
+const QUEUED: &str = "0123456789abcdef0123456789abcdef";
+
 fn migration_volume() -> Volume {
     use crate::{json, storage};
     let dir = Volume::new();
@@ -93,20 +123,33 @@ fn migration_volume() -> Volume {
     for name in ["catalog.sqlite", "transport.sqlite", ".mpx-initialized"] {
         fs::write(root.join(name), b"retained").unwrap();
     }
-    let room =
-        json::parse(r#"{"rev":9,"track":null,"playing":false,"queue":["one"],"owner":null}"#)
-            .unwrap();
+    let room = json::object([
+        ("rev", 9usize.into()),
+        ("track", json::Value::Null),
+        ("playing", false.into()),
+        ("queue", json::Value::Array(vec![QUEUED.into()])),
+        ("owner", json::Value::Null),
+    ]);
     let manifest = json::object([
         (
             "identity",
             storage::identity(&media.metadata().unwrap()).into(),
         ),
         ("count", 0usize.into()),
+        ("entries", 1usize.into()),
         ("room", room),
+    ]);
+    let absent = json::object([
+        ("path", crate::codec::sha256(b"one.flac").into()),
+        ("id", QUEUED.into()),
+        ("seq", 1usize.into()),
+        ("present", false.into()),
+        ("sig", "0/0/0/0/0".into()),
+        ("sha256", "".into()),
     ]);
     storage::store(
         &root.join("migration.mpx"),
-        format!("{}\n", manifest.stringify()).as_bytes(),
+        format!("{}\n{}\n", manifest.stringify(), absent.stringify()).as_bytes(),
     )
     .unwrap();
     dir
@@ -123,7 +166,7 @@ fn manifest_import_survives_later_scans_without_replaying() {
     assert_eq!(first.get("rev"), Some(&9usize.into()));
     assert_eq!(
         first.get("queue"),
-        Some(&json::parse(r#"["one"]"#).unwrap())
+        Some(&json::Value::Array(vec![QUEUED.into()]))
     );
     let clear = json::parse(r#"{"op":"control","client":"a","action":"clear","rev":9}"#).unwrap();
     let next = engine.request(&clear).unwrap();
@@ -134,6 +177,42 @@ fn manifest_import_survives_later_scans_without_replaying() {
         fs::read(root.join("transport.sqlite")).unwrap(),
         b"retained"
     );
+}
+
+// A single metadata-only FLAC STREAMINFO block.
+fn recording(media: &Path) -> String {
+    let mut bytes = [0; 42];
+    bytes[..12].copy_from_slice(b"fLaC\x80\0\0\x22\0\x10\0\x10");
+    let format = (44_100u64 << 44) | (1 << 41) | (15 << 36);
+    bytes[18..26].copy_from_slice(&format.to_be_bytes());
+    fs::write(media.join("one.flac"), bytes).unwrap();
+    crate::codec::sha256(&bytes)
+}
+
+#[test]
+fn only_initial_runtime_migration_defers_hashes() {
+    use crate::json;
+    let hash = |engine: Engine| {
+        let page = engine
+            .request(&json::parse(r#"{"op":"search"}"#).unwrap())
+            .unwrap();
+        let item = &page.get("items").unwrap().as_array().unwrap()[0];
+        item.get("sha256").unwrap().as_str().unwrap().to_owned()
+    };
+    for startup in [true, false] {
+        let dir = migration_volume();
+        let root = &dir.0;
+        let expected = recording(&root.join("media"));
+        assert_eq!(hash(rescan(root, true).unwrap()), "");
+        assert_eq!(hash(rescan(root, startup).unwrap()), expected);
+    }
+    let explicit = migration_volume();
+    let expected = recording(&explicit.0.join("media"));
+    assert_eq!(hash(rescan(&explicit.0, false).unwrap()), expected);
+    let fresh = Volume::new();
+    fs::create_dir(fresh.0.join("media")).unwrap();
+    let expected = recording(&fresh.0.join("media"));
+    assert_eq!(hash(rescan(&fresh.0, true).unwrap()), expected);
 }
 
 fn interrupted(root: &Path, step: &'static str) -> String {
@@ -183,7 +262,7 @@ fn migration_restarts_at_every_publication_boundary() {
         assert_eq!(restored.get("rev"), Some(&9usize.into()));
         assert_eq!(
             restored.get("queue"),
-            Some(&json::parse(r#"["one"]"#).unwrap())
+            Some(&json::Value::Array(vec![QUEUED.into()]))
         );
         let next = engine
             .request(
@@ -283,6 +362,37 @@ fn standalone_migration_uses_the_same_recovery_before_index_read() {
 }
 
 #[test]
+fn standalone_first_index_retries_until_commit_then_refuses_catalog_loss() {
+    let dir = Volume::new();
+    let source = Volume::new();
+    let root = &dir.0;
+    let media = &source.0;
+    let catalog = root.join("library.mpx");
+    fs::write(media.join("one.flac"), b"broken").unwrap();
+    assert!(crate::scan(root, media, false).is_err());
+    assert!(root.join(PENDING).is_file() && !root.join(INITIALIZED).exists());
+    assert!(!catalog.exists());
+    assert!(crate::scan(root, &Volume::new().0, false).is_err());
+
+    recording(media);
+    FAIL_AT.set("catalog");
+    assert_eq!(crate::scan(root, media, false), Err(IO));
+    let bytes = fs::read(&catalog).unwrap();
+    assert!(open(root).is_err());
+    assert_eq!(crate::scan(root, media, false), Ok(1));
+    assert_eq!(fs::read(&catalog).unwrap(), bytes);
+    let marker = fs::read(root.join(INITIALIZED)).unwrap();
+    assert!(!marker.is_empty() && !root.join(PENDING).exists());
+
+    for missing in ["library.mpx", "room.json"] {
+        fs::remove_file(root.join(missing)).unwrap();
+        assert_eq!(crate::scan(root, media, false), Err("changed"));
+        assert!(!catalog.exists() && !root.join(PENDING).exists());
+        assert_eq!(fs::read(root.join(INITIALIZED)).unwrap(), marker);
+    }
+}
+
+#[test]
 fn standalone_catalog_does_not_need_a_media_child() {
     let dir = Volume::new();
     let source = Volume::new();
@@ -337,6 +447,68 @@ fn damaged_catalog_and_failed_import_are_never_rebuilt() {
     assert!(rescan(root, false).is_err());
     assert_eq!(fs::read(root.join("catalog.sqlite")).unwrap(), b"retained");
     assert!(!root.join("library.mpx").exists());
+}
+
+#[test]
+fn runtime_checks_never_expire_a_stale_room_or_initialize_a_legacy_one() {
+    use crate::storage;
+    let dir = migration_volume();
+    let root = &dir.0;
+    rescan(root, true).unwrap();
+    let room = root.join("room.json");
+    let lock = root.join("room.lock");
+    let stale = format!(
+        r#"{{"rev":9,"track":"{QUEUED}","playing":true,"queue":[],"owner":"a","heartbeat":1}}"#
+    );
+    storage::store(&room, stale.as_bytes()).unwrap();
+    let stamp = storage::signature(&room.metadata().unwrap());
+    check_layout(root).unwrap(); // Health preflight, without a live socket.
+    run("check", root).unwrap();
+    rescan(root, true).unwrap();
+    assert_eq!(fs::read_to_string(&room).unwrap(), stale);
+    assert_eq!(storage::signature(&room.metadata().unwrap()), stamp);
+
+    fs::remove_file(&room).unwrap();
+    fs::remove_file(&lock).unwrap();
+    storage::store(&root.join(INITIALIZED), b"").unwrap();
+    run("check", root).unwrap();
+    assert!(!room.exists() && !lock.exists());
+}
+
+#[test]
+fn damaged_or_lost_initialized_room_blocks_checks_and_catalog_replacement() {
+    use crate::storage;
+    let dir = Volume::new();
+    let root = &dir.0;
+    rescan(root, true).unwrap();
+    let room = root.join("room.json");
+    let catalog = root.join("library.mpx");
+    let stamp = storage::signature(&catalog.metadata().unwrap());
+    fs::remove_file(root.join("room.lock")).unwrap();
+    let refused = || {
+        assert!(check_layout(root).is_err());
+        assert!(run("check", root).is_err());
+        for startup in [true, false] {
+            assert!(rescan(root, startup).is_err());
+        }
+        assert_eq!(storage::signature(&catalog.metadata().unwrap()), stamp);
+        assert!(!root.join("room.lock").exists());
+    };
+    for bad in [
+        b"{".as_slice(),
+        b"{}",
+        br#"{"rev":7,"track":null,"playing":true,"owner":null,"queue":[]}"#,
+    ] {
+        storage::store(&room, bad).unwrap();
+        refused();
+        assert_eq!(fs::read(&room).unwrap(), bad);
+    }
+    fs::remove_file(&room).unwrap();
+    refused();
+    assert!(!room.exists());
+    symlink("library.mpx", &room).unwrap();
+    refused();
+    assert!(room.is_symlink());
 }
 
 #[test]

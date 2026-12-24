@@ -62,7 +62,9 @@ python3 -IB /path/to/migrate.py "$PWD/catalog.sqlite" "$PWD/transport.sqlite" "$
 ```
 
 Keep the export private. The new program validates the root, imports
-the identity map and queue and builds a separate snapshot. Check counts,
+the identity map and queue and builds a separate snapshot. On first migrated startup, hashes are deferred until
+preparation. An explicit full scan computes any remaining unverified digests.
+The native scanner ignores checksums supplied in the export. Check counts,
 representative file hashes, queue and edits before retiring any backup.
 Rollback retains the old databases but does not replay new native edits.
 

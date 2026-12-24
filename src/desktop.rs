@@ -9,7 +9,7 @@ use crate::{
 };
 use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 // One monotonic deadline is assigned *before* queue admission. The same
@@ -19,14 +19,20 @@ use std::time::{Duration, Instant};
 #[derive(Clone)]
 pub(crate) struct Request {
     until: Option<Instant>,
-    cancelled: Arc<Mutex<bool>>,
+    cancellation: Arc<Mutex<Cancellation>>,
+}
+
+#[derive(Default)]
+struct Cancellation {
+    cancelled: bool,
+    gate: Weak<Gate>,
 }
 
 impl Request {
     pub(crate) fn new(until: Option<Instant>) -> Self {
         Self {
             until,
-            cancelled: Arc::default(),
+            cancellation: Arc::default(),
         }
     }
 
@@ -38,7 +44,7 @@ impl Request {
                 self.until
                     .unwrap_or_else(|| start + Duration::from_secs(30)),
             ),
-            cancelled: self.cancelled.clone(),
+            cancellation: self.cancellation.clone(),
         }
     }
 
@@ -47,7 +53,7 @@ impl Request {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        if *self.cancelled.lock().map_err(|_| IO)? || self.expired(Instant::now()) {
+        if self.cancellation.lock().map_err(|_| IO)?.cancelled || self.expired(Instant::now()) {
             return Err(IO);
         }
         Ok(())
@@ -65,19 +71,18 @@ impl Request {
     // Returns true only if a successful reply is still admissible. Wake
     // permit waiters even when a different request still owns the pipes.
     pub(crate) fn cancel(&self) -> bool {
-        let live = {
-            let mut cancelled = self.cancelled.lock().unwrap_or_else(|e| e.into_inner());
-            if *cancelled {
+        let (live, gate) = {
+            let mut state = self.cancellation.lock().unwrap_or_else(|e| e.into_inner());
+            if state.cancelled {
                 return false;
             }
-            let live = !self.expired(Instant::now());
-            *cancelled = true;
-            live
+            state.cancelled = true;
+            (!self.expired(Instant::now()), state.gate.upgrade())
         };
-        if let Some((lock, wake)) = SLOTS.get() {
+        if let Some(gate) = gate {
             // Synchronize with the check immediately before wait_timeout.
-            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            wake.notify_all();
+            let _guard = gate.lock.lock().unwrap_or_else(|e| e.into_inner());
+            gate.wake.notify_all();
         }
         live
     }
@@ -91,8 +96,8 @@ impl Request {
         } else {
             remaining
         };
-        let cancelled = self.cancelled.lock().map_err(|_| IO)?;
-        if *cancelled || self.expired(Instant::now()) {
+        let state = self.cancellation.lock().map_err(|_| IO)?;
+        if state.cancelled || self.expired(Instant::now()) {
             return Err(IO);
         }
         match out.write(bytes) {
@@ -108,18 +113,40 @@ impl Request {
 // cover art. Periodically admit background work even during long playback.
 #[derive(Default)]
 struct Pending {
-    active: bool,
+    active: Option<Request>,
+    closed: bool,
     foreground: u32,
     background: u32,
     burst: u8,
 }
-static SLOTS: OnceLock<(Mutex<Pending>, Condvar)> = OnceLock::new();
-struct Permit;
-impl Permit {
-    fn wait(priority: bool, request: &Request) -> Result<Self> {
+#[derive(Default)]
+struct Gate {
+    lock: Mutex<Pending>,
+    wake: Condvar,
+}
+
+impl Gate {
+    fn stop(&self) {
+        let active = {
+            let mut state = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            self.wake.notify_all();
+            state.active.clone()
+        };
+        if let Some(request) = active {
+            request.cancel();
+        }
+    }
+}
+
+struct Permit<'a>(&'a Gate);
+impl<'a> Permit<'a> {
+    fn wait(gate: &'a Arc<Gate>, priority: bool, request: &Request) -> Result<Self> {
         request.remaining()?;
-        let (lock, wake) = SLOTS.get_or_init(Default::default);
-        let mut state = lock.lock().map_err(|_| IO)?;
+        // Register before taking the gate. Cancellation releases its own
+        // mutex before notifying this pipe, and never locks the other one.
+        request.cancellation.lock().map_err(|_| IO)?.gate = Arc::downgrade(gate);
+        let mut state = gate.lock.lock().map_err(|_| IO)?;
         if priority {
             state.foreground += 1
         } else {
@@ -128,16 +155,16 @@ impl Permit {
         loop {
             // Check even on a wake that makes us eligible. Timeout or
             // cancellation must also withdraw this waiter's priority claim.
-            let Ok(left) = request.remaining() else {
+            let Some(left) = request.remaining().ok().filter(|_| !state.closed) else {
                 if priority {
                     state.foreground -= 1;
                 } else {
                     state.background -= 1;
                 }
-                wake.notify_all();
+                gate.wake.notify_all();
                 return Err(IO);
             };
-            let blocked = state.active
+            let blocked = state.active.is_some()
                 || if priority {
                     state.burst >= 6 && state.background > 0
                 } else {
@@ -146,9 +173,9 @@ impl Permit {
             if !blocked {
                 break;
             }
-            state = wake.wait_timeout(state, left).map_err(|_| IO)?.0;
+            state = gate.wake.wait_timeout(state, left).map_err(|_| IO)?.0;
         }
-        state.active = true;
+        state.active = Some(request.clone());
         if priority {
             state.foreground -= 1;
             state.burst = state.burst.saturating_add(1);
@@ -156,17 +183,14 @@ impl Permit {
             state.background -= 1;
             state.burst = 0;
         }
-        Ok(Self)
+        Ok(Self(gate))
     }
 }
-impl Drop for Permit {
+impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        if let Some((lock, wake)) = SLOTS.get() {
-            if let Ok(mut state) = lock.lock() {
-                state.active = false;
-                wake.notify_all();
-            }
-        }
+        let mut state = self.0.lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.active = None;
+        self.0.wake.notify_all();
     }
 }
 #[repr(C)]
@@ -176,6 +200,7 @@ struct Descriptor {
     revents: i16,
 }
 extern "C" {
+    fn atexit(callback: extern "C" fn()) -> i32;
     fn poll(descriptors: *mut Descriptor, count: u32, ms: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
 }
@@ -215,7 +240,30 @@ use std::{
 const PROXY: &str = "kubectl -n mpx exec -i deployment/library-mpx -c mpx -- /app/mpx proxy";
 static LOCAL: OnceLock<Engine> = OnceLock::new();
 static DIR: OnceLock<PathBuf> = OnceLock::new();
-static HOST: Mutex<Option<Channel>> = Mutex::new(None);
+static HOST: OnceLock<Hosted<Channel>> = OnceLock::new();
+trait Connection {
+    fn send(&mut self, data: &str, request: &Request) -> Result<V>;
+}
+
+struct Pipeline<C> {
+    gate: Arc<Gate>,
+    channel: Mutex<Option<C>>,
+}
+
+impl<C> Pipeline<C> {
+    fn new() -> Self {
+        Self {
+            gate: Arc::default(),
+            channel: Mutex::new(None),
+        }
+    }
+}
+
+struct Hosted<C> {
+    main: Pipeline<C>,
+    organizer: Pipeline<C>,
+}
+
 struct Channel {
     child: Child,
     reader: BufReader<ChildStdout>,
@@ -247,13 +295,20 @@ impl Channel {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| IO)?;
-        let reader = BufReader::new(child.stdout.take().ok_or(IO)?);
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(IO);
+        };
+        let reader = BufReader::new(stdout);
         let connected = Self { child, reader };
         nonblock(connected.reader.get_ref().as_raw_fd())?;
         nonblock(connected.child.stdin.as_ref().ok_or(IO)?.as_raw_fd())?;
         request.check()?;
         Ok(connected)
     }
+}
+impl Connection for Channel {
     fn send(&mut self, data: &str, request: &Request) -> Result<V> {
         let pipe = self.child.stdin.as_mut().ok_or(IO)?;
         exchange(pipe, &mut self.reader, data, request)
@@ -308,49 +363,86 @@ fn exchange(
     request.check()?;
     Ok(result)
 }
-fn with_permit(
-    req: &V,
-    request: &Request,
-    send: impl FnOnce(&str, &Request) -> Result<V>,
-) -> Result<V> {
-    let bytes = req.stringify();
-    if bytes.len() > 65535 {
-        return Err("invalid");
+impl<C: Connection> Hosted<C> {
+    fn new() -> Self {
+        Self {
+            main: Pipeline::new(),
+            organizer: Pipeline::new(),
+        }
     }
-    let _permit = Permit::wait(
-        matches!(string(req, "op")?, "state" | "control" | "read" | "detail"),
-        request,
-    )?;
-    request.check()?;
-    send(&bytes, request)
+
+    // An admitted organizer query can outlast the playback lease. Keep
+    // both previews and edits on one separate, lazily connected pipe.
+    fn request(
+        &self,
+        req: &V,
+        request: &Request,
+        connect: impl FnOnce(&Request) -> Result<C>,
+    ) -> Result<V> {
+        let op = string(req, "op")?;
+        let pipeline = if op == "organize" {
+            &self.organizer
+        } else {
+            &self.main
+        };
+        let bytes = req.stringify();
+        if bytes.len() > 65535 {
+            return Err("invalid");
+        }
+        let _permit = Permit::wait(
+            &pipeline.gate,
+            matches!(op, "state" | "control" | "read" | "detail"),
+            request,
+        )?;
+        // A permit is exclusive. Never introduce a second unbounded wait for
+        // the channel, including during shutdown.
+        request.check()?;
+        let mut channel = pipeline.channel.try_lock().map_err(|_| IO)?;
+        if channel.is_none() {
+            request.check()?;
+            *channel = Some(connect(request)?)
+        }
+        request.check()?;
+        let response = channel.as_mut().ok_or(IO)?.send(&bytes, request);
+        let Ok(V::Object(mut fields)) = response else {
+            // Failed exchanges may have partially sent a frame or left a
+            // reply pending. Discard only this pipe. Never retry or fall back
+            // to the other pipe, even if the outcome of a mutation is unknown.
+            *channel = None;
+            return Err(IO);
+        };
+        if fields.get("ok") == Some(&V::Bool(true)) {
+            fields.remove("result").ok_or(IO)
+        } else {
+            Err(match fields.get("error").and_then(V::as_str) {
+                Some("changed") => "changed",
+                Some("invalid") => "invalid",
+                Some("missing") => "missing",
+                Some("range") => "range",
+                _ => IO,
+            })
+        }
+    }
+
+    fn close(&self) {
+        // Stop admission and interrupt both polls before waiting for either
+        // channel. Taking each handle runs Channel::drop exactly once.
+        self.main.gate.stop();
+        self.organizer.gate.stop();
+        for pipeline in [&self.main, &self.organizer] {
+            let channel = pipeline
+                .channel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            drop(channel);
+        }
+    }
 }
 
-fn remote(bytes: &str, request: &Request) -> Result<V> {
-    // A permit is exclusive. Never introduce a second unbounded wait for
-    // the channel, including during shutdown.
-    request.check()?;
-    let mut channel = HOST.try_lock().map_err(|_| IO)?;
-    if channel.is_none() {
-        *channel = Some(Channel::connect(request)?)
-    }
-    request.check()?;
-    let response = channel.as_mut().ok_or(IO)?.send(bytes, request);
-    let Ok(V::Object(mut fields)) = response else {
-        // Failed exchanges may have partially sent a frame or left a
-        // reply pending. Never reuse the channel or retry the command.
-        *channel = None;
-        return Err(IO);
-    };
-    if fields.get("ok") == Some(&V::Bool(true)) {
-        fields.remove("result").ok_or(IO)
-    } else {
-        Err(match fields.get("error").and_then(V::as_str) {
-            Some("changed") => "changed",
-            Some("invalid") => "invalid",
-            Some("missing") => "missing",
-            Some("range") => "range",
-            _ => IO,
-        })
+extern "C" fn close_host() {
+    if let Some(host) = HOST.get() {
+        host.close();
     }
 }
 // Editorial notes are local-only. Lookup keys and arbitrary fields from
@@ -454,7 +546,9 @@ pub(crate) fn desktop_request(hosted: bool, req: &V, request: &Request) -> Resul
     request.check()?;
     let op = string(req, "op")?;
     let mut data = if hosted {
-        with_permit(req, request, remote)?
+        HOST.get()
+            .ok_or(IO)?
+            .request(req, request, Channel::connect)?
     } else {
         let engine = LOCAL.get().ok_or(IO)?;
         request.check()?;
@@ -479,10 +573,17 @@ pub fn open(folder: Option<PathBuf>) -> Result<()> {
         DIR.set(dir).map_err(|_| IO)?;
         LOCAL.set(local).map_err(|_| IO)?;
     }
-    let result = mac::run(LOCAL.get().is_some(), transport);
-    if let Ok(mut channel) = HOST.lock() {
-        *channel = None
+    if transport {
+        // Cocoa's terminate: can exit without returning from the run loop.
+        // SAFETY: the callback only uses process-lifetime state, is
+        // idempotent, and is registered before any child can be started.
+        if unsafe { atexit(close_host) } != 0 {
+            return Err(IO);
+        }
+        HOST.set(Hosted::new()).map_err(|_| IO)?;
     }
+    let result = mac::run(LOCAL.get().is_some(), transport);
+    close_host();
     result
 }
 
@@ -512,16 +613,181 @@ mod tests {
         Request::new(Some(Instant::now() + Duration::from_millis(ms)))
     }
 
+    // The production admission, reuse and error paths run unchanged. Only
+    // the child endpoints are replaced by two pairs of anonymous pipes.
+    struct NativePipe {
+        writer: File,
+        reader: BufReader<File>,
+    }
+
+    impl Connection for NativePipe {
+        fn send(&mut self, bytes: &str, request: &Request) -> Result<V> {
+            exchange(&mut self.writer, &mut self.reader, bytes, request)
+        }
+    }
+
+    fn connection() -> (NativePipe, File, File) {
+        let (input, writer) = pipes();
+        let (output, reply) = pipes();
+        (
+            NativePipe {
+                writer,
+                reader: BufReader::new(output),
+            },
+            input,
+            reply,
+        )
+    }
+
+    fn received(input: &mut File, expected: &V) {
+        ready(input.as_raw_fd(), 1, &timed(2000)).unwrap();
+        let mut bytes = [0u8; 512];
+        let n = input.read(&mut bytes).unwrap();
+        assert_eq!(
+            &bytes[..n],
+            format!("{}\n", expected.stringify()).as_bytes()
+        );
+    }
+
+    const OK: &[u8] = b"{\"ok\":true,\"result\":true}\n";
+
+    #[test]
+    fn admitted_organizer_does_not_hold_the_playback_pipe_or_permit() {
+        let host = Hosted::new();
+        let (main, mut playback, mut answer) = connection();
+        let (organizer, mut bulk, mut release) = connection();
+        let state = json::parse(r#"{"op":"state","client":"test"}"#).unwrap();
+        let browse = json::parse(r#"{"op":"organize","field":"genre"}"#).unwrap();
+        let edit = json::parse(r#"{"op":"organize","edit":{"mode":"reset"}}"#).unwrap();
+        answer.write_all(OK).unwrap();
+        assert_eq!(
+            host.request(&state, &timed(1000), |_| Ok(main)),
+            Ok(V::Bool(true))
+        );
+        received(&mut playback, &state);
+        assert!(host.organizer.channel.lock().unwrap().is_none());
+
+        thread::scope(|scope| {
+            let job = scope.spawn(|| host.request(&browse, &timed(5000), |_| Ok(organizer)));
+            // Wait for actual admission, then withhold this reply until all
+            // playback requests have finished. No lease-length sleep needed.
+            received(&mut bulk, &browse);
+            for req in [
+                state.clone(),
+                json::parse(r#"{"op":"control","action":"pause","rev":1}"#).unwrap(),
+                json::parse(r#"{"op":"read"}"#).unwrap(),
+                json::parse(r#"{"op":"artist"}"#).unwrap(),
+            ] {
+                answer.write_all(OK).unwrap();
+                assert_eq!(
+                    host.request(&req, &timed(500), |_| panic!("unexpected reconnect")),
+                    Ok(V::Bool(true))
+                );
+                received(&mut playback, &req);
+            }
+            // A concurrent edit must still serialize with the query, and
+            // expire without creating a third connection or sending bytes.
+            assert_eq!(
+                host.request(&edit, &timed(60), |_| panic!("unexpected reconnect")),
+                Err(IO)
+            );
+            assert_eq!(
+                bulk.read(&mut [0; 1]).unwrap_err().kind(),
+                ErrorKind::WouldBlock
+            );
+            release.write_all(OK).unwrap();
+            assert_eq!(job.join().unwrap(), Ok(V::Bool(true)));
+        });
+        release.write_all(OK).unwrap();
+        assert_eq!(
+            host.request(&edit, &timed(1000), |_| panic!("unexpected reconnect")),
+            Ok(V::Bool(true))
+        );
+        received(&mut bulk, &edit);
+        host.close();
+        assert_eq!(playback.read(&mut [0; 1]).unwrap(), 0);
+        assert_eq!(bulk.read(&mut [0; 1]).unwrap(), 0);
+    }
+
+    #[test]
+    fn failed_organizer_connect_or_reply_never_retries_or_evicts_playback() {
+        let host = Hosted::new();
+        let (main, mut playback, mut answer) = connection();
+        let state = json::parse(r#"{"op":"state"}"#).unwrap();
+        let edit = json::parse(r#"{"op":"organize","edit":{"mode":"set"}}"#).unwrap();
+        answer.write_all(OK).unwrap();
+        assert_eq!(
+            host.request(&state, &timed(1000), |_| Ok(main)),
+            Ok(V::Bool(true))
+        );
+        received(&mut playback, &state);
+        assert_eq!(host.request(&edit, &timed(1000), |_| Err(IO)), Err(IO));
+        assert!(host.organizer.channel.lock().unwrap().is_none());
+        let (organizer, mut bulk, reply) = connection();
+        drop(reply); // The mutation is sent, but its outcome is unknown.
+        assert_eq!(
+            host.request(&edit, &timed(1000), |_| Ok(organizer)),
+            Err(IO)
+        );
+        received(&mut bulk, &edit);
+        assert_eq!(bulk.read(&mut [0; 1]).unwrap(), 0);
+        assert!(host.organizer.channel.lock().unwrap().is_none());
+        assert_eq!(
+            playback.read(&mut [0; 1]).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        answer.write_all(OK).unwrap();
+        assert_eq!(
+            host.request(&state, &timed(1000), |_| panic!("main pipe lost")),
+            Ok(V::Bool(true))
+        );
+        received(&mut playback, &state);
+    }
+
+    #[test]
+    fn closing_both_pipes_interrupts_active_polls_and_prevents_reopening() {
+        let host = Hosted::new();
+        let (main, mut playback, _answer) = connection();
+        let (organizer, mut bulk, _release) = connection();
+        let state = json::parse(r#"{"op":"state"}"#).unwrap();
+        let query = json::parse(r#"{"op":"organize"}"#).unwrap();
+        thread::scope(|scope| {
+            let first = scope.spawn(|| host.request(&state, &timed(5000), |_| Ok(main)));
+            let second = scope.spawn(|| host.request(&query, &timed(5000), |_| Ok(organizer)));
+            received(&mut playback, &state);
+            received(&mut bulk, &query);
+            let started = Instant::now();
+            host.close();
+            assert_eq!(first.join().unwrap(), Err(IO));
+            assert_eq!(second.join().unwrap(), Err(IO));
+            assert!(started.elapsed() < Duration::from_secs(2));
+        });
+        host.close();
+        for req in [&state, &query] {
+            assert_eq!(
+                host.request(req, &timed(500), |_| panic!("reopened after shutdown")),
+                Err(IO)
+            );
+        }
+        assert_eq!(playback.read(&mut [0; 1]).unwrap(), 0);
+        assert_eq!(bulk.read(&mut [0; 1]).unwrap(), 0);
+    }
+
     #[test]
     fn queued_mutations_expire_or_cancel_before_the_permit_is_released() {
-        let owner = Permit::wait(true, &timed(5000)).unwrap();
+        let host = Hosted::new();
+        let owner = Permit::wait(&host.main.gate, true, &timed(5000)).unwrap();
+        let organizer = Permit::wait(&host.organizer.gate, false, &timed(5000)).unwrap();
         let edit = timed(5000);
         let (mut input, writer) = pipes();
-        let run = |payload: &str, request: &Request, mut writer: File| {
+        let run = |payload: &str, request: &Request, writer: File| {
             let value = json::parse(payload).unwrap();
-            with_permit(&value, request, |data, request| {
-                request.write(&mut writer, data.as_bytes())?;
-                Ok(V::Null)
+            host.request(&value, request, |_| {
+                let (reader, _) = pipes();
+                Ok(NativePipe {
+                    writer,
+                    reader: BufReader::new(reader),
+                })
             })
         };
         thread::scope(|scope| {
@@ -543,12 +809,11 @@ mod tests {
             // Synchronize on actual admission rather than sleeping before
             // cancellation. Both waiters must leave while the owner is busy.
             let limit = Instant::now() + Duration::from_secs(2);
-            let slots = &SLOTS.get().unwrap().0;
             loop {
-                let waiting = {
-                    let state = slots.lock().unwrap();
-                    (state.foreground, state.background)
-                };
+                let waiting = (
+                    host.main.gate.lock.lock().unwrap().foreground,
+                    host.organizer.gate.lock.lock().unwrap().background,
+                );
                 if waiting == (1, 1) {
                     break;
                 }
@@ -558,15 +823,18 @@ mod tests {
             assert!(edit.cancel());
             assert_eq!(bulk.join().unwrap(), Err(IO));
             assert_eq!(control.join().unwrap(), Err(IO));
-            let state = slots.lock().unwrap();
-            assert!(state.active);
-            assert_eq!((state.foreground, state.background), (0, 0));
+            for gate in [&host.main.gate, &host.organizer.gate] {
+                let state = gate.lock.lock().unwrap();
+                assert!(state.active.is_some());
+                assert_eq!((state.foreground, state.background), (0, 0));
+            }
         });
         drop(owner);
+        drop(organizer);
         assert_eq!(input.read(&mut [0; 1]).unwrap(), 0);
         // Abandoned priority claims must not starve the next control or art.
         for priority in [false, true] {
-            drop(Permit::wait(priority, &timed(1000)).unwrap());
+            drop(Permit::wait(&host.main.gate, priority, &timed(1000)).unwrap());
         }
     }
 

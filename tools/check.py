@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import runpy
 from pathlib import Path
 import shutil
 import stat
@@ -24,7 +25,7 @@ PUBLIC = {
     "src/runtime": ("activity.rs", "bootstrap.rs", "linux.rs", "proxy.rs", "tests.rs"),
     "mpx": ("__init__.py", "__main__.py", "catalog.py", "probe.py",
             "service.py", "sleeves.py", "runtime.py"),
-    "tests": ("__init__.py", "large.cjs", "organize.cjs", "test_folder.py", "collection.cjs", "slow.cjs", "lyric-versions.cjs", "portable.cjs", "test_portable.py", "player.cjs", "test_probe.py", "test_server.py",
+    "tests": ("__init__.py", "large.cjs", "organize.cjs", "test_folder.py", "test_migration.py", "collection.cjs", "slow.cjs", "lyric-versions.cjs", "portable.cjs", "test_portable.py", "player.cjs", "test_probe.py", "test_server.py",
               "test_transfer.py", "test_runtime.py", "test_reconcile.py", "test_image.py", "recovery.cjs"),
     "tools": ("migrate.py", "portable.py", "bundle.py", "bench.py", "check.py", "delivery.sh", "client.cjs", "demo.py", "play", "play-cluster",
               "transfer.py", "verify_audio.py"),
@@ -102,7 +103,10 @@ def run_gate(work, env):
                     "--no-color", "--ignore-gitleaks-allow", "."],
                    cwd=work, env=env, check=True)
 
+    # Audit the exact staged compiler inputs before uploading any archive.
+    runpy.run_path(str(work / "packaging/build.py"))["sources"]()
     native(work, env, test=True)
+    env = {**env, 'MPX_TEST_BINARY': str(native(work,env))}
     for rel in paths:
         if rel.suffix == ".py":
             compile((work / rel).read_bytes(), str(rel), "exec", dont_inherit=True)

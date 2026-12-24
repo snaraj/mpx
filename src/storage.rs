@@ -73,7 +73,7 @@ fn state_mode(mode: u32, same_group: bool) -> bool {
     mode & 0o077 == 0 || (same_group && mode & 0o7777 == 0o2770)
 }
 
-fn state_fd(path: &Path) -> Result<File> {
+pub(crate) fn state_fd(path: &Path) -> Result<File> {
     let dir = OpenOptions::new()
         .read(true)
         .custom_flags(FLAGS | DIRECTORY)

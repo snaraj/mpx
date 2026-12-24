@@ -29,7 +29,7 @@ Values are trimmed. Comparisons use Unicode lowercase and preserve accents. Repe
 
 Field names are lowercased. Spaces, hyphens, underscores and dots become a single underscore between words. For example, `My Group` and `my-group` both become `my_group`. Common aliases include `ALBUMARTIST` for `album_artist` and `Record Label` for `label`. MPX collects usable values from tag arrays first and fills missing standard fields from the catalog. Blank strings, nulls and absent fields contribute no value. Track and disc numbers of zero in catalog summaries are treated as missing.
 
-The overlay affects Organize and the tags in track details. Catalog summaries, regular search, artist pages and audio properties continue to use the source catalog. Technical fields such as codec, sample rate, size and duration are read-only. Identifiers, paths, artwork and lyrics are excluded from edits.
+Replaced recordings require refreshing an older collection window before editing. The overlay affects Organize and the tags in track details. Catalog summaries, regular search, artist pages and audio properties continue to use the source catalog. Technical fields such as codec, sample rate, size and duration are read-only. Identifiers, paths, artwork and lyrics are excluded from edits.
 
 MPX saves changes by copy ID in `organize.mpx` in the state directory. Edits survive row reordering and temporary absence if a copy returns with the same ID. A different ID will not inherit them. A writer rechecks the preview revision and count under a lock and publishes the checksummed overlay by atomic replacement. Keep this file with the state backup.
 
@@ -37,12 +37,12 @@ MPX saves changes by copy ID in `organize.mpx` in the state directory. Edits sur
 
 - The interface shows 40 tracks per page and accepts up to 24 filters, 32 saved views per source and 32 values per edit. The service returns up to 200 facet entries. Use the column's Find box to surface less frequent values.
 - The service allows 16 query words and 32 filters. Search uses substrings without a query language. Numeric thresholds compare finite numbers. Other thresholds compare lowercase text in lexical order.
-- Normalized field names are limited to 64 UTF-8 bytes. The index accepts up to 64 distinct original strings per track and field, each up to 1,024 bytes. Oversized source values are skipped. Keep long notes outside the organizer.
+- Normalized field names are limited to 64 UTF-8 bytes. The index accepts up to 64 distinct original strings per track and field, each up to 1,024 bytes. Oversized source values stay in the original tags. Add and Remove refuse to overwrite an incompletely indexed field. Keep long notes outside the organizer.
 - The overlay is limited to 64 MiB, 128 edited fields, one million track-field overrides and eight million value assignments. An empty override still occupies a track-field entry. Absent copies still count toward the limits.
 
 ## 100K benchmark
 
-The supplied Mac measurement of `full_catalog_100k` before the final organizer changes reached **168,263,680 bytes peak RSS** (160.47 MiB). Load took 1,437 ms, prefix lookup 6.877 ms, first facet 2,344.19 ms, filtered lookup 0.951 ms, distinct titles 25.36 ms and reload 1,437 ms. This is one synthetic catalog run. The first facet includes building the organizer on demand.
+An early Mac measurement of `full_catalog_100k` before the final organizer changes reached **168,263,680 bytes peak RSS** (160.47 MiB). Load took 1,437 ms, prefix lookup 6.877 ms, first facet 2,344.19 ms, filtered lookup 0.951 ms, distinct titles 25.36 ms and reload 1,437 ms. This is one synthetic catalog run. The first facet includes building the organizer on demand.
 
 For a narrower comparison, `organize::tests::synthetic_100k` constructs 100,000 synthetic copies with 1.1 million indexed values, including unique titles and two genres per track. It checks counts, filtered search, the 200-title cap, a collection-wide edit and a reload with only one copy present. Before compaction, three fresh optimized test processes on macOS peaked at 67.98, 64.84 and 68.34 MiB. These measurements include the test process and exclude the rest of the live catalog, UI and playback. They cannot establish a memory ceiling on ARM Linux.
 

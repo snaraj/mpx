@@ -449,7 +449,12 @@ class ToolchainTests(unittest.TestCase):
             self.assertEqual(native, {LIBRARY: {**PACKAGE, "sha256": "f" * 64}})
             self.assertEqual(linked, {rust.name: "f" * 64})
             owner.assert_called_once_with(Path("/usr/lib") / LIBRARY)
-            for bad in ("LOAD mpx.o\n", valid + "LOAD /other.lib\n", valid + "LOAD /usr/lib/other.so\n"):
+            stub = valid + "LOAD linker stubs\n"
+            inputs.write_text(stub)
+            self.assertEqual(verifier.linked_inputs(link, self.compiler), (native, linked))
+            (link / "linker stubs").write_bytes(b"not a generated veneer")
+            for bad in (stub, stub.rstrip() + "-extra\n", "LOAD mpx.o\n",
+                        valid + "LOAD /other.lib\n", valid + "LOAD /usr/lib/other.so\n"):
                 inputs.write_text(bad)
                 with self.assertRaises(ValueError):
                     verifier.linked_inputs(link, self.compiler)
