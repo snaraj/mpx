@@ -315,7 +315,10 @@ function pump(){
         if(!key||active.has(key))continue;
         if(!node.isConnected){forget(node);continue;}
         const local=onDisk.has(key);
-        if(!local&&batchRequest&&!missed.has(key))continue;
+        // Playback can leave the entire miss backlog outside the viewport.
+        // If probes are throttled, let visible covers use originals directly.
+        const saturated=missed.size>=32;
+        if(!local&&batchRequest&&!missed.has(key)&&!(saturated&&group===visible))continue;
         if(!local&&slow>=(idle?1:3))continue;
         if(idle&&background>=CARD_LIMIT)return;
         if(idle)background++;

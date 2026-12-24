@@ -271,7 +271,55 @@ async function visual(browser) {
             holder.remove();
           }
         },rows);
-        assert.deepEqual(fairness,[256,256],'Missing previews starved original covers');
+        assert.equal(fairness[0],256,'Missing previews starved original covers');
+        assert.ok(fairness[1]>0&&fairness[1]<=256,'Repeated preview misses');
+        const transition=await page.evaluate(async rows=>{
+          const api=await import('/visual.js');
+          const audio=document.getElementById('audio'),fetchReal=window.fetch;
+          const canvas=document.createElement('canvas');
+          const pic=await new Promise(resolve=>canvas.toBlob(resolve));
+          const holder=document.createElement('div'),nodes=[];
+          holder.hidden=true;
+          document.body.prepend(holder);
+          let probes=0,unblock;
+          const gate=new Promise(resolve=>{unblock=resolve;});
+          const add=(id,container)=>{
+            const node=document.createElement('span');
+            node.textContent='visible';
+            container.prepend(node);
+            nodes.push(node);
+            api.sleeve(node,id.toString(16).padStart(64,'0'));
+            return node;
+          };
+          try{
+            window.fetch=async(path,opts)=>{
+              if(!String(path).endsWith('/small'))return fetchReal(path,opts);
+              await gate;
+              return new Response(pic);
+            };
+            api.primeShelf({items:rows,previews:true},async(op,{hashes})=>{
+              probes+=hashes.length;
+              return {count:hashes.length,pictures:{}};
+            });
+            for(let k=500;k<548;k++)add(k,holder);
+            for(let i=0;i<60&&probes<35;i++)await new Promise(requestAnimationFrame);
+            // Suspend idle work without starting audio. The missed keys are
+            // now offscreen and cannot drain until after playback.
+            Object.defineProperty(audio,'paused',{configurable:true,value:false});
+            const front=add(800,document.body);
+            front.scrollIntoView();
+            unblock();
+            for(let i=0;i<90&&!front.firstChild?.naturalWidth;i++)await new Promise(requestAnimationFrame);
+            return [probes>=35,!!front.firstChild?.naturalWidth];
+          }finally{
+            unblock();
+            delete audio.paused;
+            window.fetch=fetchReal;
+            for(const node of nodes){api.dropSleeve(node);node.remove();}
+            holder.remove();
+          }
+        },rows);
+        assert.deepEqual(transition,[true,true],'Offscreen preview misses blocked playback scrolling');
         assert.equal(await page.evaluate(async()=>{
           try { await (await import('/visual.js')).clearVisuals();return false; }
           catch {return true;}
