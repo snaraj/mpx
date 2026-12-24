@@ -40,6 +40,8 @@ async function exercise() {
     page.setDefaultTimeout(18000);
   };
   try{
+    await require('./visual.cjs').visual(browser);
+    console.log('Cold and warm grid, metadata revalidation, artwork replacement and storage failure passed');
     const p=await ctx.newPage();listen(p);
     let start=now();
     await p.goto(origin);

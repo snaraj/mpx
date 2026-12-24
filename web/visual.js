@@ -1,0 +1,262 @@
+// Disposable display data only. Each source has its own WebKit origin and
+// database. Nothing here can select a file, authorize an edit or start audio.
+const HASH=/^[0-9a-f]{64}$/;
+const CARD_LIMIT=240, MAX_PREVIEW=512*1024;
+const MEMORY=24*1024*1024, DISK=96*1024*1024;
+const scope=location.hostname;
+const db=new Promise(resolve=>{
+  const req=indexedDB.open('mpx-visual-v1',1);
+  req.onupgradeneeded=()=>{
+    req.result.createObjectStore('pictures');
+    req.result.createObjectStore('catalog');
+  };
+  req.onsuccess=()=>{
+    req.result.onversionchange=()=>req.result.close();
+    resolve(req.result);
+  };
+  req.onerror=req.onblocked=()=>resolve(null);
+}).catch(()=>null);
+
+async function read(store,key){
+  const conn=await db;
+  if(!conn)return;
+  return new Promise(resolve=>{
+    const req=conn.transaction(store).objectStore(store).get(key);
+    req.onsuccess=()=>resolve(req.result);
+    req.onerror=()=>resolve();
+  });
+}
+const memory=new Map(),onDisk=new Set();
+void read('catalog','sizes').then(sizes=>{
+  for(const key of Object.keys(sizes||{}))if(HASH.test(key))onDisk.add(key);
+  pump();
+}).catch(()=>{});
+let used=0,epoch=0;
+function remember(key,blob){
+  if(memory.has(key)){
+    used-=memory.get(key).size;
+    used-=memory.get(key)?.size||0;
+    memory.delete(key);
+    onDisk.delete(key);
+  }
+  used+=blob.size;
+  memory.set(key,blob);
+  while(used>MEMORY||memory.size>384){
+    const first=memory.keys().next().value;
+    used-=memory.get(first).size;
+    memory.delete(first);
+  }
+}
+
+// Serialize eviction and insertion in a single transaction across windows.
+// Only the compact length ledger is read when adding a new thumbnail.
+async function store(key,blob,stamp){
+  const data=await blob.arrayBuffer(),conn=await db;
+  if(!conn||epoch!==stamp)return;
+  const tx=conn.transaction(['pictures','catalog'],'readwrite');
+  const catalog=tx.objectStore('catalog'),images=tx.objectStore('pictures');
+  const list=catalog.get('sizes');
+  list.onsuccess=()=>{
+    const sizes=list.result||{};
+    if(typeof sizes!=='object'||Array.isArray(sizes)||Object.entries(sizes).some(([k,n])=>
+        !HASH.test(k)||!Number.isSafeInteger(n)||n<=0||n>MAX_PREVIEW)){tx.abort();return;}
+    delete sizes[key];
+    sizes[key]=data.byteLength;
+    const keys=Object.keys(sizes);
+    let bytes=Object.values(sizes).reduce((a,b)=>a+b,0);
+    for(let i=0;bytes>DISK||keys.length-i>2048;i++){
+      bytes-=sizes[keys[i]];
+      images.delete(keys[i]);
+      delete sizes[keys[i]];
+    }
+    images.put({key,data,type:blob.type},key);
+    catalog.put(sizes,'sizes');
+    tx.oncomplete=()=>{
+      if(stamp!==epoch)return;
+      onDisk.clear();
+      for(const name of Object.keys(sizes))onDisk.add(name);
+    };
+  };
+}
+
+// Do not downsample a hero, saved copy, or any original in the library.
+// The long edge of a grid sleeve is at most 512 pixels on disk.
+async function miniature(source){
+  const url=URL.createObjectURL(source),img=new Image();
+  try{
+    img.src=url;
+    await img.decode();
+    const w=img.naturalWidth,h=img.naturalHeight;
+    if(!w||!h)throw Error();
+    const scale=Math.min(1,512/Math.max(w,h));
+    if(scale===1&&source.size<=MAX_PREVIEW)return source;
+    const canvas=document.createElement('canvas');
+    canvas.width=Math.max(1,Math.round(w*scale));
+    canvas.height=Math.max(1,Math.round(h*scale));
+    const context=canvas.getContext('2d');
+    context.imageSmoothingQuality='high';
+    context.drawImage(img,0,0,canvas.width,canvas.height);
+    const blob=await new Promise(done=>canvas.toBlob(done,source.type,0.94));
+    canvas.width=canvas.height=0;
+    if(!blob?.size)throw Error();
+    return blob;
+  }finally{URL.revokeObjectURL(url);}
+}
+
+const pending=new Map(),active=new Map(),nearby=new Set(),visible=new Set();
+function proximity(nodes,margin){
+  return new IntersectionObserver(entries=>{
+    for(const e of entries){
+      if(e.isIntersecting&&pending.has(e.target))nodes.add(e.target);
+      else nodes.delete(e.target);
+    }
+    pump();
+  },{rootMargin:margin});
+}
+const screen=proximity(visible,'0px'),ahead=proximity(nearby,'180% 0px');
+function forget(node){
+  screen.unobserve(node);
+  ahead.unobserve(node);
+  pending.delete(node);
+  nearby.delete(node);
+  visible.delete(node);
+}
+function show(node,key,blob){
+  if(node.dataset.sleeve!==key)return;
+  const img=new Image(),url=URL.createObjectURL(blob);
+  img.alt='';
+  img.decoding='async';
+  if(document.getElementById('collection').childElementCount>CARD_LIMIT)img.loading='lazy';
+  img.onload=()=>URL.revokeObjectURL(url);
+  img.onerror=()=>{
+    URL.revokeObjectURL(url);
+    used-=memory.get(key)?.size||0;
+    memory.delete(key);
+    onDisk.delete(key);
+    if(img.parentNode===node&&node.dataset.sleeve===key)fallback(node,key);
+  };
+  img.src=url;
+  node.replaceChildren(img);
+}
+function fallback(node,key){
+  if(!node.isConnected||node.dataset.sleeve!==key)return;
+  const img=new Image();
+  img.alt='';
+  img.src='/art/'+key+'/small';
+  node.replaceChildren(img);
+}
+async function load(key,stamp,local){
+  const hit=await read('pictures',key).catch(()=>null);
+  if(hit?.key===key&&hit.data instanceof ArrayBuffer&&hit.data.byteLength>0&&
+      hit.data.byteLength<=MAX_PREVIEW&&['image/jpeg','image/png'].includes(hit.type)){
+    return new Blob([hit.data],{type:hit.type});
+  }
+  // A second window may have evicted this key. Requeue it on the slow
+  // lane instead of turning a burst of disk reads into a burst of fetches.
+  if(local){onDisk.delete(key);return false;}
+  const response=await fetch('/art/'+key+'/small');
+  if(!response.ok)throw Error();
+  const source=await response.blob();
+  if(!['image/jpeg','image/png'].includes(source.type)||source.size>8*1024*1024)throw Error();
+  const small=await miniature(source);
+  if(small.size<=MAX_PREVIEW)void store(key,small,stamp).catch(()=>{});
+  return small;
+}
+let slow=0;
+function start(key,local){
+  const stamp=epoch;
+  if(!local)slow++;
+  const job=load(key,stamp,local).catch(()=>null).then(blob=>{
+    if(blob===false)return;
+    if(stamp===epoch&&blob&&blob.size<=MAX_PREVIEW)remember(key,blob);
+    for(const [node,hash] of pending){
+      if(hash!==key)continue;
+      forget(node);
+      if(!node.isConnected)continue;
+      if(blob)show(node,key,blob);
+      else fallback(node,key);
+    }
+  }).finally(()=>{
+    if(!local)slow--;
+    active.delete(key);
+    pump();
+  });
+  active.set(key,job);
+}
+
+let scheduled=false,background=0;
+function pump(){
+  if(scheduled||!pending.size||active.size>=16)return;
+  scheduled=true;
+  requestAnimationFrame(()=>{
+    scheduled=false;
+    // Re-prioritize on every viewport change. A visible hit on disk never
+    // waits behind a queue of original covers on the network.
+    for(const group of [visible,nearby,pending.keys()]){
+      const idle=group!==visible&&group!==nearby;
+      if(idle&&(background>=CARD_LIMIT||document.hidden||
+        !document.getElementById('audio')?.paused))break;
+      for(const node of group){
+        const key=pending.get(node);
+        if(!key||active.has(key))continue;
+        if(!node.isConnected){forget(node);continue;}
+        const local=onDisk.has(key);
+        if(!local&&slow>=(idle?1:3))continue;
+        if(idle&&background>=CARD_LIMIT)return;
+        if(idle)background++;
+        start(key,local);
+        if(active.size>=16)return;
+      }
+    }
+  });
+}
+document.addEventListener('visibilitychange',pump);
+document.addEventListener('pause',pump,true);
+
+export function sleeve(node,key){
+  if(!HASH.test(key))return;
+  node.dataset.sleeve=key;
+  const hit=memory.get(key);
+  if(hit){
+    remember(key,hit);
+    show(node,key,hit);
+    return;
+  }
+  pending.set(node,key);
+  screen.observe(node);
+  ahead.observe(node);
+  pump();
+}
+export function resetSleeves(){
+  screen.disconnect();
+  ahead.disconnect();
+  nearby.clear();visible.clear();pending.clear();background=0;
+}
+
+const validCard=t=>t&&/^[a-f0-9]{32}$/.test(t.release)&&
+  (!t.cover||HASH.test(t.cover))&&
+  [t.album,t.album_artist,t.edition,t.year].every(v=>typeof v==='string'&&v.length<=1024);
+let strip;
+export const restored=read('catalog','strip').then(data=>{
+  if(data?.scope===scope&&HASH.test(data.generation)&&Array.isArray(data.cards)&&
+     data.cards.length<=CARD_LIMIT&&data.cards.every(validCard))strip=data;
+}).catch(()=>{});
+export const labels=generation=>strip&&strip.generation===generation?strip.cards:[];
+export async function saveLabels(generation,albums){
+  if(!HASH.test(generation))return;
+  const cards=albums.slice(0,CARD_LIMIT).map(({release,album,album_artist,edition,year,cover})=>
+    ({release,album,album_artist,edition,year,cover}));
+  if(!cards.every(validCard))return;
+  const snapshot=strip={generation,cards,scope};
+  const conn=await db;
+  if(conn&&strip===snapshot)conn.transaction('catalog','readwrite').objectStore('catalog').put(snapshot,'strip');
+}
+export async function clearVisuals(){
+  epoch++;
+  memory.clear();onDisk.clear();used=0;strip=null;
+  const conn=await db;
+  if(!conn)return;
+  const tx=conn.transaction(['pictures','catalog'],'readwrite');
+  for(const name of ['pictures','catalog'])tx.objectStore(name).clear();
+  return new Promise((resolve,reject)=>{tx.oncomplete=resolve;tx.onabort=()=>reject(tx.error);});
+}

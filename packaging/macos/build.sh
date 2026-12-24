@@ -25,7 +25,7 @@ mkdir -p "$resources/web" "$resources/tools" "$app/Contents/MacOS" "$staging/Mar
 cp packaging/macos/Info.plist "$app/Contents/"
 cp packaging/macos/desktop.cjs "$resources/"
 cp web/index.html web/style.css web/app.js web/local.js web/explore.js web/lists.js \
-   web/explore.css web/lists.css web/sources.js "$resources/web/"
+   web/explore.css web/lists.css web/sources.js web/visual.js web/organize.js web/organize.css "$resources/web/"
 if [ -n "${MPX_FOLDER_INDEX:-}" ]; then
     mkdir "$resources/mpx"
     cp mpx/__init__.py mpx/catalog.py mpx/probe.py mpx/service.py mpx/sleeves.py "$resources/mpx/"

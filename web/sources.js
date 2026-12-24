@@ -1,5 +1,6 @@
 // Only the desktop bridge with two configured libraries loads this module.
 // Switching origins keeps downloaded copies and saved lists scoped to their source.
+import {clearVisuals} from './visual.js';
 const button=document.querySelector('#source');
 const local=location.origin==='https://folder.mpx.invalid';
 button.hidden=false;
@@ -38,5 +39,11 @@ if(local){
 }
 const status=add('p','');
 status.setAttribute('role','status');
+add('button','Clear display cache',async()=>{
+  try{
+    await clearVisuals();
+    status.textContent='Cached covers and labels cleared. Downloads and playlists are unchanged.';
+  }catch{status.textContent='Could not clear the display cache.';}
+});
 add('button','Close',()=>dialog.close());
 button.onclick=()=>dialog.showModal();
