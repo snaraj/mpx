@@ -173,9 +173,9 @@ async function single(continuous){
   assert.deepEqual(r.errors,[]);
   e.stop();
 }
-async function joins(continuous,rate,bits){
+async function joins(continuous,rate,bits,middle=bits){
   const r=rig(continuous),e=r.engine;
-  const [a,b,c]=[rate+13,rate-17,rate+37].map((n,i)=>row(i,n,rate,2,bits));
+  const [a,b,c]=[rate+13,rate-17,rate+37].map((n,i)=>row(i,n,rate,2,i===1?middle:bits));
   r.next=b;
   assert(e.start(a));
   const ctx=contexts.at(-1);
@@ -524,6 +524,8 @@ async function run(){
   await single(continuous);
   await joins(continuous,44100,16);
   await joins(continuous,192000,24);
+  await joins(continuous,44100,24,16);
+  await joins(continuous,44100,16,24);
   await longQueue(continuous);
   await edits(continuous);
   await late(continuous);

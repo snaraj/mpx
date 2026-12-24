@@ -596,12 +596,14 @@ export function continuous({next=()=>null,read,warm=()=>{},advance,end,fail,tick
     if(item?.id==null)return null;
     try{
       const layout=queuePlan([item]);
-      if(match&&(layout.rate!==match.rate||layout.channels!==match.channels||layout.bits!==match.bits))return null;
+      // Each recording has its own FLAC decoder. Both 16-bit and 24-bit
+      // signed samples fit exactly in the shared Float32 output planes.
+      if(match&&(layout.rate!==match.rate||layout.channels!==match.channels))return null;
       return layout;
     }catch{return null;}
   }
   function same(part,layout){
-    if(!part||!layout||part.layout.frames!==layout.frames)return false;
+    if(!part||!layout||part.layout.frames!==layout.frames||part.layout.bits!==layout.bits)return false;
     const a=part.item,b=layout.entries[0].item;
     return a.id===b.id&&a.size===b.size&&(!a.version||!b.version||a.version===b.version)&&
       (!a.sha256||!b.sha256||a.sha256===b.sha256);

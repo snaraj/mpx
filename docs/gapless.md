@@ -31,7 +31,9 @@ change to be acknowledged before scheduling a third recording.
 
 The decoder accepts mono or stereo FLAC with known length, 16 or 24 bits,
 and sample rates from 8 to 192 kHz. The browser must accept the rate.
-Sample rate, bit depth and channel count must match across the join.
+Sample rate and channel count must match across the join. A 16-bit track
+can follow a 24-bit track or vice versa. Each track keeps its own decoder
+and both depths fit exactly in the shared Float32 audio buffers.
 Other formats use ordinary browser playback. A format change, a slow read,
 an output device change or a browser interruption can cause a pause.
 A manual skip can require new data. A first seek far ahead may have to
