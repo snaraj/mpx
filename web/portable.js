@@ -639,26 +639,53 @@ function progress(id){
 function discardPending(){
   try{sessionStorage.removeItem(dbName);}catch{/* IndexedDB still works. */}
 }
-function checkpoint(){
-  if(!linked||writeFailed)return;
-  const id=savedId,state=progress(id);
-  state.revision=++revision;
-  lastCheckpoint=Date.now();
-  try{sessionStorage.setItem(dbName,JSON.stringify(state));}
-  catch{/* Some browsers only allow IndexedDB. */}
-  void update(id,(store,previous)=>{
-    if((previous.revision||0)>=state.revision)throw Error();
-    store.put(state,'state');
+// Coalesce edits while a write is open. Only a completed transaction advances
+// revision. If it fails, none of its dependent edits can be submitted.
+let writing=null,queued=null;
+function persist(state){
+  const {id}=state;
+  // A reload can race the completion callback. In that case only our own
+  // in-flight commit, never another tab's next revision, can be the parent.
+  try{sessionStorage.setItem(dbName,JSON.stringify({base:revision,parent:writing?.token,state}));}
+  catch{discardPending();}
+  if(writing){queued=state;return;}
+  const next=revision+1;
+  const token=Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+  const snapshot={...state,revision:next,token};
+  writing=snapshot;
+  update(id,(store,previous)=>{
+    if(!Number.isSafeInteger(next)||(previous.revision??0)!==next-1)throw Error();
+    store.put(snapshot,'state');
   }).then(()=>{
-    if(id===savedId&&state.revision===revision)discardPending();
-  }).catch(()=>{
-    if(id!==savedId||state.revision!==revision)return;
+    if(id!==savedId)return;
+    revision=next;
+    writing=null;
+    const latest=queued;
+    queued=null;
+    if(latest)persist(latest);
+    else discardPending();
+  },()=>{
+    if(id!==savedId)return;
+    writing=queued=null;
     discardPending();
     if(!linked)return;
     writeFailed=true;
     problem='Changes not saved. Reload to check the offline copy.';
     setBusy(busy);
   });
+}
+function checkpoint(){
+  if(!linked||writeFailed)return;
+  lastCheckpoint=Date.now();
+  persist(progress(savedId));
+}
+function recover(state){
+  let pending;
+  try{pending=JSON.parse(sessionStorage.getItem(dbName));}catch{/* Use committed state. */}
+  if(pending?.state?.id===state.id&&Number.isSafeInteger(pending.base)&&
+      (pending.base===revision||(pending.base+1===revision&&pending.parent&&pending.parent===state.token)))
+    return pending.state;
+  discardPending();
 }
 window.addEventListener('pagehide',checkpoint);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)checkpoint();});
@@ -675,13 +702,9 @@ async function restore(){
     savedId=state?.id??null;
     if(typeof savedId!=='string'||!savedId||data?.id!==savedId||
         !Array.isArray(data.tracks)||!data.tracks.length)throw Error();
-    revision=state.revision||0;
-    let pending;
-    try{pending=JSON.parse(sessionStorage.getItem(dbName));}catch{/* Use committed state. */}
-    if(pending?.id===savedId&&Number.isSafeInteger(pending.revision)&&pending.revision>revision){
-      state=pending;
-      revision=state.revision;
-    }else discardPending();
+    revision=state.revision??0;
+    const pending=recover(state);
+    if(pending)state=pending;
     $('status').textContent='Opening saved music…';
     const images=new Map(),empty=new Map();
     const tracks=await inspectAll(data.tracks,async row=>{
@@ -760,6 +783,7 @@ async function saveOffline(){
     savedId=id;
     discardPending();
     revision=0;
+    writing=queued=null;
     problem='';
     writeFailed=false;
     linked=true;
@@ -777,6 +801,7 @@ async function removeOffline(){
   try{
     await update(savedId,store=>store.clear());
     savedId=null;
+    writing=queued=null;
     discardPending();
     problem='';
     if(linked){

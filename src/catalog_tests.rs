@@ -1800,3 +1800,69 @@ fn display_revision_tracks_edits_but_cursors_and_absent_copies_keep_their_identi
     assert_eq!(text(&items(&restored)[0], "id"), id);
     assert!(restored.get("display_generation").is_none());
 }
+
+#[test]
+fn replace_matching_source_overrides_a_changed_inherited_caption() {
+    let f = Fixture::new();
+    f.put(
+        "item.flac",
+        &flac(
+            &[
+                "TEST_GROUP=chosen",
+                "ARTIST=Original",
+                "DATE=1998",
+                "CATALOGNUMBER=Early",
+            ],
+            false,
+        ),
+    );
+    let db = f.index(false, 1);
+    let before = search(&db, "");
+    let original = &items(&before)[0];
+    let id = text(original, "id");
+    let detail = || track(&db, "detail", id).unwrap();
+    for (from, to, source, update, inherited) in [
+        ("artist", "album_artist", "Original", "New", "New"),
+        ("date", "year", "1998", "2025-04-01", "2025"),
+        ("catalog_number", "edition", "Early", "Reissue", "Reissue"),
+    ] {
+        edit_copy(&db, from, "set", &[update]);
+        assert_eq!(text(&detail(), to), inherited);
+        let preview = db
+            .request(&object([("op", "organize".into()), ("field", to.into())]))
+            .unwrap();
+        let values = preview.get("values").unwrap().as_array().unwrap();
+        assert_eq!(values.len(), 1);
+        assert_eq!(text(&values[0], "value"), inherited);
+        let changed = edit_copy(&db, to, "set", &[source]);
+        assert_eq!(changed.get("changed_count"), Some(&1usize.into()), "{to}");
+        assert_eq!(text(&detail(), to), source);
+        assert_eq!(text(&items(&search(&f.open(), source))[0], to), source);
+        let unchanged = edit_copy(&db, to, "set", &[source]);
+        assert_eq!(unchanged.get("changed_count"), Some(&0usize.into()));
+        edit_copy(&db, to, "reset", &[]);
+        assert_eq!(text(&detail(), to), inherited);
+        assert_eq!(
+            edit_copy(&db, to, "set", &[inherited]).get("changed_count"),
+            Some(&0usize.into())
+        );
+    }
+    assert_eq!(detail().get("release"), original.get("release"));
+}
+
+#[test]
+fn timestamp_only_tags_do_not_mask_timed_sidecars() {
+    let f = Fixture::new();
+    f.put("entry.flac", &flac(&["LYRICS=[00:01][00:02]"], false));
+    f.put("entry.lrc", b"[00:03][00:04]marker");
+    let db = f.index(false, 1);
+    let rows = search(&db, "");
+    let req = object([
+        ("op", "lyrics".into()),
+        ("track", items(&rows)[0].get("id").unwrap().clone()),
+        ("prefer_timed", true.into()),
+    ]);
+    let result = db.request(&req).unwrap();
+    assert_eq!(text(&result, "source"), "sidecar");
+    assert_eq!(text(&result, "text"), "[00:03][00:04]marker");
+}

@@ -206,7 +206,7 @@ function jpeg(value,limit){
   }catch{}
 }
 export function primeShelf(page,request){
-  const generation=page.items[0]?.catalog_generation;
+  const generation=page.display_generation||page.items[0]?.catalog_generation;
   if(!HASH.test(generation))return;
   batchRequest=page.previews===true?request:null;
   missed.clear();

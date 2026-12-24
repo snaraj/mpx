@@ -221,7 +221,14 @@ the SHA-256 of a private JSON decision with exactly these fields.
 
 The controller must be idle and unchanged except for the different release
 path and annotations. An unsuccessful release need never have been Ready.
-Use the complete decision digest from the independent review.
+Before approving the decision, compare the suspended path digest with the
+retained signed Helm render for that release. Check the image, version,
+source and pin annotations and attempted bundle revision against its
+reviewed release records. The decision digest covers this observation.
+The planner reproduces the suspended render from the checksum-pinned
+template, the observed image digest and both version annotations. Its
+SHA-256 must match the suspended path exactly. Stop if either release
+requires a different template contract.
 
 ```bash
 rollback=(--rollback "$DECISION" --rollback-sha256 "$DECISION_SHA256"

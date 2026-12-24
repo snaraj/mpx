@@ -34,6 +34,46 @@ const ownsSource=()=>!isLocal&&state.owner===id&&loadedTurn();
 const checkpoint=()=>state.position_ms??0;
 const cursorFields=()=>({track:state.track,occurrence:state.occurrence});
 let lastReport=-Infinity,alignment=null,alignedSource='',scrub=null,scrubTimer;
+// The room expires after 15 s and can coalesce 3 s of heartbeats. Leave
+// another 2 s of margin. Count time in flight, including a stalled poll.
+const outputLeaseMs=10000;
+const requestTime=()=>({mono:performance.now(),wall:Date.now()});
+let outputLease=null,outputTimer;
+function remaining(stamp){
+  return outputLeaseMs-Math.max(performance.now()-stamp.mono,Date.now()-stamp.wall);
+}
+function checkOutput(){
+  if(!outputLease||remaining(outputLease)>0)return;
+  outputLease=null;
+  if(!ownsTurn())return;
+  // Latch the local stop until an authoritative pause or a different turn.
+  // Reconnection by itself must never restart the buffered source.
+  pendingPause=state;
+  pendingEnd=null;
+  preparing=null;
+  cancelScrub();
+  audio.pause();
+  updateControls();
+  notify('Playback paused. Reconnect and press Play to continue.');
+}
+function outputDeadline(){
+  checkOutput();
+  // A browser can round an early timer down to the preceding tick.
+  if(outputLease)outputTimer=setTimeout(outputDeadline,Math.max(1,Math.ceil(remaining(outputLease))));
+}
+document.addEventListener('visibilitychange',checkOutput);
+window.addEventListener('pageshow',checkOutput);
+function confirmOutput(next,stamp){
+  checkOutput();
+  if(next.owner!==id||!next.playing){
+    clearTimeout(outputTimer);
+    outputLease=null;
+  }else if(!outputLease||stamp.mono>=outputLease.mono){
+    outputLease=stamp;
+    clearTimeout(outputTimer);
+    outputDeadline();
+  }
+}
 const transfers=offlineControls({
   button,el,panel,notify,selected:()=>selected,offline:()=>view==='saved',
   album:()=>libraryComplete&&selected?albumTracks(selected,false):null,
@@ -409,15 +449,19 @@ function formats(added=null){
   selector.replaceChildren(new Option('All formats',''),...choices.map(name=>new Option(name,name)));
   if(choices.includes(previous))selector.value=previous;
 }
+const changedPage=Symbol('changed collection');
 async function pages(query,valid,accept){
-  let after=0;
+  let after=0,snapshot;
   while(valid()){
     const first=location.protocol==='mpx:'&&!query&&!after;
     const page=await call('search',{query,after,limit:200,...(first?{shelf:shelfHint()}:{})});
     if(!valid())return;
     if(first)primeShelf(page,call);
     if(page.next!=null&&(!Number.isSafeInteger(page.next)||page.next<=after))throw Error('Invalid collection cursor');
-    accept(page.items,page.next!=null);
+    const generation=page.display_generation||page.items[0]?.catalog_generation;
+    if(!after)snapshot=generation;
+    else if(generation!==snapshot)throw changedPage;
+    accept(page.items,page.next!=null,generation);
     if(page.next==null)return;
     after=page.next;
   }
@@ -441,7 +485,7 @@ function search(){
     }catch{if(tick===searchSerial)notify('Searching loaded titles, artists and albums only.');}
   },180);
 }
-async function browse(){
+async function browse(retry=true){
   gapless.revoke();
   // A reconnect can replace saved copies with library rows while a folio is open.
   if($('panel').open&&$('panel').querySelector('[data-explore]:not([data-explore=lyrics]),.artist-back'))$('panel').close();
@@ -466,12 +510,12 @@ async function browse(){
       attr($('collection'),'busy',true);
       $('catalogCount').textContent='Loading collection…';
       const seen=new Set();
-      await pages('',()=>tick===serial,(page,more)=>{
+      await pages('',()=>tick===serial,(page,more,generation)=>{
         if(first){
           library=[];items=library;cache.clear();
-          galleryGeneration=page[0]?.catalog_generation;
+          galleryGeneration=generation;
         }
-        if(galleryGeneration&&page.some(t=>t.catalog_generation!==galleryGeneration))galleryGeneration=null;
+        if(galleryGeneration!==generation)galleryGeneration=null;
         const added=[];
         for(const t of page){
           if(seen.has(t.id))continue;
@@ -487,9 +531,16 @@ async function browse(){
         first=false;
       });
     }
-  }catch{
+  }catch(error){
     if(tick!==serial)return;
     fetching=false;
+    if(error===changedPage){
+      if(retry)return browse(false);
+      galleryGeneration=null;
+      render(true);
+      notify('Collection changed during loading. Click Collection to reload.');
+      return;
+    }
     connected(false);
     if(!first){
       render(true);
@@ -649,7 +700,8 @@ function seekTo(seconds){
 async function play(){
   if(gapless.active)return;
   if(!isLocal){
-    if(!ownsTurn()||!loadedTurn()||pendingEnd)return;
+    checkOutput();
+    if(!outputLease||!ownsTurn()||!loadedTurn()||pendingEnd)return;
     if(audio.src!==alignedSource)alignPosition(); // verified native Blob fallback
   }
   try{await audio.play();}catch(e){if(e.name!=='AbortError')notify('Press Play here to enable audio, or check codec support.');}
@@ -664,9 +716,11 @@ function settle(){
   if(pendingPause)void command('pause');
   else if(pendingEnd&&ownsTurn()&&sameTurn(pendingEnd,state))void adjacent(1,true);
 }
-async function apply(nextState,force=false,explicitPlay=false){
+async function apply(nextState,stamp,force=false,explicitPlay=false){
   if(nextState.rev<state.rev||
      (nextState.rev===state.rev&&(nextState.position_seq??0)<(state.position_seq??0)))return;
+  if(remaining(stamp)<=0){checkOutput();return;}
+  if(!isLocal||force)confirmOutput(nextState,stamp);
   gapless.observe(nextState);
   if(nextState.rev===appliedRev&&!force){
     // A report can arrive after a later poll. It only advances the displayed
@@ -719,6 +773,7 @@ async function command(action,params={}) {
   if(changing)return false;
   const advancing=pendingEnd&&['select','next'].includes(action)?pendingEnd:null;
   changing=true;
+  const stamp=requestTime();
   let result;
   try{
     if(action==='pause'&&state.playing){
@@ -742,7 +797,7 @@ async function command(action,params={}) {
     return false;
   }
   finally{changing=false;}
-  void apply(result,action==='select'||action==='take'||action==='sequence',action==='play')
+  void apply(result,stamp,action==='select'||action==='take'||action==='sequence',action==='play')
     .catch(e=>notify(e.message));
   settle();
   return true;
@@ -813,11 +868,15 @@ function adjacent(step,ended=false){
   return start(t,isLocal);
 }
 async function sync(){
+  checkOutput();
+  const stamp=requestTime();
   const ready=preparing?.record?preparing:null;
   try{
-    const fresh=await pollRoom();connected(true);
+    const fresh=await pollRoom();
+    if(remaining(stamp)<=0){checkOutput();return;}
+    connected(true);
     if(!changing&&fresh.rev>=state.rev) {
-      try {await apply(fresh);}
+      try {await apply(fresh,stamp);}
       catch {notify('The active recording is unavailable. Choose another track.');}
       if(ready&&ready===preparing&&!changing&&ownsTurn()&&sameTurn(ready.turn,fresh)&&loadedTurn()){
         preparing=null;
@@ -886,7 +945,17 @@ $('addlist').onclick=()=>collection.add(selected);
 $('lyrics').onclick=()=>details.lyrics(current||selected,current?isLocal:view==='saved');
 $('artist').onclick=()=>details.artist(selected,view==='saved');
 $('artists').onclick=()=>details.artists();
-const openOrganizer=organize({panel,button,el,call,select,notify,items:()=>items,scope:()=>location.host});
+const openOrganizer=organize({panel,button,el,call,select,notify,items:()=>items,scope:()=>location.host,
+  changed:async()=>{
+    if(view!=='library')return;
+    const key=selected?.id,next=serial+1;
+    await browse();
+    if(serial!==next||view!=='library'||!libraryComplete)return;
+    if($('query').value.trim())search();
+    const updated=items.find(row=>row.id===key);
+    if(updated&&results.songs.some(row=>row.id===key))select(updated);
+    return items;
+  }});
 $('organize').onclick=()=>view==='saved'?notify('Choose Collection to organize the full library.'):openOrganizer();
 $('shuffle').onclick=()=>{
   shuffle=!shuffle;
@@ -962,6 +1031,7 @@ $('seek').oninput=()=>{
 };
 $('seek').onchange=commitSeek;
 audio.ontimeupdate=()=>{
+  checkOutput();
   if(isLocal||ownsSource())paintPosition();
 };
 audio.onseeked=()=>{

@@ -65,7 +65,7 @@ function defaultScope() {
   return location.origin === 'null' && location.host ? location.protocol+'//'+location.host : location.origin;
 }
 
-export function organize({panel,button,el,call,select,items,scope=defaultScope}) {
+export function organize({panel,button,el,call,select,items,scope=defaultScope,changed:onUpdate}) {
   const node = (cls,...children) => {
     const box = el('div',null,'org-'+cls);
     box.append(...children);
@@ -142,7 +142,8 @@ export function organize({panel,button,el,call,select,items,scope=defaultScope})
     const root = el('div',null,'organize');
     body.append(root);
     const key = () => typeof scope === 'function' ? scope() : scope;
-    const rows = items(), source = key();
+    let rows = items();
+    const source = key();
     const scoped = () => rows === items() && source === key() &&
       document.getElementById('saved')?.getAttribute('aria-pressed') !== 'true' && !rows?.[0]?.sourceId;
     const attached = () => root.isConnected && (!dialog || dialog.open);
@@ -859,8 +860,17 @@ export function organize({panel,button,el,call,select,items,scope=defaultScope})
           message('Updating MPX…');
           try {
             const applied = checked(await call('organize',payload));
-            if (!alive(stamp)) return;
             if (!integer(applied.changed_count) || applied.changed_count>total) throw Error();
+            if (applied.changed_count && onUpdate) {
+              const updated = await onUpdate();
+              if (updated && updated === items() && source === key() && stamp === generation && !closed) {
+                rows = updated;
+                indexed = 0;
+                mixedCatalog = false;
+                tracks.clear();
+              }
+            }
+            if (!alive(stamp)) return;
             refresh(0,(applied.changed_count?'Updated '+count(applied.changed_count)+' in MPX.':'No changes needed.')+
               ' Original files are unchanged.');
             query.focus();

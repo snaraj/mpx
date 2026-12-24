@@ -1,5 +1,6 @@
 // Developer-only. The two existing licensed synthetic tracks are read as-is.
-// There is no listener, media generation, file output or audible destination.
+// No listener, media generation or audible destination. Isolation checks use
+// only disposable, non-audio test files.
 'use strict';
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
@@ -7,17 +8,54 @@ const path=require('node:path');
 const {execFileSync}=require('node:child_process');
 const root=path.resolve(__dirname,'..');
 const source=fs.readFileSync(path.join(root,'web/gapless.js'),'utf8');
-const folder=path.join(root,'.local/demo/WFT-001 - Iona Lume - Soft Meridian (Day Edition)');
+const release='WFT-001 - Iona Lume - Soft Meridian (Day Edition)';
+const names=['01 - Light Between Islands.flac','02 - Low Sun Choir.flac'];
+const limit=16<<20;
+// Reuse stress.py's component-by-component directory walk and bounded,
+// single-link, stable descriptor reads. Stage both files before releasing
+// either to the decoder. No consumer ever reopens a checked fixture path.
+const stage=String.raw`
+import runpy, sys
+from pathlib import Path
+reader = runpy.run_path(sys.argv[1])
+with reader["directory"](Path(sys.argv[2])) as folder:
+    pair = [reader["fixture_bytes"](folder, name, int(sys.argv[3])) for name in sys.argv[4:]]
+for data in pair:
+    sys.stdout.buffer.write(len(data).to_bytes(4, "big"))
+    sys.stdout.buffer.write(data)
+`;
+function stagedFiles(project){
+  const folder=path.join(project,'.local','demo',release);
+  let data;
+  try{
+    data=execFileSync('python3',['-IB','-c',stage,path.join(__dirname,'stress.py'),folder,String(limit),...names],
+      {env:{PATH:process.env.PATH},stdio:['ignore','pipe','ignore'],timeout:10000,maxBuffer:2*(limit+4)});
+  }catch{throw Error('Unsafe or unavailable gapless fixture');}
+  let pos=0;
+  const files=names.map(()=>{
+    if(pos+4>data.length)throw Error('Incomplete fixture staging');
+    const length=data.readUInt32BE(pos);
+    pos+=4;
+    if(!length||length>limit||pos+length>data.length)throw Error('Invalid fixture size');
+    const file=data.subarray(pos,pos+length);
+    pos+=length;
+    return file;
+  });
+  if(pos!==data.length)throw Error('Unexpected fixture data');
+  return files;
+}
 function fixtures(){
-  const files=['01 - Light Between Islands.flac','02 - Low Sun Choir.flac'].map(name=>
-    fs.readFileSync(path.join(folder,name)));
+  const files=stagedFiles(root);
+  for(const file of files){
+    if(file.length<=42||file.readUInt32BE(0)!==0x664c6143)throw Error('Invalid FLAC fixture');
+  }
   const tracks=files.map((file,i)=>({
     id:(i+1).toString().padStart(32,'0'),size:file.length,mime:'audio/flac',
     audio:{sample_rate:44100,bits:16,channels:2,duration:file.readUInt32BE(22)/44100}
   }));
   const pcm=Buffer.concat(files.map(input=>execFileSync('ffmpeg',
     ['-v','error','-protocol_whitelist','pipe','-f','flac','-i','pipe:0','-map','0:a:0','-f','s16le','pipe:1'],
-    {input,env:{PATH:process.env.PATH},maxBuffer:16<<20})));
+    {input,env:{PATH:process.env.PATH},stdio:['pipe','pipe','ignore'],timeout:10000,maxBuffer:16<<20})));
   return {files,tracks,pcm};
 }
 function compare(buffer,bytes){
@@ -60,7 +98,43 @@ async function render(browser){
     console.log(result);
   }finally{await context.close();}
 }
+function fixtureIsolation(){
+  const tmp=fs.realpathSync(require('node:os').tmpdir());
+  const project=fs.mkdtempSync(path.join(tmp,'mpx-gapless-'));
+  try{
+    const demo=path.join(project,'.local','demo'),folder=path.join(demo,release);
+    fs.mkdirSync(folder,{recursive:true,mode:0o700});
+    const [a,b]=names.map(name=>path.join(folder,name));
+    const original=path.join(project,'original');
+    const reject=()=>assert.throws(()=>stagedFiles(project),/^Error: Unsafe or unavailable gapless fixture$/);
+    fs.writeFileSync(a,'first');
+    fs.writeFileSync(b,'second');
+    const staged=stagedFiles(project);
+    fs.renameSync(b,original);
+    fs.symlinkSync(original,b);
+    reject();
+    fs.unlinkSync(b);
+    fs.linkSync(original,b);
+    reject();
+    fs.unlinkSync(b);
+    fs.writeFileSync(b,'replacement');
+    assert.deepEqual(staged,[Buffer.from('first'),Buffer.from('second')]);
+    const moved=path.join(project,'moved');
+    fs.renameSync(demo,moved);
+    fs.symlinkSync(moved,demo,'dir');
+    reject();
+    fs.unlinkSync(demo);
+    fs.renameSync(moved,demo);
+    fs.truncateSync(a,limit+1);
+    reject();
+    fs.truncateSync(a,0);
+    reject();
+    console.log('Gapless staging, file and parent links, hard links, oversize and empty input checks passed');
+  }finally{fs.rmSync(project,{recursive:true,force:true});}
+}
 async function run(){
+  fixtureIsolation();
+  if(process.argv.includes('--isolation-only'))return;
   const {prepare,plan,timeline}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
   const {files,tracks,pcm}=fixtures();
   const signal=new AbortController().signal;
@@ -136,7 +210,7 @@ async function run(){
 }
 module.exports={offlineScript,render};
 if(require.main===module)run().then(async()=>{
-  if(process.argv.includes('--browser')){
+  if(process.argv.includes('--browser')&&!process.argv.includes('--isolation-only')){
     const {chromium}=require('playwright');
     const browser=await chromium.launch({headless:true,chromiumSandbox:true,
       env:{PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR},

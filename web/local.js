@@ -188,7 +188,9 @@ async function bytes(res,limit,signal){
 }
 async function fetchBlock(item,start,end,signal){
   const range=start+'-'+(end-1);
-  const res=await fetch(audioUrl(item),{headers:{Range:'bytes='+range},signal});
+  // The managed scheme schedules these ranges independently of playback.
+  const url=audioUrl(item)+(location.protocol==='mpx:'?'/download':'');
+  const res=await fetch(url,{headers:{Range:'bytes='+range},signal});
   if(res.status!==206||res.headers.get('Content-Range')!=='bytes '+range+'/'+item.size||
      res.headers.get('Content-Type')!==item.mime){
     res.body?.cancel().catch(()=>{});

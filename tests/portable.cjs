@@ -1,5 +1,4 @@
 // Developer test only. Run with a local Playwright and sandboxed Chromium.
-const {chromium}=require('playwright');
 const {pathToFileURL}=require('node:url');
 const fs=require('node:fs');
 const path=require('node:path');
@@ -11,7 +10,64 @@ const first=path.join(demo,'WFT-001 - Iona Lume - Soft Meridian (Day Edition)');
 const song=path.join(first,'01 - Light Between Islands.flac');
 const bare=path.join(first,'02 - Low Sun Choir.flac');
 const playback=()=>{const a=document.querySelector('audio');return !a.paused&&a.currentTime>0.05;};
+// Exercise the actual checkpoint code with transaction completion under test
+// control, including a reload after commit but before the callback can run.
+async function checkpoints(){
+  const source=fs.readFileSync(path.join(root,'web','portable.js'),'utf8');
+  const code=source.slice(source.indexOf('function update(expected'),source.indexOf("window.addEventListener('pagehide'"));
+  let state={id:'music',revision:10,queue:[]};
+  const writes=[];
+  function tab(pending){
+    const sessionStorage={
+      setItem(_,value){pending=value;},getItem(){return pending;},removeItem(){pending=null;}
+    };
+    const transaction=(_,mode,run)=>new Promise((resolve,reject)=>{
+      writes.push(()=>{
+        try{run({put:value=>{state=structuredClone(value);}},state);resolve();}
+        catch(error){reject(error);}
+      });
+    });
+    const context={transaction,sessionStorage,crypto:require('node:crypto').webcrypto,
+      db:{},dbName:'player',linked:true,writeFailed:false,savedId:state.id,revision:state.revision,
+      queue:[],order:[],current:null,resumeAt:0,audio:{},busy:false,setBusy(){}};
+    require('node:vm').runInNewContext(code,context);
+    return {
+      add(index){context.queue.push({index});context.checkpoint();},
+      reload(){return tab(pending).recover();},
+      recover(){return structuredClone(context.recover(state)?.queue??state.queue);},
+      failed(){return context.writeFailed;}
+    };
+  }
+  const settle=()=>new Promise(resolve=>setImmediate(resolve));
+  const a=tab(),b=tab();
+  a.add(1);
+  writes.shift()();
+  await settle();
+  assert.equal(state.revision,11);
+  b.add(2);b.add(3);
+  assert.equal(writes.length,1,'submitted a dependent write before its parent committed');
+  assert.deepEqual(b.reload(),[1],'stale session data beat the committed queue');
+  writes.shift()();
+  await settle();
+  assert.equal(writes.length,0);
+  assert.ok(b.failed(),'stale tab did not warn');
+  assert.equal(state.revision,11);
+  assert.deepEqual(state.queue,[1]);
+  a.add(2);a.add(3);
+  assert.deepEqual(a.reload(),[1,2,3]);
+  writes.shift()();
+  assert.deepEqual(a.reload(),[1,2,3],'lost queued edit during commit callback race');
+  await settle();
+  writes.shift()();
+  await settle();
+  assert.equal(state.revision,13);
+  assert.deepEqual(state.queue,[1,2,3]);
+  console.log('Stale tab refusal, serialized checkpoints and reload during commit passed');
+}
 async function run(){
+  await checkpoints();
+  if(process.argv[2]==='--checkpoints-only')return;
+  const {chromium}=require('playwright');
   const env=Object.fromEntries(['HOME','PATH','LANG','TMPDIR','SystemRoot','TEMP','TMP']
     .filter(k=>process.env[k]).map(k=>[k,process.env[k]]));
   const browser=await chromium.launch({env,headless:true,chromiumSandbox:true,
@@ -283,9 +339,41 @@ async function run(){
     await saved();
     assert.equal(await p.innerText('#song'),'Low Sun Choir');
     assert.equal(await p.innerText('#count'),'1');
+    // Open both tabs at the same committed revision. Start at zero so a
+    // metadata-driven resume seek in the second tab cannot advance it.
+    await p.waitForFunction(()=>{
+      const audio=document.querySelector('audio');
+      return audio.readyState>=1&&!audio.seeking;
+    });
+    await action('seekto',{seekTime:0});
+    await p.click('#queue');
+    await press('Clear queue');
+    await p.keyboard.press('Escape');
+    const settled=()=>!sessionStorage.length&&!document.querySelector('audio').seeking;
+    await p.waitForFunction(settled);
+    await saved();
     const other=await ctx.newPage();
+    other.setDefaultTimeout(8000);
     await other.goto(html);
     await other.waitForSelector('#player');
+    assert.equal(await other.innerText('#count'),'');
+    await press('Queue Light Between Islands');
+    await p.waitForFunction(settled);
+    await saved();
+    // Both changes happen before IndexedDB can reject the first stale write.
+    await other.evaluate(()=>{
+      const add=document.querySelector('#tracks [aria-label="Queue Low Sun Choir"]');
+      add.click();add.click();
+    });
+    assert.equal(await other.innerText('#count'),'2');
+    await other.waitForFunction(()=>document.querySelector('#localState').textContent.includes('not saved'));
+    await other.reload();
+    await other.waitForSelector('#player');
+    assert.equal(await other.innerText('#count'),'1');
+    await other.click('#queue');
+    assert.match(await other.locator('dialog li').innerText(),/Light Between Islands/);
+    await other.keyboard.press('Escape');
+    console.log('Two stale queue edits cannot replace a committed queue across tabs');
     await p.click('#manage');
     await press('Delete offline copy');
     await press('Cancel');

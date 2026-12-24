@@ -255,6 +255,12 @@ async function run(){
     await click('#addlist');await action('create');
     await p.fill('[name=playlist]','Saved set');
     await action('save');await p.waitForSelector('#panel',{state:'hidden'});
+    await click('#addlist');await p.waitForSelector('#panel [data-action="add"]');
+    await action('create');
+    await p.fill('[name=playlist]','Saved set');
+    await action('save');
+    await p.getByText('That name is already in use. Choose another.',{exact:true}).waitFor();
+    await close();
     await p.locator('.tile').last().click();
     await click('#addlist');await action('add');
     await p.waitForSelector('#panel',{state:'hidden'});

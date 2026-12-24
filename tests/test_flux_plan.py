@@ -360,6 +360,16 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(json.loads((self.output / "controller.json").read_bytes())["spec"]["suspend"])
         with self.assertRaisesRegex(ValueError, "Unapproved rollback"):
             run("0" * 64)
+        # Re-approve the modified record in run(). A valid record digest
+        # alone does not establish that the suspended render is consistent.
+        annotations = current["metadata"]["annotations"]
+        for obj, key, value in (
+                (current["spec"], "path", "./mpx/" + "0" * 64),
+                (annotations, "mpx.local/image", "localhost/mpx@sha256:" + "1" * 64),
+                (annotations, "mpx.local/version", "9.9.9")):
+            with self.subTest(render=key), patch.dict(obj, {key: value}), self.assertRaisesRegex(
+                    ValueError, "signed render"):
+                run()
         for obj, key, value in (
                 (decision, "drained", False), (decision, "compatible", 1), (decision, "backupSha256", "0"*64),
                 (decision["storage"], "node", "other"), (decision["knownGood"], "image", "tag"),

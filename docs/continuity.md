@@ -17,8 +17,14 @@ The output device samples its media clock at most once per second while it
 advances. An owner pause can include a final sample. A remote pause uses the
 last accepted sample. The controller never estimates progress from wall time.
 Polling, buffering, browser suspension and network delays can leave the display
-behind and cause a short repeat or overlap on handoff. A disconnected output
-can keep playing buffered audio until it sees the change.
+behind and cause a short repeat or overlap on handoff.
+
+The indexed player pauses buffered audio after 10 seconds without confirmation
+of ownership. The deadline runs from the start of the last confirmed request,
+so even a stalled poll cannot extend it. This allows for the room's 3-second
+heartbeat interval and leaves 2 seconds of margin before expiry. A suspended
+browser can delay timers. The player checks again when the page becomes visible
+and before starting audio. Reconnecting alone does not restart a stopped output.
 
 After 15 seconds without a lease refresh, the next room request clears the
 owner and pauses the room. The position survives. Press **Play** to continue.

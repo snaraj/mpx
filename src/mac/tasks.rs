@@ -3,7 +3,7 @@
 //! an exception for callbacks after stop, even for an already dispatched read.
 use super::{
     assets,
-    bridge::{self, Command, Media, Source, Span},
+    bridge::{self, AudioMode, Command, Media, Source, Span},
     native::{event, player},
     objc::*,
 };
@@ -47,7 +47,7 @@ enum Work {
         track: String,
         hash: String,
         span: Span,
-        verify: bool,
+        mode: AudioMode,
     },
 }
 struct Job {
@@ -128,7 +128,10 @@ impl Work {
             }
             Work::Command(_) => Queue::Query,
             Work::Art { .. } => Queue::Art,
-            Work::Audio { verify: true, .. } => Queue::Download,
+            Work::Audio {
+                mode: AudioMode::Download,
+                ..
+            } => Queue::Download,
             Work::Audio { .. } => Queue::Stream,
         }
     }
@@ -431,7 +434,7 @@ unsafe fn route(id: Ticket, view: Id, req: Id) -> Result<()> {
             track,
             hash,
             size,
-            verify,
+            mode,
         } => {
             let header = if range.is_null() {
                 None
@@ -439,11 +442,8 @@ unsafe fn route(id: Ticket, view: Id, req: Id) -> Result<()> {
                 Some(text(range, 48).ok_or("range")?)
             };
             let Ok(span) = Span::parse(size, header.as_deref()).and_then(|span| {
-                if verify && span.partial {
-                    Err("range")
-                } else {
-                    Ok(span)
-                }
+                mode.validate(span)?;
+                Ok(span)
             }) else {
                 let ok = headers(id, 416, "text/plain", 0, Some(&format!("bytes */{size}")));
                 finish(id, ok, None);
@@ -453,7 +453,7 @@ unsafe fn route(id: Ticket, view: Id, req: Id) -> Result<()> {
                 track,
                 hash,
                 span,
-                verify,
+                mode,
             }
         }
         _ => return Err("invalid"),
@@ -522,7 +522,7 @@ impl Job {
                 track,
                 hash,
                 span,
-                verify,
+                mode,
             } => {
                 let range = span
                     .partial
@@ -533,7 +533,7 @@ impl Job {
                     let start = first_block.take().unwrap_or_else(Instant::now);
                     crate::desktop_request(hosted, value, &self.request.for_block(start))
                 };
-                bridge::audio(&track, &hash, span, verify, read, |mime, data, first| {
+                bridge::audio(&track, &hash, span, mode, read, |mime, data, first| {
                     on_main(|| unsafe {
                         (!first
                             || headers(id, status, mime, span.end - span.start, range.as_deref()))
@@ -583,6 +583,101 @@ mod tests {
         assert!(take(second).unwrap().1);
         assert!(b.request.check().is_err());
         TASKS.with(|tasks| tasks.borrow_mut().workers.remove(&key));
+    }
+
+    #[test]
+    fn offline_range_completes_while_hosted_playback_is_still_pending() {
+        // Use the real ticket admission path with independent receivers. Keep
+        // the playback worker occupied throughout the download, without Cocoa.
+        let source = Source::Hosted;
+        let worker = |queue| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            TASKS.with(|tasks| tasks.borrow_mut().workers.insert((source, queue), tx));
+            rx
+        };
+        let playback = worker(Queue::Stream);
+        let download = worker(Queue::Download);
+        let submit = |digit: &str, suffix: &str, header| {
+            let path = format!(
+                "audio/{}/{}/2147483648{suffix}",
+                digit.repeat(32),
+                "a".repeat(64)
+            );
+            let Media::Audio {
+                track,
+                hash,
+                size,
+                mode,
+            } = Media::parse(&path).unwrap()
+            else {
+                panic!()
+            };
+            let span = Span::parse(size, header).unwrap();
+            mode.validate(span).unwrap();
+            let id = insert(NIL, Target::Scheme(NIL));
+            let work = Work::Audio {
+                track,
+                hash,
+                span,
+                mode,
+            };
+            assert!(enqueue(id, source, work, None, Instant::now()));
+            id
+        };
+        for (suffix, header) in [("", Some("bytes=0-")), ("/verified", None)] {
+            let playing = submit("1", suffix, header);
+            let held = playback.try_recv().unwrap();
+            assert_eq!(held.id, playing);
+            let saving = submit("2", "/download", Some("bytes=524288-1048575"));
+            let job = download.try_recv().unwrap();
+            assert_eq!(job.id, saving);
+            let Work::Audio {
+                track,
+                hash,
+                span,
+                mode,
+            } = job.work
+            else {
+                panic!()
+            };
+            let mut delivered = 0;
+            bridge::audio(
+                &track,
+                &hash,
+                span,
+                mode,
+                |req| {
+                    job.request.for_block(job.queued).check()?;
+                    assert_eq!(
+                        req.get("track").unwrap().as_str(),
+                        Some("2".repeat(32).as_str())
+                    );
+                    assert_eq!(req.get("offset").unwrap().as_u64(), Some(524288));
+                    assert_eq!(req.get("count").unwrap().as_u64(), Some(524288));
+                    Ok(crate::transport::Block {
+                        mime: "audio/flac".into(),
+                        size: span.size,
+                        hash: hash.clone(),
+                        bytes: vec![7; 524288],
+                    })
+                },
+                |_, bytes, first| {
+                    assert!(first);
+                    delivered += bytes.len();
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(delivered, 524288);
+            assert!(take(saving).unwrap().1);
+            assert!(held.request.check().is_ok());
+            assert!(take(playing).unwrap().1);
+        }
+        TASKS.with(|tasks| {
+            let mut tasks = tasks.borrow_mut();
+            tasks.workers.remove(&(source, Queue::Stream));
+            tasks.workers.remove(&(source, Queue::Download));
+        });
     }
 
     #[test]

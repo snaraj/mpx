@@ -326,6 +326,22 @@ class CheckedInput:
         return data
 
 
+def check_frame_budget(item):
+    # src/json.rs counts the root and every nested value, excluding object
+    # keys. The manifest is a separate format with its own size limit.
+    remaining = 262_144 - 1
+
+    def visit(container, depth):
+        nonlocal remaining
+        remaining -= len(container)
+        require(depth <= 64 and remaining >= 0, "Native frame JSON budget exceeded")
+        for value in container.values() if isinstance(container, dict) else container:
+            if isinstance(value, (list, dict)):
+                visit(value, depth + 1)
+
+    visit(item, 1)
+
+
 def frame(stream):
     length = int.from_bytes(take(stream, 4), "little")
     require(0 < length <= MAX_ROW)
@@ -334,6 +350,7 @@ def frame(stream):
     require(sha(data).encode() == checksum, "Catalog frame checksum mismatch")
     item = decode(data)
     require(isinstance(item, dict))
+    check_frame_budget(item)
     return item
 
 
@@ -347,6 +364,27 @@ def framed(value):
     data = encode(value)
     require(0 < len(data) <= MAX_ROW)
     return len(data).to_bytes(4, "little") + sha(data).encode() + data
+
+
+# Index::read and Vocabulary::tokenize require these projections even when
+# the word cache is present. Genre and composer are optional source tags.
+ROW_TEXT = ("path", "sig", "folder", "words")
+DATA_TEXT = ("id", "title", "artist", "album_artist", "album", "year", "edition",
+             "release", "mime", "sha256", "version")
+
+
+def validate_metadata(item):
+    data = item.get("data")
+    tags = item.get("tags")
+    require(isinstance(data, dict) and all(isinstance(item.get(k), str) for k in ROW_TEXT)
+            and all(isinstance(data.get(k), str) for k in DATA_TEXT)
+            and type(data.get("seq")) is int and type(data.get("size")) is int
+            and all(type(data.get(k)) is int and 0 <= data[k] < 2**32 for k in ("disc_no", "track_no"))
+            and isinstance(data.get("audio"), dict) and data["mime"].startswith("audio/")
+            and "cover" in data and (data["cover"] is None or isinstance(data["cover"], str))
+            and isinstance(tags, dict) and all(isinstance(v, list) and all(isinstance(t, str) for t in v)
+                                               for v in tags.values()),
+            "Invalid native catalog metadata")
 
 
 def catalog(state, files, media, *, original=None, restored=None, write=None):
@@ -400,19 +438,17 @@ def catalog(state, files, media, *, original=None, restored=None, write=None):
                     require(HEX.fullmatch(item["path"]) and item["path"] not in paths)
                     paths.add(item["path"])
                 else:
+                    validate_metadata(item)
                     data, path = item["data"], item["path"]
                     register(data)
                     key = sha(path.encode())
                     require(key not in paths and media.get(path) is not None, "Missing or duplicate media")
                     paths.add(key)
                     length, digest = media[path]
-                    require(type(data["size"]) is int and data["size"] == length
+                    require(data["size"] == length
                             and data["sha256"] in ("", digest)
                             and data["version"] == sha((data["id"] + item["sig"]).encode()),
                             "Catalog media mismatch")
-                    require(isinstance(item["tags"], dict) and isinstance(item["words"], str)
-                            and isinstance(item["folder"], str)
-                            and all(isinstance(data[k], str) for k in ("artist", "album_artist", "release")))
                     if data["cover"] is not None:
                         require(HEX.fullmatch(data["cover"]) and "art/" + data["cover"] in files,
                                 "Missing cover")

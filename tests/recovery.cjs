@@ -75,6 +75,56 @@ async function bufferingHandoff(p,q,second){
   }
   console.log('buffering player yielded ownership before its first media bytes arrived');
 }
+async function partitionedHandoff(p,q,bridge){
+  // Keep enough buffered media to distinguish a lease stop from natural end.
+  await q.waitForSelector('#device.remote');
+  const seek=await remoteSeek(q,1);
+  await p.waitForFunction(()=>{
+    const a=document.querySelector('audio');
+    return !a.paused&&!a.seeking&&a.currentTime<3;
+  });
+  await p.evaluate(()=>{document.querySelector('audio').playbackRate=0.25;});
+  const attempts=await p.evaluate(()=>window.playAttempts);
+  let release,failed=false,held=false;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const partition=async route=>{
+    const req=route.request().postDataJSON();
+    if(!failed){failed=true;return route.fulfill({status:503});}
+    if(held||req.op!=='state'&&req.action!=='position')return route.fulfill({status:503});
+    held=true;
+    const reply=await bridge.call(req);
+    await gate; // Deliver this old confirmation only after the other player starts.
+    await route.fulfill({json:reply});
+  };
+  await p.route(api,partition);
+  try{
+    await p.waitForFunction(()=>document.querySelector('#connection b').textContent==='Offline');
+    await p.waitForFunction(()=>{
+      const a=document.querySelector('audio');
+      return a.paused&&!a.ended;
+    },null,{timeout:12500});
+    assert.ok(held,'expected an outstanding owner poll');
+    assert.ok((await bridge.call({op:'state'})).result.playing,'local stop missed server expiry');
+    await q.waitForFunction(()=>!document.querySelector('#device.remote')&&
+      document.querySelector('#toggle').getAttribute('aria-label')==='Play');
+    const resumed=await command(q,'play','#toggle');
+    assert.equal(resumed.occurrence,seek.occurrence);
+    assert.notEqual(resumed.owner,seek.owner);
+    await q.waitForFunction(audioPlaying);
+  }finally{
+    release();
+    await p.unroute(api,partition);
+    await p.evaluate(()=>{document.querySelector('audio').playbackRate=1;});
+  }
+  await p.waitForSelector('#device.remote');
+  assert.ok(await p.evaluate(()=>document.querySelector('audio').paused));
+  assert.equal(await p.evaluate(()=>window.playAttempts),attempts,'old owner restarted on reconnect');
+  await p.locator('#device').click();
+  await command(p,'take','dialog button.action:first-of-type');
+  await p.waitForFunction(audioPlaying);
+  await q.waitForSelector('#device.remote');
+  console.log('partitioned output stopped before expiry and ignored the delayed owner reply');
+}
 async function transportRecovery(p,q,bridge,second){
   // The owner is playing Low Sun Choir, and the controller has a paused source.
   const state=async()=>(await bridge.call({op:'state'})).result;
@@ -192,6 +242,7 @@ async function transportRecovery(p,q,bridge,second){
   await q.waitForFunction(()=>document.querySelector('audio').paused);
   console.log('owner checkpoints, remote seeks, stale reports and playing/paused handoffs passed');
   await bufferingHandoff(p,q,second);
+  await partitionedHandoff(p,q,bridge);
 
   // Limit q's search so the handoff target is absent from its metadata cache.
   const first=(await bridge.call({op:'search'})).result.items[0];

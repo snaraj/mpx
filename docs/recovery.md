@@ -63,6 +63,11 @@ directories and files are created with modes `0700` and `0600`.
   byte lengths and SHA-256 for every retained file. Traversal uses actual
   directory entries. Limits include 128 directory levels, two million
   entries per tree, a 256 MiB manifest and 4 MiB index frames.
+  Each frame must fit the native JSON limits of 64 nested containers and
+  262,144 values. Capture, verification and restore check the search fields,
+  tag arrays and playback metadata even when every checksum matches.
+  Title, artist, album artist, album, year and edition must be strings.
+  Empty year and edition strings are valid. Genre and composer are optional.
 - Retained state includes `.mpx-rust-initialized` (`MPXBOOT1`), framed
   `library.mpx` (`MPXIDX02`), `room.json`, content-addressed `art/`,
   optional `organize.mpx` (`MPXORG01`) and private `playlists-v1/` with

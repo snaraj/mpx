@@ -46,6 +46,23 @@ class WatchTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.cycle()
 
+    def test_sidecars_require_confirmed_track(self):
+        track = fixture(self.music / "song.flac", b"bad")
+        fixture(self.music / "song.lrc")
+        fixture(self.music / "cover.jpg", bytes.fromhex("ffd8ff") + b"fixture")
+        result = self.cycle()
+        self.assertEqual((result["deferred"], result["rejected"]), (2, 1))
+        self.publish.assert_not_called()
+        fixture(self.dest / "song.flac", b"fLaCprior")
+        fixture(track, b"fLaCreplacement")
+        result = self.cycle()
+        self.assertEqual((result["conflicts"], result["deferred"]), (1, 2))
+        self.assertEqual(list(self.dest.iterdir()), [self.dest / "song.flac"])
+        fixture(track, b"fLaCprior")
+        result = self.cycle()
+        self.assertEqual((result["skipped"],result["copied"]), (1, 2))
+        self.assertEqual(self.cycle()["unchanged"], 3)
+
     def test_resume_after_lost_publication(self):
         fixture(self.music / "1.mp3")
         self.publish.side_effect = RuntimeError()

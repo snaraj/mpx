@@ -53,7 +53,8 @@ def workload(pin, version=None):
     require(sha(template) == TEMPLATE_SHA, "Review static workload changes")
     if version is not None:
         # Reproduce older pins only across the same reviewed workload contract.
-        # The version comes from the authenticated Git tar and verified OCI label.
+        # The target version comes from the verified stage. For the suspended
+        # release the independently approved decision authenticates the inputs.
         require(recovery.VERSION.fullmatch(version), "Invalid staged version")
         template, count = re.subn(rb'mpx\.local/version: "[0-9.]+"',
                                   f'mpx.local/version: "{version}"'.encode("ascii"), template)
@@ -333,6 +334,11 @@ def check_rollback(args, files, approved):
             and current["mpx.local/pin-commit"] != approved["pinCommit"]
             and re.fullmatch("localhost/mpx@sha256:[0-9a-f]{64}", current["mpx.local/image"])
             and current["mpx.local/image"] != desired["mpx.local/image"], "Expected a different installed release")
+    # The approved decision covers the suspended path and annotations.
+    # Reproduce that release's reviewed render, independently of the target,
+    # and require its exact digest at the controller's content-addressed path.
+    workload({"image": current["mpx.local/image"], "manifest": path.removeprefix("./mpx/")},
+             current["mpx.local/version"])
     recovery.check(args.backup, decision["backupSha256"], current["mpx.local/version"], args.restored)
 
 

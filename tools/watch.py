@@ -57,12 +57,12 @@ def discover(fd, report, cutoff, prefix=()):
             item = t.Item(prefix + (name,), t.signature(info))
             (tracks if ext in t.AUDIO else extras).append(item)
     if tracks:
+        yield from tracks
         stems = {item.parts[-1].rsplit(".", 1)[0].casefold() for item in tracks}
         for item in extras:
             name = item.parts[-1]
             if t.extension(name) != "lrc" or name.rsplit(".", 1)[0].casefold() in stems:
                 yield item
-        yield from tracks
     del tracks, extras
     for name in subfolders:
         with t.walk_dirs(fd, (name,)) as child:
@@ -129,14 +129,43 @@ def cycle(root, state, verify, receiver, publish, *, batch_size=128, now=None):
                     report["published"] += len(successful)
                 batch.clear()
 
-            for item in discover(fd, report, cutoff):
+            def committed(item):
                 row = conn.execute("SELECT s FROM seen WHERE k=?", (key(item),)).fetchone()
-                if row == (stamp(item),):
+                return row == (stamp(item),)
+
+            folder = None
+            tracks = {}
+            for item in discover(fd, report, cutoff):
+                if folder != item.parts[:-1]:
+                    folder, tracks = item.parts[:-1], {}
+                    extras = False
+                name = item.parts[-1]
+                ext = t.extension(name)
+                stem = name.rsplit(".", 1)[0].casefold()
+                if ext in t.AUDIO:
+                    tracks.setdefault(stem, []).append(item)
+                if committed(item):
                     report["unchanged"] += 1
                     continue
                 if not eligible(fd, item):
                     report["rejected"] += 1
                     continue
+                if ext not in t.AUDIO:
+                    # Discovery yields a directory's recordings before its extras.
+                    # Only attach metadata to confirmed, unambiguous sources.
+                    # A rejected/conflicting track has no matching checkpoint.
+                    if not extras:
+                        flush()
+                        extras = True
+                    if ext == "lrc":
+                        related = tracks.get(stem, [])
+                        allowed = len(related) == 1 and committed(related[0])
+                    else:
+                        allowed = bool(tracks) and all(committed(track)
+                                                       for group in tracks.values() for track in group)
+                    if not allowed:
+                        report["deferred"] += 1
+                        continue
                 batch.append(item)
                 if len(batch) == batch_size:
                     flush()

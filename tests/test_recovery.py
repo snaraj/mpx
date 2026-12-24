@@ -1,7 +1,7 @@
 """Offline recovery using synthetic MPX records and opaque, non-audio fixture bytes."""
 from contextlib import redirect_stdout
 import fcntl
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -70,6 +70,19 @@ def fixture(root):
     one = (1).to_bytes(8, "little")
     put(state / "library.mpx", r.INDEX + r.framed(header) + one + r.framed(row) + one + r.framed(tombstone))
     return state, media
+
+
+def rewrite_row(raw, change):
+    # Preserve header, counts and tombstones. Recompute the frame checksum
+    # so the reader must reject the row on its contents alone.
+    stream = BytesIO(raw)
+    stream.read(len(r.INDEX))
+    r.frame(stream)
+    stream.read(8)
+    start = stream.tell()
+    row = r.frame(stream)
+    change(row)
+    return raw[:start] + r.framed(row) + stream.read()
 
 
 class RecoveryTests(unittest.TestCase):
@@ -214,6 +227,50 @@ class RecoveryTests(unittest.TestCase):
             self.assertFalse((output / "manifest.json").exists())
             path.write_bytes(old)
 
+    def test_recomputed_catalog_frames_require_native_fields_before_sealing(self):
+        path = self.state / "library.mpx"
+        original = path.read_bytes()
+        summary = ("id", "seq", "size", "version", "sha256", "title", "artist", "album_artist",
+                   "album", "year", "edition", "release", "mime", "audio", "disc_no", "track_no", "cover")
+        for field in (*summary, "tags", "words", "folder", "path", "sig"):
+            for missing in (True, False):
+                def change(row):
+                    container = row["data"] if field in summary else row
+                    if missing:
+                        del container[field]
+                    else:
+                        container[field] = False
+                path.write_bytes(rewrite_row(original, change))
+                output = self.root / f"bad-{field}-{missing}"
+                with self.subTest(field=field, missing=missing), self.assertRaisesRegex(ValueError, "metadata"):
+                    r.backup(self.state, self.media, output, VERSION, quiesced=True)
+                self.assertFalse((output / "manifest.json").exists())
+
+    def test_recomputed_manifest_cannot_restore_missing_title(self):
+        self.save()
+        path = self.backup / "catalog/library.mpx"
+        raw = rewrite_row(path.read_bytes(), lambda row: row["data"].pop("title"))
+        path.write_bytes(raw)
+        manifest = self.backup / "manifest.json"
+        inventory = json.loads(manifest.read_bytes())
+        inventory["catalog"]["library.mpx"] = [len(raw), r.sha(raw)]
+        manifest.write_bytes(r.encode(inventory))
+        digest = r.sha(manifest.read_bytes())
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            r.verified(self.backup, digest, VERSION)
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            r.restore(self.backup, digest, VERSION, self.dest)
+        self.assertFalse((self.dest / "catalog/library.mpx").exists())
+
+    def test_native_json_frame_limits(self):
+        nested = []
+        for _ in range(62):
+            nested = [nested]
+        for valid, invalid in ((nested, [nested]), ([0] * 262142, [0] * 262143)):
+            r.frame(BytesIO(r.framed({"value": valid})))
+            with self.assertRaisesRegex(ValueError, "JSON budget"):
+                r.frame(BytesIO(r.framed({"value": invalid})))
+
     def test_recomputed_checksum_does_not_authorize_invalid_edit_fields(self):
         overlay = self.state / "organize.mpx"
         body = overlay.read_bytes().split(b"\n", 1)[1]
@@ -302,16 +359,26 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(binary.is_symlink())
         digest = self.save()
         r.restore(self.backup, digest, VERSION, self.dest)
-        requests = [dict(op="state"), dict(op="playlists", action="list"), dict(op="detail", track=ID),
+        requests = [dict(op="search", query="example"), dict(op="state"),
+                    dict(op="playlists", action="list"), dict(op="detail", track=ID),
                     dict(op="read", track=ID, offset=0, count=3, sha256=r.sha(MEDIA))]
         response = subprocess.run([binary, "serve", self.dest / "catalog"], cwd=self.root, check=True,
                                   input=b"".join(r.encode(item) + b"\n" for item in requests),
                                   capture_output=True, timeout=15)
-        room, lists, detail, audio = [json.loads(line)["result"] for line in response.stdout.splitlines()]
+        page, room, lists, detail, audio = [json.loads(line)["result"] for line in response.stdout.splitlines()]
+        self.assertEqual([item["id"] for item in page["items"]], [ID])
         self.assertEqual(room["queue"], [ID, ABSENT, ID])
         self.assertEqual(lists["lists"][0]["tracks"], room["queue"])
         self.assertEqual(detail["tags"]["genre"], ["Edited"])
         self.assertEqual(audio["data"], "b3Bh")
+
+        # Compare rejection against the same reader on this isolated copy.
+        index = self.dest / "catalog/library.mpx"
+        index.write_bytes(rewrite_row(index.read_bytes(), lambda row: row["data"].pop("title")))
+        rejected = subprocess.run([binary, "serve", index.parent], cwd=self.root, input=b"",
+                                  capture_output=True, timeout=15)
+        self.assertEqual(rejected.returncode, 1)
+        self.assertEqual(json.loads(rejected.stderr)["error"], "invalid")
 
     def test_directory_sync_error_cannot_report_success(self):
         with patch.object(r, "sync", side_effect=OSError), self.assertRaises(OSError):

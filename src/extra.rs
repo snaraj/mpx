@@ -95,38 +95,58 @@ fn decode_sidecar(bytes: &[u8]) -> Option<String> {
 
 // Recognize the line markers understood by Explore. Preserve the original
 // text (including headers, offsets, inline timing and translations) verbatim.
+fn timestamp(stamp: &str) -> bool {
+    let Some((minutes, rest)) = stamp.split_once(':') else {
+        return false;
+    };
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let (sec, fraction) = rest
+        .split_once(['.', ':'])
+        .map_or((rest, None), |(s, f)| (s, Some(f)));
+    (1..=5).contains(&minutes.len())
+        && digits(minutes)
+        && sec.len() == 2
+        && digits(sec)
+        && sec < "60"
+        && fraction.is_none_or(|f| (1..=3).contains(&f.len()) && digits(f))
+}
+
 fn timed(text: &str) -> bool {
+    let mut cue = false;
     for raw in text.split(['\n', '\r']) {
-        let line = raw.trim().trim_start_matches('\u{feff}').trim();
+        let mut line = raw.trim().trim_start_matches('\u{feff}').trim();
         if line.is_empty() {
             continue;
         }
-        let Some((stamp, body)) = line.strip_prefix('[').and_then(|s| s.split_once(']')) else {
-            return false;
-        };
-        let Some((minutes, rest)) = stamp.split_once(':') else {
-            return false;
-        };
-        if matches!(
-            minutes.to_ascii_lowercase().as_str(),
-            "ar" | "al" | "ti" | "au" | "by" | "re" | "ve" | "length" | "offset" | "la"
-        ) {
-            continue;
+        if let Some((key, _)) = line.strip_prefix('[').and_then(|s| s.split_once(':')) {
+            if line.ends_with(']')
+                && matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "ar" | "al" | "ti" | "au" | "by" | "re" | "ve" | "length" | "offset" | "la"
+                )
+            {
+                continue;
+            }
         }
-        let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-        let (sec, fraction) = rest
-            .split_once(['.', ':'])
-            .map_or((rest, None), |(s, f)| (s, Some(f)));
-        if !(1..=5).contains(&minutes.len())
-            || !digits(minutes)
-            || sec.len() != 2
-            || !digits(sec)
-            || sec >= "60"
-            || fraction.is_some_and(|f| !(1..=3).contains(&f.len()) || !digits(f))
-        {
+        // Repeated line starts and enhanced word markers contain no text.
+        // A blank cue can precede the first nonempty lyric line.
+        while let Some((stamp, rest)) = line.strip_prefix('[').and_then(|s| s.split_once(']')) {
+            if !timestamp(stamp) {
+                break;
+            }
+            cue = true;
+            line = rest.trim_start();
+        }
+        if !cue {
             return false;
         }
-        if !body.trim().is_empty() {
+        while let Some((stamp, rest)) = line.strip_prefix('<').and_then(|s| s.split_once('>')) {
+            if !timestamp(stamp) {
+                break;
+            }
+            line = rest.trim_start();
+        }
+        if !line.is_empty() {
             return true;
         }
     }
@@ -454,6 +474,14 @@ mod tests {
 
     fn list(items: &[&str]) -> Value {
         Value::Array(items.iter().copied().map(Value::from).collect())
+    }
+
+    #[test]
+    fn timing_markers_alone_are_not_lyric_text() {
+        assert!(!timed("[ar:marker]\n[00:01] [00:02]\n[00:03]<00:03.5>"));
+        assert!(timed("[00:01][00:02]marker"));
+        assert!(timed("[00:01]\n[00:02]<00:02.5>marker"));
+        assert!(!timed("[00:60]invalid"));
     }
 
     #[test]

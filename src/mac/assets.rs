@@ -287,6 +287,7 @@ mod tests {
         let local = storage();
         assert!(local.contains("export async function verifiedAudio"));
         assert!(local.contains("audioUrl(item)+'/verified'"));
+        assert!(local.contains("audioUrl(item)+(location.protocol==='mpx:'?'/download':'')"));
         assert!(local.starts_with(LOCAL));
         assert!(local.contains("owned(job,['audio','covers','catalog']"));
         assert!(local.contains("await verify(job,signal)"));

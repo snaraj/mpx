@@ -4,7 +4,7 @@ use crate::{
     codec::{base64, digest, sha256},
     extra,
     json::{self, object, Value as V},
-    organize::{Cache, Overlay},
+    organize::{Cache, Inheritance, Overlay},
     probe, room,
     storage::*,
     Result,
@@ -384,17 +384,6 @@ const SEARCH: [&str; 8] = [
     "composer",
 ];
 
-fn tagged(tags: &V, names: &[&str]) -> bool {
-    names.iter().any(|name| {
-        tags.get(name)
-            .and_then(V::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(V::as_str)
-            .any(|s| !s.trim().is_empty())
-    })
-}
-
 struct Row {
     seq: usize,
     offset: u64,
@@ -405,20 +394,14 @@ struct Row {
     artist: Arc<str>,
     album_artist: Arc<str>,
     release: Arc<str>,
-    inherited_album_artist: bool,
-    inherited_artist: bool,
-    catalog_edition: bool,
+    inheritance: Inheritance,
 }
 // Never derive identity, ordering or transport fields from editable text.
 impl Row {
     fn edits<'a>(&self, overlay: &'a Overlay, pos: usize, name: &str) -> Option<&'a [Arc<str>]> {
-        overlay.values(pos, name).or_else(|| match name {
-            "album_artist" if self.inherited_album_artist => overlay.values(pos, "artist"),
-            "artist" if self.inherited_artist => overlay.values(pos, "album_artist"),
-            "edition" if self.catalog_edition => overlay.values(pos, "catalog_number"),
-            "year" => overlay.values(pos, "date"),
-            _ => None,
-        })
+        overlay
+            .values(pos, name)
+            .or_else(|| self.inheritance.values(overlay, pos, name))
     }
 
     fn summary(&self, overlay: &Overlay, pos: usize, data: &mut V) {
@@ -727,13 +710,7 @@ impl Index {
                 rel: Path::new(string(item, "path")?).into(),
                 sig: string(item, "sig")?.into(),
                 words: vocab.tokenize(data, tags)?,
-                inherited_album_artist: !tagged(
-                    tags,
-                    &["albumartist", "album_artist", "album artist"],
-                ),
-                inherited_artist: !tagged(tags, &["artist", "performer"])
-                    && tagged(tags, &["albumartist", "album_artist"]),
-                catalog_edition: !tagged(tags, &["edition", "version"]),
+                inheritance: Inheritance::new(tags),
                 artist: artist_key,
                 album_artist: album_key,
                 release: vocab.label(string(data, "release")?),

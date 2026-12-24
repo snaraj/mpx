@@ -72,7 +72,20 @@ export function lists({saveList,call,panel,button,el,notify,command,track,remote
       return response?.[after===undefined?'current':'saved']===true;
     }catch(error){
       if(error?.code==='changed')return false;
-      if(error?.code==='duplicate')throw new DOMException('Duplicate name','ConstraintError');
+      // Some hosted Mac transports collapse a duplicate into a 503. Confirm
+      // against a fresh snapshot only if the original revision still holds.
+      // An ambiguous write must never be retried or treated as a local save.
+      let duplicate=error?.code==='duplicate';
+      if(!error?.code&&location.protocol==='mpx:'&&after&&after.name!==before?.name){
+        const snapshot=await call('playlists',{action:'list'}).catch(()=>null);
+        const rows=snapshot?.lists;
+        if(Array.isArray(rows)&&rows.every(validList)){
+          const current=rows.find(row=>row.id===item.id);
+          duplicate=(before?current?.rev===before.rev:!current)&&
+            rows.some(row=>row.id!==item.id&&row.name===after.name);
+        }
+      }
+      if(duplicate)throw new DOMException('Duplicate name','ConstraintError');
       throw error;
     }
   }

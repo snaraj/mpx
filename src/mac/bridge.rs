@@ -83,7 +83,7 @@ pub(super) fn envelope(result: Result<Value>) -> String {
         Ok(value) => object([("ok", true.into()), ("result", value)]),
         Err(error) => {
             let code = match error {
-                "invalid" | "missing" | "range" | "changed" => error,
+                "invalid" | "missing" | "range" | "changed" | "duplicate" => error,
                 _ => "unavailable",
             };
             object([("ok", false.into()), ("error", code.into())])
@@ -164,6 +164,25 @@ impl Span {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AudioMode {
+    Stream,
+    // The client verifies the full persisted recording before publication.
+    Download,
+    // WebKit playback fallback requires a complete natively verified response.
+    Verified,
+}
+
+impl AudioMode {
+    pub fn validate(self, span: Span) -> Result<()> {
+        match self {
+            Self::Download if !span.partial || span.end - span.start > BLOCK => Err("range"),
+            Self::Verified if span.partial => Err("range"),
+            _ => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Media {
     Cover {
@@ -173,7 +192,7 @@ pub(super) enum Media {
         track: String,
         hash: String,
         size: u64,
-        verify: bool,
+        mode: AudioMode,
     },
 }
 
@@ -193,19 +212,21 @@ impl Media {
             (Some("art"), Some(hash), None | Some("small"), None, None, None) if hex(hash, 64) => {
                 Ok(Self::Cover { hash: hash.into() })
             }
-            (
-                Some("audio"),
-                Some(track),
-                Some(hash),
-                Some(len),
-                tail @ (None | Some("verified")),
-                None,
-            ) if hex(track, 32) && hex(hash, 64) => Ok(Self::Audio {
-                track: track.into(),
-                hash: hash.into(),
-                size: media_size(len)?,
-                verify: tail.is_some(),
-            }),
+            (Some("audio"), Some(track), Some(hash), Some(len), tail, None)
+                if hex(track, 32) && hex(hash, 64) =>
+            {
+                Ok(Self::Audio {
+                    track: track.into(),
+                    hash: hash.into(),
+                    size: media_size(len)?,
+                    mode: match tail {
+                        None => AudioMode::Stream,
+                        Some("download") => AudioMode::Download,
+                        Some("verified") => AudioMode::Verified,
+                        _ => return Err("invalid"),
+                    },
+                })
+            }
             _ => Err("invalid"),
         }
     }
@@ -258,8 +279,8 @@ pub(super) fn cover(
 struct Window(u64);
 
 impl Window {
-    fn new(start: u64, verify: bool) -> Self {
-        Self(if verify {
+    fn new(start: u64, bulk: bool) -> Self {
+        Self(if bulk {
             BLOCK
         } else if start == 0 {
             32 * 1024
@@ -290,17 +311,15 @@ pub(super) fn audio(
     track: &str,
     hash: &str,
     span: Span,
-    verify: bool,
+    mode: AudioMode,
     mut request: impl FnMut(&Value) -> Result<Block>,
     mut deliver: impl FnMut(&str, &[u8], bool) -> Result<()>,
 ) -> Result<()> {
-    if verify && span.partial {
-        return Err("range");
-    }
+    mode.validate(span)?;
     let mut offset = span.start;
-    let mut window = Window::new(offset, verify);
+    let mut window = Window::new(offset, mode != AudioMode::Stream);
     let mut mime = String::new();
-    let mut digest = verify.then(codec::Sha256::new);
+    let mut digest = (mode == AudioMode::Verified).then(codec::Sha256::new);
     while offset < span.end {
         let count = window.0.min(span.end - offset);
         let start = Instant::now();
@@ -375,12 +394,22 @@ mod tests {
                 track: track.clone(),
                 hash: key.clone(),
                 size: 12,
-                verify: false
+                mode: AudioMode::Stream
             })
         );
         assert!(matches!(
             Media::parse(&format!("{path}/verified")),
-            Ok(Media::Audio { verify: true, .. })
+            Ok(Media::Audio {
+                mode: AudioMode::Verified,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Media::parse(&format!("{path}/download")),
+            Ok(Media::Audio {
+                mode: AudioMode::Download,
+                ..
+            })
         ));
         for s in [
             "art",
@@ -394,6 +423,8 @@ mod tests {
             &format!("art/{}", key.to_uppercase()),
             &format!("{path}/extra"),
             &format!("{path}/verified/"),
+            &format!("{path}/download/"),
+            &format!("{path}/download/verified"),
             &format!("audio/{track}/{key}/00"),
             &format!("audio/{track}/{key}/0"),
             &format!("audio/{track}/{key}/9007199254740992"),
@@ -408,7 +439,14 @@ mod tests {
         assert!(Command::parse(Folder, "/rescan").unwrap().slow());
         assert!(Command::parse(Hosted, "/rescan").is_err());
         for op in [
-            "control", "state", "detail", "search", "artist", "lyrics", "organize",
+            "control",
+            "state",
+            "detail",
+            "search",
+            "artist",
+            "lyrics",
+            "organize",
+            "playlists",
         ] {
             assert!(
                 !Command::parse(Hosted, &format!("/api\n{{\"op\":\"{op}\"}}"))
@@ -443,6 +481,7 @@ mod tests {
         for (code, expected) in [
             ("changed", "changed"),
             ("range", "range"),
+            ("duplicate", "duplicate"),
             ("unexpected", "unavailable"),
         ] {
             assert_eq!(
@@ -583,7 +622,7 @@ mod tests {
             &track,
             &hash,
             span,
-            false,
+            AudioMode::Stream,
             |req| {
                 assert_eq!(
                     req,
@@ -618,16 +657,44 @@ mod tests {
                 &track,
                 &hash,
                 span,
-                false,
+                AudioMode::Stream,
                 |_| Ok(block(&bad.bytes, bad.size, &bad.hash, &bad.mime)),
                 |_, _, _| panic!()
             )
             .is_err());
         }
         assert_eq!(
-            audio(&track, &hash, span, true, |_| panic!(), |_, _, _| panic!()),
+            audio(
+                &track,
+                &hash,
+                span,
+                AudioMode::Verified,
+                |_| panic!(),
+                |_, _, _| panic!()
+            ),
             Err("range")
         );
+    }
+
+    #[test]
+    fn offline_route_only_accepts_one_bounded_range() {
+        for header in [None, Some("bytes=0-"), Some("bytes=0-524288")] {
+            let span = Span::parse(BLOCK + 1, header).unwrap();
+            assert_eq!(
+                audio(
+                    "id",
+                    "hash",
+                    span,
+                    AudioMode::Download,
+                    |_| panic!(),
+                    |_, _, _| panic!()
+                ),
+                Err("range")
+            );
+        }
+        let tail = Span::parse(BLOCK + 1, Some("bytes=524288-524288")).unwrap();
+        assert!(AudioMode::Download.validate(tail).is_ok());
+        assert_eq!(AudioMode::Verified.validate(tail), Err("range"));
     }
 
     #[test]
@@ -690,7 +757,7 @@ mod tests {
             "id",
             "hash",
             span,
-            false,
+            AudioMode::Stream,
             |req| {
                 assert_eq!(req.get("offset"), Some(&pos.into()));
                 let count = req.get("count").unwrap().as_u64().unwrap();
@@ -735,7 +802,7 @@ mod tests {
                 &"e".repeat(32),
                 &hash,
                 span,
-                true,
+                AudioMode::Verified,
                 |req| {
                     let n = req.get("count").unwrap().as_u64().unwrap() as usize;
                     let pos = req.get("offset").unwrap().as_u64().unwrap() as usize;

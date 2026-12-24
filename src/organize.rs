@@ -449,9 +449,78 @@ pub(crate) struct Cache {
     state: Arc<Overlay>,
 }
 
+fn tagged(tags: &Value, names: &[&str]) -> bool {
+    names.iter().any(|name| {
+        tags.get(name)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|s| !s.trim().is_empty())
+    })
+}
+
+// The catalog and organizer must agree about which source labels were
+// inferred. An empty inherited override also shadows the original label.
+#[derive(Clone, Copy)]
+pub(crate) struct Inheritance {
+    album_artist: bool,
+    artist: bool,
+    edition: bool,
+}
+
+impl Inheritance {
+    pub(crate) fn new(tags: &Value) -> Self {
+        Self {
+            album_artist: !tagged(tags, &["albumartist", "album_artist", "album artist"]),
+            artist: !tagged(tags, &["artist", "performer"])
+                && tagged(tags, &["albumartist", "album_artist"]),
+            edition: !tagged(tags, &["edition", "version"]),
+        }
+    }
+
+    fn parent(self, field: &str) -> Option<&'static str> {
+        match field {
+            "album_artist" if self.album_artist => Some("artist"),
+            "artist" if self.artist => Some("album_artist"),
+            "edition" if self.edition => Some("catalog_number"),
+            "year" => Some("date"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn values<'a>(
+        self,
+        state: &'a Overlay,
+        row: usize,
+        field: &str,
+    ) -> Option<&'a [Text]> {
+        state.values(row, self.parent(field)?)
+    }
+
+    fn labels<'a>(
+        self,
+        state: &'a Overlay,
+        row: usize,
+        field: &str,
+    ) -> Option<impl Iterator<Item = &'a str>> {
+        let year = field == "year";
+        Some(self.values(state, row, field)?.iter().map(move |v| {
+            if year {
+                v.char_indices()
+                    .nth(4)
+                    .map_or(v.as_ref(), |(end, _)| &v[..end])
+            } else {
+                v.as_ref()
+            }
+        }))
+    }
+}
+
 #[derive(Default)]
 pub struct Organizer {
     ids: Pool,
+    inheritance: Vec<Inheritance>,
     fields: BTreeMap<String, Column>,
     postings: usize,
     dictionary_bytes: usize,
@@ -487,6 +556,7 @@ impl Organizer {
         if self.ids.len() >= MAX_ROWS {
             return Err("range");
         }
+        let inheritance = Inheritance::new(tags);
         let tags = match tags {
             Value::Object(tags) => Some(tags),
             Value::Null => None,
@@ -585,6 +655,7 @@ impl Organizer {
         }
         self.dictionary_bytes = bytes;
         let row = self.ids.intern(id);
+        self.inheritance.push(inheritance);
         self.postings += count;
         self.fingerprint(id);
         self.fingerprint(data.get("version").and_then(Value::as_str).unwrap_or(""));
@@ -619,7 +690,27 @@ impl Organizer {
         mut emit: impl FnMut(usize, T),
     ) {
         let patch = state.fields.get(field);
-        let skip = patch.map_or(&[][..], |p| p.mask.as_slice());
+        let mut skip = patch.map_or(&[][..], |p| p.mask.as_slice());
+        let mut mask;
+        // Match filters and previews against the same labels used by edits.
+        if !state.is_empty() && matches!(field, "artist" | "album_artist" | "edition" | "year") {
+            mask = skip.to_vec();
+            for (row, rule) in self.inheritance.iter().enumerate() {
+                if let Some(labels) = rule.labels(state, row, field) {
+                    if state.values(row, field).is_some() {
+                        continue;
+                    }
+                    if mask.len() <= row / 64 {
+                        mask.resize(row / 64 + 1, 0);
+                    }
+                    mask[row / 64] |= 1 << (row % 64);
+                    for label in labels {
+                        emit(row, prepare(label));
+                    }
+                }
+            }
+            skip = &mask;
+        }
         if let Some(base) = self.fields.get(field) {
             base.visit(skip, &mut prepare, &mut emit);
         }
@@ -1232,7 +1323,14 @@ impl Organizer {
             let row = i as u32;
             let existing = prior.and_then(|p| p.group(row));
             let current = || existing.map(|v| v.iter().map(AsRef::as_ref).collect::<Vec<&str>>());
-            let source = || base.into_iter().flat_map(|c| c.row(row));
+            let source = || {
+                let inherited = self.inheritance[i].labels(state, i, &field);
+                let original = base.filter(|_| inherited.is_none());
+                inherited
+                    .into_iter()
+                    .flatten()
+                    .chain(original.into_iter().flat_map(|c| c.row(row)))
+            };
             let result = if !keep {
                 current()
             } else if mode == "reset" {
