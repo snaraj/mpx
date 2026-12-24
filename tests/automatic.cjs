@@ -530,8 +530,13 @@ async function legacyPartition(queuePlan,blocks){
     for(let i=0;i<32;i++)put(1,0);
     put(2,0);put(4,partitionOrder);
     put(4,6); // read even though there are no residuals in the first partition
+    // Include every parameter even for the invalid shorter partition.
+    // Rejection must come from the span guard, not a truncated payload.
+    if(partitionOrder===2)put(4,0);
     put(4,0);
-    for(let i=0;i<32;i++)put(1,1);
+    for(let i=0;i<16;i++)put(1,1);
+    if(partitionOrder===2)put(4,0);
+    for(let i=0;i<16;i++)put(1,1);
     const bytes=Buffer.alloc(Math.ceil(bits.length/8)+2);
     bits.forEach((b,i)=>{bytes[i>>3]|=b<<(7-(i&7));});
     const data=Buffer.concat([header,bytes]);
