@@ -284,12 +284,17 @@ jq() { grep -qx inspected; }
     @mock.patch.object(r, 'preflight', return_value='target')
     def test_running_pod_requires_expected_owner_and_digest(self, _):
         deployment = deepcopy(self.deploy)
-        deployment['metadata']['uid'] = 'workload'
+        deployment['metadata'].update(uid='workload', generation=4)
+        deployment['status'] = dict(observedGeneration=4, replicas=1, readyReplicas=1,
+                                    updatedReplicas=1, availableReplicas=1)
+        annotations = {'mpx.local/version': '1.2.3'}
+        for workload in [deployment, self.deploy]:
+            workload['spec']['template']['metadata']['annotations'] = annotations.copy()
         status = dict(ready=True,name='mpx',imageID=self.pin['image'])
         rs = dict(metadata=dict(uid='owned',ownerReferences=[dict(controller=True,uid='workload')]))
-        pod = dict(metadata=dict(labels=dict(r.LABELS,**{'pod-template-hash':'example'}),
+        pod = dict(metadata=dict(annotations=annotations.copy(), labels=dict(r.LABELS,**{'pod-template-hash':'example'}),
                     ownerReferences=[dict(controller=True,uid='owned')]),
-                   status=dict(containerStatuses=[status]),
+                   status=dict(phase='Running', conditions=[dict(type='Ready', status='True')], containerStatuses=[status]),
                    spec=dict(deepcopy(deployment['spec']['template']['spec']),nodeName='target'))
         def request(command):
             return {'networkpolicy':self.policy,'deployment':deployment,
@@ -299,6 +304,13 @@ jq() { grep -qx inspected; }
         for target, key, bad in [(status,'ready',False),(status,'imageID','bad'),
                                  (pod['metadata'],'ownerReferences',[]),
                                  (rs['metadata'],'uid','unknown'),
+                                 (rs['metadata'],'deletionTimestamp','now'),
+                                 (deployment['status'],'observedGeneration',3),
+                                 (deployment['metadata'],'deletionTimestamp','now'),
+                                 (pod['metadata'],'annotations',{'mpx.local/version':'wrong'}),
+                                 (pod['metadata'],'deletionTimestamp','now'),
+                                 (pod['status'],'conditions',[dict(type='Ready',status='False')]),
+                                 (pod['status'],'phase','Pending'),
                                  (pod['spec'],'initContainers',[{}])]:
             with self.subTest(field=key), mock.patch.dict(target,{key:bad}), self.assertRaises(ValueError):
                 r.verify_running(request,items)

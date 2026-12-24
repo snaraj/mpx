@@ -1,4 +1,4 @@
-# MPX 0.0.1
+# MPX 0.1.0
 
 MPX is a private music player for collections you own. Pick a sleeve, compare editions, follow the credits, build a playlist or take a verified copy offline. The same Rust program indexes a local folder and serves a private hosted library.
 
@@ -27,6 +27,18 @@ This returns real catalog data. Keep output private. See [Mac application setup]
 - Open **Organize** to narrow the library across several fields at once. Find missing tags, filter by resolution, save a live view or make a reviewed batch edit. [How organizing works](docs/organizing.md) explains which data changes.
 - Press **L** for embedded, sidecar or imported lyrics. Use **+** or **Play next** to queue a track. Press **Q** to change the order and **?** for keyboard shortcuts.
 - **Save offline** verifies the recording and cover before publishing a device copy. Keep that copy's title edits independent from the server.
+
+## Playback and operations
+
+- [Continuous FLAC](docs/continuous.md) describes the gapless PCM writer. [Core Audio](docs/device.md) covers the opt-in macOS commands and how to check the current output.
+- [Gallery delivery](docs/gallery.md) explains optional host-generated sleeves, responsive loading and cache fallback.
+- [Playback validation](docs/playback-validation.md) covers load, interruption and physical-device checks. [Flux handoff](docs/flux.md) describes the gated alternative to local reconciliation.
+
+## Release versions
+
+The canonical application version lives in `src/version.rs`. Use MAJOR.MINOR.PATCH and run `python3 -IB tools/version.py` to check the release metadata. During 0.x, increment the minor version for new features or incompatible changes and document compatibility. Increment the patch version for compatible fixes. After 1.0, incompatible public API changes require a major increment. Never reuse a published version for different release contents.
+
+The Helm package version and bundle build number advance independently. The deployment and pod annotation `mpx.local/version` and OCI label `org.opencontainers.image.version` describe the application. Kubernetes rollout revision is a counter. The immutable image digest remains the deployment identity.
 
 ## Project boundaries
 

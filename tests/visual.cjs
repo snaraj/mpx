@@ -203,6 +203,123 @@ async function visual(browser) {
         assert.deepEqual(result,[24*1024*1024,2,0]);
       }
       if(mode==='denied'){
+        // Exercise the native batch contract independent of transport and IDB.
+        const batches=await page.evaluate(async rows=>{
+          const api=await import('/visual.js');
+          try{await api.clearVisuals();}catch{}
+          const calls=[],canvas=document.createElement('canvas');
+          const jpeg=size=>{
+            canvas.width=canvas.height=size;
+            return canvas.toDataURL('image/jpeg').split(',')[1];
+          };
+          const pixels=jpeg(96),grid=jpeg(448);
+          api.primeShelf({items:rows,previews:true,shelf:{cards:rows,
+            pictures:Object.fromEntries(rows.map(row=>[row.cover,pixels]))}},async(op,{hashes})=>{
+              calls.push([op,hashes.length]);
+              return {pictures:{[hashes[0]]:grid},count:1};
+          });
+          const nodes=rows.map(({cover})=>{
+            const tile=document.createElement('div');
+            document.body.append(tile);
+            api.sleeve(tile,cover);
+            return tile;
+          });
+          const placeholders=nodes.every(node=>node.querySelector('img'));
+          for(let i=0;i<100&&!nodes.every(n=>n.firstChild?.naturalWidth===448);i++)
+            await new Promise(requestAnimationFrame);
+          const widths=nodes.map(n=>n.firstChild?.naturalWidth);
+          for(const n of nodes){api.dropSleeve(n);n.remove();}
+          return {calls,widths,placeholders};
+        },rows);
+        assert.deepEqual(batches,{calls:[['previews',3],['previews',2],['previews',1]],
+          widths:[448,448,448],placeholders:true});
+        const fairness=await page.evaluate(async rows=>{
+          const originalFetch=window.fetch,seen=new Set();
+          const api=await import('/visual.js');
+          const canvas=document.createElement('canvas');
+          canvas.width=canvas.height=1;
+          const picture=await new Promise(resolve=>canvas.toBlob(resolve));
+          const holder=document.createElement('div');
+          document.body.prepend(holder);
+          const nodes=[];
+          let requested=0;
+          try{
+            window.fetch=async(path,opts)=>{
+              if(!String(path).endsWith('/small'))return originalFetch(path,opts);
+              seen.add(path);
+              return new Response(picture);
+            };
+            api.primeShelf({items:rows,previews:true},async(op,{hashes})=>{
+              requested+=hashes.length;
+              return {count:hashes.length,pictures:{}};
+            });
+            // Simulate many visible misses. A full batch must not consume
+            // every slot before the first fallback can start.
+            for(let i=1;i<=256;i++){
+              const node=document.createElement('span');
+              node.textContent='.';
+              holder.append(node);
+              nodes.push(node);
+              api.sleeve(node,i.toString(16).padStart(64,'0'));
+            }
+            holder.scrollIntoView();
+            for(let n=0;n<480&&seen.size<256;n++)await new Promise(requestAnimationFrame);
+            return [seen.size,requested];
+          }finally{
+            window.fetch=originalFetch;
+            for(const node of nodes)api.dropSleeve(node);
+            holder.remove();
+          }
+        },rows);
+        assert.equal(fairness[0],256,'Missing previews starved original covers');
+        assert.ok(fairness[1]>0&&fairness[1]<=256,'Repeated preview misses');
+        const transition=await page.evaluate(async rows=>{
+          const api=await import('/visual.js');
+          const audio=document.getElementById('audio'),fetchReal=window.fetch;
+          const canvas=document.createElement('canvas');
+          const pic=await new Promise(resolve=>canvas.toBlob(resolve));
+          const holder=document.createElement('div'),nodes=[];
+          holder.hidden=true;
+          document.body.prepend(holder);
+          let probes=0,unblock;
+          const gate=new Promise(resolve=>{unblock=resolve;});
+          const add=(id,container)=>{
+            const node=document.createElement('span');
+            node.textContent='visible';
+            container.prepend(node);
+            nodes.push(node);
+            api.sleeve(node,id.toString(16).padStart(64,'0'));
+            return node;
+          };
+          try{
+            window.fetch=async(path,opts)=>{
+              if(!String(path).endsWith('/small'))return fetchReal(path,opts);
+              await gate;
+              return new Response(pic);
+            };
+            api.primeShelf({items:rows,previews:true},async(op,{hashes})=>{
+              probes+=hashes.length;
+              return {count:hashes.length,pictures:{}};
+            });
+            for(let k=500;k<548;k++)add(k,holder);
+            for(let i=0;i<60&&probes<35;i++)await new Promise(requestAnimationFrame);
+            // Suspend idle work without starting audio. The missed keys are
+            // now offscreen and cannot drain until after playback.
+            Object.defineProperty(audio,'paused',{configurable:true,value:false});
+            const front=add(800,document.body);
+            front.scrollIntoView();
+            unblock();
+            for(let i=0;i<90&&!front.firstChild?.naturalWidth;i++)await new Promise(requestAnimationFrame);
+            return [probes>=35,!!front.firstChild?.naturalWidth];
+          }finally{
+            unblock();
+            delete audio.paused;
+            window.fetch=fetchReal;
+            for(const node of nodes){api.dropSleeve(node);node.remove();}
+            holder.remove();
+          }
+        },rows);
+        assert.deepEqual(transition,[true,true],'Offscreen preview misses blocked playback scrolling');
         assert.equal(await page.evaluate(async()=>{
           try { await (await import('/visual.js')).clearVisuals();return false; }
           catch {return true;}

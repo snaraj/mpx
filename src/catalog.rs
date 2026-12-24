@@ -11,7 +11,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -65,20 +65,30 @@ fn image(bytes: &[u8]) -> Result<&'static str> {
         Err(BAD)
     }
 }
-fn art(dir: &Path, bytes: &[u8]) -> Result<String> {
-    image(bytes)?;
-    let id = sha256(bytes);
-    let p = dir.join("art").join(&id);
-    match private_file(&p) {
+fn stored_art(dir: &Path, id: &str, size: Option<u64>) -> Result<bool> {
+    if !hex(id, 64) {
+        return Err(BAD);
+    }
+    match private_file(&dir.join("art").join(id)) {
         Ok(mut f) => {
-            if f.metadata().map_err(|_| IO)?.len() != bytes.len() as u64
+            let len = f.metadata().map_err(|_| IO)?.len();
+            if len > MAX_ART as u64
+                || size.is_some_and(|n| n != len)
                 || digest(&mut f).map_err(|_| IO)? != id
             {
                 return Err(CHANGED);
             }
+            Ok(true)
         }
-        Err("missing") => store(&p, bytes)?,
-        Err(e) => return Err(e),
+        Err("missing") => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+fn art(dir: &Path, bytes: &[u8]) -> Result<String> {
+    image(bytes)?;
+    let id = sha256(bytes);
+    if !stored_art(dir, &id, Some(bytes.len() as u64))? {
+        store(&dir.join("art").join(&id), bytes)?;
     }
     Ok(id)
 }
@@ -251,6 +261,9 @@ fn make_row(
             .collect(),
     );
     Ok(object([
+        // Private provenance only. Older rows without it are reprobed when
+        // the sidecar changes, since equal hashes do not prove provenance.
+        ("embedded", info.art.is_some().into()),
         ("path", rel.into()),
         ("sig", sig.into()),
         ("folder", folder.into()),
@@ -259,7 +272,7 @@ fn make_row(
         ("tags", tags),
     ]))
 }
-fn frame(out: &mut File, bytes: &[u8]) -> Result<()> {
+fn frame(out: &mut impl Write, bytes: &[u8]) -> Result<()> {
     if bytes.is_empty() || bytes.len() > MAX_ROW {
         return Err(BAD);
     }
@@ -268,7 +281,11 @@ fn frame(out: &mut File, bytes: &[u8]) -> Result<()> {
         .and_then(|_| out.write_all(bytes))
         .map_err(|_| IO)
 }
-fn read_frame(f: &mut impl Read, hash: Option<&mut crate::codec::Sha256>) -> Result<Vec<u8>> {
+struct Frame {
+    marker: [u8; 68],
+    bytes: Vec<u8>,
+}
+fn read_frame(f: &mut impl Read, hash: Option<&mut crate::codec::Sha256>) -> Result<Frame> {
     let mut marker = [0; 68];
     f.read_exact(&mut marker).map_err(|_| IO)?;
     let size = u32::from_le_bytes(marker[..4].try_into().map_err(|_| IO)?) as usize;
@@ -283,7 +300,18 @@ fn read_frame(f: &mut impl Read, hash: Option<&mut crate::codec::Sha256>) -> Res
     if let Some(hash) = hash {
         hash.update(&marker);
     }
-    Ok(b)
+    Ok(Frame { marker, bytes: b })
+}
+fn frame_at(file: &File, offset: u64) -> Result<Frame> {
+    struct Cursor<'a>(&'a File, u64);
+    impl Read for Cursor<'_> {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read_at(b, self.1)?;
+            self.1 += n as u64;
+            Ok(n)
+        }
+    }
+    read_frame(&mut Cursor(file, offset), None)
 }
 // Share repeated labels and search terms within one snapshot. Retain no
 // dictionary of unused names after the load has completed.
@@ -309,7 +337,7 @@ impl Vocabulary {
                 Some(i) => *i,
                 None => {
                     let idx = u32::try_from(self.words.len()).map_err(|_| BAD)?;
-                    let label = self.label(word);
+                    let label: Arc<str> = word.into();
                     self.words.push(label.clone());
                     self.terms.insert(label, idx);
                     idx
@@ -325,10 +353,9 @@ impl Vocabulary {
 struct Row {
     seq: usize,
     offset: u64,
-    id: String,
-    rel: String,
-    sig: String,
-    folder: Arc<str>,
+    id: Arc<str>,
+    rel: Box<Path>,
+    sig: Box<str>,
     words: Box<[u32]>,
     artist: Arc<str>,
     album_artist: Arc<str>,
@@ -336,46 +363,187 @@ struct Row {
 }
 struct Index {
     facets: std::sync::OnceLock<Result<crate::organize::Organizer>>,
+    rows: Vec<Row>,
+    vocabulary: Vec<Arc<str>>,
     file: File,
     stamp: String,
     generation: String,
     root: PathBuf,
     identity: String,
-    rows: Vec<Row>,
-    vocabulary: Vec<Arc<str>>,
-    ids: HashMap<String, usize>,
+    ids: HashMap<Arc<str>, usize>,
+    covers: HashSet<String>,
+}
+
+// Both consumers validate the complete framed snapshot. The scanner needs
+// path and signature lookups, but no resident search terms or facet labels.
+struct Snapshot {
+    file: File,
+    stamp: String,
+    generation: String,
+    root: PathBuf,
+    identity: String,
+    ids: HashMap<Arc<str>, usize>,
     covers: HashSet<String>,
     absent: HashMap<String, (String, usize)>,
 }
+// A miss here must never prevent playback or make a catalog unreadable.
+// Only hashes in the live snapshot can be resolved. The offline producer
+// binds each JPEG to its tier and original digest under a private directory.
+fn derivative(dir: &Path, hash: &str, tier: &str) -> Result<Vec<u8>> {
+    let limit = match tier {
+        "tiny" => 8192,
+        "grid" => 196608,
+        _ => return Err(BAD),
+    };
+    if !hex(hash, 64) {
+        return Err(BAD);
+    }
+    let path = dir.join("sleeves-v1").join(format!("{hash}.{tier}"));
+    let mut blob = small(&mut private_file(&path)?, 64 + limit)?;
+    if blob.len() < 67 || !blob[64..].starts_with(b"\xff\xd8\xff") {
+        return Err(BAD);
+    }
+    let data = blob.split_off(64);
+    let mut bound = hash.as_bytes().to_vec();
+    bound.extend_from_slice(tier.as_bytes());
+    bound.extend_from_slice(&data);
+    if sha256(&bound).as_bytes() != blob {
+        return Err(CHANGED);
+    }
+    Ok(data)
+}
+
 impl Index {
-    fn read(dir: &Path) -> Result<Self> {
+    // Return at most the first window, even for a library of millions.
+    // Project just one row per release, and stop early on unusually large
+    // compilations. No cached label is ever a playable track.
+    fn shelf(&self, dir: &Path, previous: &str) -> Result<V> {
+        if previous == self.generation {
+            return Ok(V::Null);
+        }
+        let mut cards = Vec::new();
+        let mut seen = HashSet::new();
+        let mut pictures = BTreeMap::new();
+        let mut budget = 768 * 1024;
+        let mut captions = 256 * 1024;
+        let mut remaining = 4usize << 20;
+        for row in self.rows.iter().take(8192) {
+            if !seen.insert(row.release.as_ref()) {
+                continue;
+            }
+            let mut size = [0u8; 4];
+            self.file
+                .read_exact_at(&mut size, row.offset)
+                .map_err(|_| IO)?;
+            let length = u32::from_le_bytes(size) as usize;
+            if length > remaining {
+                break;
+            }
+            remaining -= length;
+            let item = self.raw(row)?;
+            let data = item.get("data").ok_or(IO)?;
+            let mut card = BTreeMap::new();
+            for field in [
+                "release",
+                "cover",
+                "album",
+                "album_artist",
+                "year",
+                "edition",
+            ] {
+                let value = data.get(field).ok_or(IO)?;
+                let size = value.as_str().map_or(0, str::len);
+                if size > 1024 || size > captions {
+                    return Ok(V::Null);
+                }
+                captions -= size;
+                card.insert(field.to_owned(), value.clone());
+            }
+            if let Ok(hash) = string(data, "cover") {
+                if budget >= 8192 && self.covers.contains(hash) && !pictures.contains_key(hash) {
+                    if let Ok(bytes) = derivative(dir, hash, "tiny") {
+                        budget -= bytes.len();
+                        pictures.insert(hash.to_owned(), base64(&bytes).into());
+                    }
+                }
+            }
+            cards.push(V::Object(card));
+            if cards.len() == 240 {
+                break;
+            }
+        }
+        Ok(object([
+            ("cards", V::Array(cards)),
+            ("pictures", V::Object(pictures)),
+        ]))
+    }
+    fn previews(&self, dir: &Path, req: &V) -> Result<V> {
+        let hashes = req.get("hashes").and_then(V::as_array).ok_or(BAD)?;
+        if hashes.is_empty() || hashes.len() > 24 {
+            return Err(BAD);
+        }
+        let mut result = BTreeMap::new();
+        let mut used = 0;
+        let mut count = 0;
+        for key in hashes {
+            let hash = key.as_str().ok_or(BAD)?;
+            if !hex(hash, 64) {
+                return Err(BAD);
+            }
+            if self.covers.contains(hash) && !result.contains_key(hash) {
+                if let Ok(bytes) = derivative(dir, hash, "grid") {
+                    used += bytes.len();
+                    if used > 512 * 1024 {
+                        break;
+                    }
+                    result.insert(hash.to_owned(), base64(&bytes).into());
+                }
+            }
+            count += 1;
+        }
+        Ok(object([
+            ("count", V::from(count as usize)),
+            ("pictures", V::Object(result)),
+        ]))
+    }
+}
+
+impl Snapshot {
+    fn read(
+        dir: &Path,
+        mut visit: impl FnMut(u64, usize, Arc<str>, &V, &V) -> Result<()>,
+    ) -> Result<Self> {
         let file = private_file(&dir.join("library.mpx"))?;
         let m = file.metadata().map_err(|_| IO)?;
-        let mut f = BufReader::new(&file);
+        let mut f = BufReader::with_capacity(128 * 1024, &file);
         let mut magic = [0; 8];
         f.read_exact(&mut magic).map_err(|_| IO)?;
         if magic != MAGIC && magic != *b"MPXIDX01" {
             return Err(IO);
         }
         let mut generation = crate::codec::Sha256::new();
-        let header = parse(&read_frame(&mut f, Some(&mut generation))?)?;
+        let header = parse(&read_frame(&mut f, Some(&mut generation))?.bytes)?;
         let root = PathBuf::from(string(&header, "root")?);
-        let mut ids = HashMap::new();
-        let mut rows = Vec::new();
-        let mut vocab = Vocabulary::default();
         let mut covers = HashSet::new();
         let mut count = [0; 8];
         f.read_exact(&mut count).map_err(|_| IO)?;
-        for _ in 0..u64::from_le_bytes(count) {
-            let offset = f.stream_position().map_err(|_| IO)?;
-            let item = parse(&read_frame(&mut f, Some(&mut generation))?)?;
+        let n = u64::from_le_bytes(count);
+        // Never preallocate an unbounded amount from an unchecked count.
+        let capacity = n.min(m.len() / 69).min(131072) as usize;
+        let mut ids = HashMap::with_capacity(capacity);
+        let mut sequences = HashSet::with_capacity(capacity);
+        let mut offset = f.stream_position().map_err(|_| IO)?;
+        for _ in 0..n {
+            let row = read_frame(&mut f, Some(&mut generation))?;
+            let item = parse(&row.bytes)?;
             let data = item.get("data").ok_or(IO)?;
-            let id = string(data, "id")?.to_owned();
+            let id: Arc<str> = string(data, "id")?.into();
             let seq = usize::try_from(number(data, "seq", None)?).map_err(|_| BAD)?;
             if !hex(&id, 32)
-                || ids.insert(id.clone(), rows.len()).is_some()
+                || ids.insert(id.clone(), ids.len()).is_some()
                 || seq == 0
                 || seq > 9007199254740991
+                || !sequences.insert(seq)
             {
                 return Err(BAD);
             }
@@ -383,34 +551,18 @@ impl Index {
                 if !hex(h, 64) {
                     return Err(BAD);
                 }
-                covers.insert(h.clone());
+                if !covers.contains(h) {
+                    covers.insert(h.clone());
+                }
             }
-            rows.push(Row {
-                offset,
-                id,
-                rel: string(&item, "path")?.into(),
-                sig: string(&item, "sig")?.into(),
-                folder: vocab.label(string(&item, "folder")?),
-                words: vocab.tokenize(string(&item, "words")?)?,
-                artist: vocab.label(&string(data, "artist")?.to_lowercase()),
-                album_artist: vocab.label(&string(data, "album_artist")?.to_lowercase()),
-                release: vocab.label(string(data, "release")?),
-                seq,
-            });
-        }
-        rows.sort_unstable_by_key(|r| r.seq);
-        let mut sequences = HashSet::new();
-        for (index, r) in rows.iter().enumerate() {
-            if !sequences.insert(r.seq) {
-                return Err(BAD);
-            }
-            *ids.get_mut(&r.id).ok_or(BAD)? = index;
+            visit(offset, seq, id, &item, data)?;
+            offset += (row.marker.len() + row.bytes.len()) as u64;
         }
         let mut absent = HashMap::new();
         if magic == MAGIC {
             f.read_exact(&mut count).map_err(|_| IO)?;
             for _ in 0..u64::from_le_bytes(count) {
-                let tombstone = parse(&read_frame(&mut f, Some(&mut generation))?)?;
+                let tombstone = parse(&read_frame(&mut f, Some(&mut generation))?.bytes)?;
                 let key = string(&tombstone, "path")?;
                 let id = string(&tombstone, "id")?;
                 let seq = number(&tombstone, "seq", None)? as usize;
@@ -428,21 +580,66 @@ impl Index {
                 }
             }
         }
-        if f.stream_position().map_err(|_| IO)? != m.len() {
+        if f.stream_position().map_err(|_| IO)? != m.len() || stamp(&file)? != signature(&m) {
             return Err(IO);
         }
         Ok(Self {
-            facets: std::sync::OnceLock::new(),
             file,
             stamp: signature(&m),
             generation: generation.finish(),
             identity: string(&header, "identity")?.into(),
             root,
-            rows,
-            vocabulary: vocab.words,
             ids,
             covers,
             absent,
+        })
+    }
+}
+
+impl Index {
+    fn read(dir: &Path) -> Result<Self> {
+        let mut rows = Vec::new();
+        let mut vocab = Vocabulary::default();
+        let mut snapshot = Snapshot::read(dir, |offset, seq, id, item, data| {
+            string(item, "folder")?;
+            let artist = string(data, "artist")?;
+            let album_artist = string(data, "album_artist")?;
+            let artist_key = vocab.label(&artist.to_lowercase());
+            let album_key = if artist == album_artist {
+                artist_key.clone()
+            } else {
+                vocab.label(&album_artist.to_lowercase())
+            };
+            rows.push(Row {
+                offset,
+                seq,
+                id,
+                rel: Path::new(string(item, "path")?).into(),
+                sig: string(item, "sig")?.into(),
+                words: vocab.tokenize(string(item, "words")?)?,
+                artist: artist_key,
+                album_artist: album_key,
+                release: vocab.label(string(data, "release")?),
+            });
+            Ok(())
+        })?;
+        if !rows.is_sorted_by_key(|r| r.seq) {
+            rows.sort_unstable_by_key(|r| r.seq);
+            for (index, r) in rows.iter().enumerate() {
+                *snapshot.ids.get_mut(&r.id).ok_or(BAD)? = index;
+            }
+        }
+        Ok(Self {
+            facets: std::sync::OnceLock::new(),
+            file: snapshot.file,
+            stamp: snapshot.stamp,
+            generation: snapshot.generation,
+            root: snapshot.root,
+            identity: snapshot.identity,
+            ids: snapshot.ids,
+            covers: snapshot.covers,
+            rows,
+            vocabulary: vocab.words,
         })
     }
     fn organizer(&self) -> Result<&crate::organize::Organizer> {
@@ -469,15 +666,7 @@ impl Index {
         self.ids.get(id).map(|i| &self.rows[*i]).ok_or("missing")
     }
     fn raw(&self, row: &Row) -> Result<V> {
-        struct Cursor<'a>(&'a File, u64);
-        impl Read for Cursor<'_> {
-            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-                let n = self.0.read_at(b, self.1)?;
-                self.1 += n as u64;
-                Ok(n)
-            }
-        }
-        parse(&read_frame(&mut Cursor(&self.file, row.offset), None)?)
+        parse(&frame_at(&self.file, row.offset)?.bytes)
     }
     fn detail(&self, row: &Row) -> Result<V> {
         let entry = self.raw(row)?;
@@ -533,7 +722,16 @@ impl Index {
             items.push(item);
             last = r.seq;
         }
-        Ok(object([("items", V::Array(items)), ("next", next)]))
+        let mut page = object([("items", V::Array(items)), ("next", next)]);
+        if after == 0 && query.is_empty() && filter.is_none() {
+            if let (Some(previous), V::Object(fields)) =
+                (req.get("shelf").and_then(V::as_str), &mut page)
+            {
+                fields.insert("shelf".into(), self.shelf(dir, previous).unwrap_or(V::Null));
+                fields.insert("previews".into(), dir.join("sleeves-v1").is_dir().into());
+            }
+        }
+        Ok(page)
     }
 }
 struct Key {
@@ -558,11 +756,20 @@ fn cached(dir: &Path, key: &str) -> Result<Option<String>> {
         Err(e) => Err(e),
     }
 }
+struct Prior {
+    id: Arc<str>,
+    seq: usize,
+    offset: u64,
+    sig: Box<str>,
+    folder: Arc<str>,
+    hashed: bool,
+}
 struct Scanner<'a> {
     dir: &'a Path,
     media: &'a Root,
-    old: Option<&'a Index>,
-    paths: HashMap<String, usize>,
+    old: Option<&'a File>,
+    paths: HashMap<String, Prior>,
+    sidecars: HashMap<Arc<str>, String>,
     mapping: HashMap<String, Key>,
     absent: HashMap<String, (String, usize)>,
     high: usize,
@@ -585,7 +792,64 @@ fn small(f: &mut File, maximum: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 impl Scanner<'_> {
-    fn walk(&mut self, out: &mut File, rel: &Path, depth: usize) -> Result<()> {
+    // The source signature is unchanged, but the folder image or digest
+    // policy changed. Preserve tags, edition and cursor. If a probe is still
+    // necessary, carry the previously verified file hash into that path.
+    fn refresh(
+        &self,
+        out: &mut impl Write,
+        row: &Prior,
+        folder: &str,
+        side: Option<&str>,
+        key: &mut Key,
+    ) -> Result<bool> {
+        let saved = frame_at(self.old.ok_or(IO)?, row.offset)?;
+        let V::Object(mut item) = parse(&saved.bytes)? else {
+            return Err(BAD);
+        };
+        let embedded = item.get("embedded").and_then(V::as_bool);
+        let Some(V::Object(data)) = item.get_mut("data") else {
+            return Err(BAD);
+        };
+        key.hash = data
+            .get("sha256")
+            .and_then(V::as_str)
+            .ok_or(BAD)?
+            .to_owned();
+        if key.hash.is_empty() && !self.defer {
+            let version = data.get("version").and_then(V::as_str).ok_or(BAD)?;
+            let Some(prepared) = cached(self.dir, version)? else {
+                return Ok(false);
+            };
+            key.hash = prepared;
+            data.insert("sha256".into(), key.hash.clone().into());
+        }
+        if row.folder.as_ref() != folder {
+            match embedded {
+                Some(false) => {
+                    data.insert("cover".into(), side.map(V::from).unwrap_or(V::Null));
+                }
+                Some(true) => {
+                    let cover = data.get("cover").and_then(V::as_str).ok_or(BAD)?;
+                    if !stored_art(self.dir, cover, None)? {
+                        return Ok(false);
+                    }
+                }
+                None => return Ok(false),
+            }
+            item.insert("folder".into(), folder.into());
+        }
+        frame(out, V::Object(item).stringify().as_bytes())?;
+        Ok(true)
+    }
+    // With no writer stop at the first difference. An unchanged walk never
+    // rewrites the snapshot or forces a live reader to rebuild its index.
+    fn walk(
+        &mut self,
+        mut writer: Option<&mut BufWriter<&mut File>>,
+        rel: &Path,
+        depth: usize,
+    ) -> Result<bool> {
         if depth > 128 {
             return Err(BAD);
         }
@@ -604,7 +868,19 @@ impl Scanner<'_> {
                 let p = rel.join(name);
                 let f = self.media.access(&p)?;
                 folder = stamp(&f)?;
-                if f.metadata().map_err(|_| IO)?.len() <= MAX_ART as u64 {
+                let size = f.metadata().map_err(|_| IO)?.len();
+                if size <= MAX_ART as u64 {
+                    // A matching full file signature lets us check the private
+                    // copy instead of reading and hashing both copies again.
+                    if let Some(key) = self.sidecars.get(folder.as_str()) {
+                        if self
+                            .media
+                            .snapshot(&p, &folder, |_| stored_art(self.dir, key, Some(size)))?
+                        {
+                            side = Some(key.clone());
+                            break;
+                        }
+                    }
                     let data = self.media.snapshot(&p, &folder, |f| small(f, MAX_ART))?;
                     if image(&data).is_ok() {
                         side = Some(art(self.dir, &data)?);
@@ -639,13 +915,34 @@ impl Scanner<'_> {
             }
             let sig = signature(&m);
             let rel = path.to_str().ok_or(BAD)?;
-            let prior = self
-                .old
-                .and_then(|old| self.paths.remove(rel).map(|i| &old.rows[i]));
+            let reusable = self.paths.get(rel).is_some_and(|row| {
+                row.sig.as_ref() == sig
+                    && row.folder.as_ref() == folder
+                    && (self.defer || row.hashed)
+            });
+            let Some(out) = writer.as_deref_mut() else {
+                if !reusable {
+                    return Ok(false);
+                }
+                self.reused += 1;
+                continue;
+            };
+            let prior = self.paths.remove(rel);
+            if reusable {
+                let row = prior.as_ref().ok_or(IO)?;
+                let saved = frame_at(self.old.ok_or(IO)?, row.offset)?;
+                // Preserve the exact checked frame, including its original
+                // cursor and checksum, without reserializing the JSON.
+                out.write_all(&saved.marker)
+                    .and_then(|_| out.write_all(&saved.bytes))
+                    .map_err(|_| IO)?;
+                self.reused += 1;
+                self.count += 1;
+                continue;
+            }
             let path_key = sha256(rel.as_bytes());
-            // Keep a returning copy's identity until a valid frame is written.
             let returning = self.absent.get(&path_key).cloned();
-            let seq = match (prior, returning.as_ref()) {
+            let seq = match (prior.as_ref(), returning.as_ref()) {
                 (Some(row), _) => row.seq,
                 (_, Some((_, seq))) => *seq,
                 _ => {
@@ -657,45 +954,18 @@ impl Scanner<'_> {
                     self.high
                 }
             };
-            let mut key = if let Some(row) = prior {
-                let mut item = self.old.ok_or(IO)?.raw(row)?;
-                let V::Object(ref mut t) = item else {
-                    return Err(BAD);
+            let mut key = if let Some(row) = prior.as_ref() {
+                let mut key = Key {
+                    id: row.id.to_string(),
+                    sig: row.sig.to_string(),
+                    hash: String::new(),
                 };
-                let Some(V::Object(ref mut data)) = t.get_mut("data") else {
-                    return Err(BAD);
-                };
-                let hash = data
-                    .get("sha256")
-                    .and_then(V::as_str)
-                    .ok_or(BAD)?
-                    .to_owned();
-                let hash = if row.sig == sig && hash.is_empty() && !self.defer {
-                    let prepared = cached(
-                        self.dir,
-                        data.get("version").and_then(V::as_str).ok_or(BAD)?,
-                    )?
-                    .unwrap_or_default();
-                    data.insert("sha256".into(), prepared.clone().into());
-                    prepared
-                } else {
-                    hash
-                };
-                if row.sig == sig
-                    && row.folder.as_ref() == folder
-                    && (self.defer || !hash.is_empty())
-                {
-                    data.insert("seq".into(), seq.into());
-                    frame(out, item.stringify().as_bytes())?;
+                if key.sig == sig && self.refresh(out, row, &folder, side.as_deref(), &mut key)? {
                     self.reused += 1;
                     self.count += 1;
                     continue;
                 }
-                Key {
-                    id: row.id.clone(),
-                    hash,
-                    sig: row.sig.clone(),
-                }
+                key
             } else if let Some(old) = self.mapping.remove(&path_key) {
                 old
             } else {
@@ -719,7 +989,7 @@ impl Scanner<'_> {
                 }
                 Ok(meta)
             });
-            let mut info = match info {
+            let info = match info {
                 Ok(t) => t,
                 Err("invalid") if prior.is_none() && key.sig.is_empty() => {
                     self.skipped += 1;
@@ -727,8 +997,8 @@ impl Scanner<'_> {
                 }
                 Err(e) => return Err(e),
             };
-            let cover = if let Some(bytes) = info.art.take() {
-                Some(art(self.dir, &bytes)?)
+            let cover = if let Some(bytes) = &info.art {
+                Some(art(self.dir, bytes)?)
             } else {
                 side.clone()
             };
@@ -748,9 +1018,11 @@ impl Scanner<'_> {
             self.count += 1;
         }
         for dir in dirs {
-            self.walk(out, &dir, depth + 1)?
+            if !self.walk(writer.as_deref_mut(), &dir, depth + 1)? {
+                return Ok(false);
+            }
         }
-        Ok(())
+        Ok(true)
     }
 }
 fn migration(dir: &Path, root: &Root, scanner: &mut Scanner) -> Result<Option<V>> {
@@ -863,6 +1135,19 @@ fn migration(dir: &Path, root: &Root, scanner: &mut Scanner) -> Result<Option<V>
     }
     Ok(state)
 }
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_CATALOG_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn sync_catalog_dir(parent: &File) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_CATALOG_SYNC.replace(false) {
+        return Err(IO);
+    }
+    parent.sync_all().map_err(|_| IO)
+}
+
 pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
     if !dir.is_absolute() || dir.canonicalize().map_err(|_| IO)? != dir || dir.starts_with(source) {
         return Err(BAD);
@@ -879,40 +1164,100 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
         // A recovered first start may contain only deferred digests.
         // Finish the full scan requested by the operator after recovery.
     }
-    let old = match Index::read(dir) {
+    let mut paths = HashMap::new();
+    let mut folders = Vocabulary::default();
+    let mut sidecars = HashMap::new();
+    let mut high = 0;
+    let old = match Snapshot::read(dir, |offset, seq, id, item, data| {
+        // Require the same projection fields as the reader, even on a no-op.
+        string(item, "words")?;
+        for field in ["artist", "album_artist", "release"] {
+            string(data, field)?;
+        }
+        let hash = string(data, "sha256")?;
+        if !hash.is_empty() && !hex(hash, 64) {
+            return Err(BAD);
+        }
+        let row = Prior {
+            offset,
+            seq,
+            id,
+            sig: string(item, "sig")?.into(),
+            folder: folders.label(string(item, "folder")?),
+            hashed: !hash.is_empty(),
+        };
+        // Only non-embedded rows identify the selected folder image.
+        if !row.folder.is_empty() && item.get("embedded") == Some(&V::Bool(false)) {
+            if let Some(V::Str(key)) = data.get("cover") {
+                sidecars
+                    .entry(row.folder.clone())
+                    .or_insert_with(|| key.clone());
+            }
+        }
+        if paths
+            .insert(string(item, "path")?.to_owned(), row)
+            .is_some()
+        {
+            return Err(BAD);
+        }
+        high = high.max(seq);
+        Ok(())
+    }) {
         Ok(i) => Some(i),
         Err("missing") => None,
         Err(e) => return Err(e),
     };
+    drop(folders);
+    let mut absent = HashMap::new();
+    let old_file = if let Some(i) = old {
+        if i.root != source || i.identity != media.id {
+            return Err(CHANGED);
+        }
+        absent = i.absent;
+        high = high.max(absent.values().map(|entry| entry.1).max().unwrap_or(0));
+        Some((i.file, i.stamp))
+    } else {
+        None
+    };
+    let check_inputs = || {
+        Root::bind(source, Some(&media.id))?;
+        if let Some((file, expected)) = &old_file {
+            if stamp(file)? != *expected
+                || stamp(&private_file(&dir.join("library.mpx"))?)? != *expected
+            {
+                return Err(CHANGED);
+            }
+        }
+        Ok(())
+    };
     let mut scanner = Scanner {
         dir,
         media: &media,
-        old: old.as_ref(),
-        paths: HashMap::new(),
+        old: old_file.as_ref().map(|(file, _)| file),
+        paths,
+        sidecars,
         mapping: HashMap::new(),
-        high: 0,
-        absent: HashMap::new(),
+        high,
+        absent,
         count: 0,
         reused: 0,
         skipped: 0,
         defer,
     };
     let mut state = None;
-    if let Some(i) = old.as_ref() {
-        if i.root != source || i.identity != media.id {
-            return Err(CHANGED);
+    if old_file.is_some() {
+        // A missing file is detected by the count even when all surviving
+        // rows match. The publishing pass will verify each missing path.
+        if scanner.walk(None, Path::new(""), 0)? && scanner.reused == scanner.paths.len() {
+            // A previous publish can have renamed the snapshot successfully
+            // but failed to sync its directory. Retry that barrier even when
+            // no new snapshot needs to be written.
+            let parent = state_fd(dir)?;
+            check_inputs()?;
+            sync_catalog_dir(&parent)?;
+            return Ok(scanner.reused);
         }
-        scanner.high = i
-            .rows
-            .iter()
-            .map(|r| r.seq)
-            .chain(i.absent.values().map(|v| v.1))
-            .max()
-            .unwrap_or(0);
-        scanner.absent.clone_from(&i.absent);
-        scanner
-            .paths
-            .extend(i.rows.iter().enumerate().map(|(n, r)| (r.rel.clone(), n)));
+        scanner.reused = 0;
     } else {
         state = migration(dir, &media, &mut scanner)?
     }
@@ -925,24 +1270,25 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
         frame(out, header.stringify().as_bytes())?;
         let pos = out.stream_position().map_err(|_| IO)?;
         out.write_all(&[0; 8]).map_err(|_| IO)?;
-        scanner.walk(out, Path::new(""), 0)?;
+        let mut buffered = BufWriter::with_capacity(128 * 1024, &mut *out);
+        if !scanner.walk(Some(&mut buffered), Path::new(""), 0)? {
+            return Err(CHANGED);
+        }
+        buffered.flush().map_err(|_| IO)?;
+        drop(buffered);
         if !scanner.mapping.is_empty()
             || scanner.count == 0 && (!scanner.paths.is_empty() || scanner.skipped > 0)
         {
             return Err(CHANGED);
         }
-        Root::bind(source, Some(&media.id))?;
-        // Retain only a hashed relative path, the stable ID and the cursor
-        // for disconnected recordings. A later return revives saved references.
-        if let Some(old) = old.as_ref() {
-            for (path, i) in &scanner.paths {
-                check_missing(&media, Path::new(path))?;
-                let r = &old.rows[*i];
-                scanner
-                    .absent
-                    .insert(sha256(path.as_bytes()), (r.id.clone(), r.seq));
-            }
+        // Only genuine removals become tombstones, never an inaccessible path.
+        for (path, row) in &scanner.paths {
+            check_missing(&media, Path::new(path))?;
+            scanner
+                .absent
+                .insert(sha256(path.as_bytes()), (row.id.to_string(), row.seq));
         }
+        check_inputs()?;
         out.write_all(&(scanner.absent.len() as u64).to_le_bytes())
             .map_err(|_| IO)?;
         for (key, (id, seq)) in &scanner.absent {
@@ -1050,12 +1396,48 @@ impl Engine {
         store(&path, h.as_bytes())?;
         Ok(h)
     }
+    pub(crate) fn audio(&self, req: &V) -> Result<crate::transport::Block> {
+        let index = self.active(true)?;
+        self.audio_block(&index, req)
+    }
+
+    fn audio_block(&self, index: &Index, req: &V) -> Result<crate::transport::Block> {
+        let r = index.entry(string(req, "track")?)?;
+        let raw = index.raw(r)?;
+        let t = raw.get("data").ok_or(IO)?;
+        let size = number(t, "size", None)?;
+        let offset = number(req, "offset", None)?;
+        let count = number(req, "count", None)?;
+        if !(1..=crate::transport::MAX_BLOCK as u64).contains(&count) {
+            return Err(BAD);
+        }
+        if offset >= size {
+            return Err("range");
+        }
+        let hash = self.checksum(index, r, false)?;
+        if hash.is_empty() || hash != string(req, "sha256")? {
+            return Err(CHANGED);
+        }
+        let bytes = index.media()?.snapshot(r.rel.as_ref(), &r.sig, |f| {
+            let mut buf = vec![0; count.min(size - offset) as usize];
+            f.read_exact_at(&mut buf, offset).map_err(|_| IO)?;
+            Ok(buf)
+        })?;
+        Ok(crate::transport::Block {
+            mime: string(t, "mime")?.into(),
+            hash,
+            size,
+            bytes,
+        })
+    }
+
     pub fn request(&self, req: &V) -> Result<V> {
         let op = string(req, "op")?;
         let index = self.active(matches!(op, "control" | "state" | "read"))?;
         let row = || index.entry(string(req, "track")?);
         match op {
             "state" | "control" => room::request(&self.dir, req, |id| index.ids.contains_key(id)),
+            "previews" => index.previews(&self.dir, req),
             "search" => index.search(&self.dir, req),
             "organize" => {
                 let organizer = index.organizer()?;
@@ -1147,7 +1529,7 @@ impl Engine {
                     let media = index.media()?;
                     media.snapshot(r.rel.as_ref(), &r.sig, |_| {
                         for ext in ["lrc", "LRC"] {
-                            let p = Path::new(&r.rel).with_extension(ext);
+                            let p = r.rel.with_extension(ext);
                             let f = match media.access(&p) {
                                 Ok(f) => f,
                                 Err("missing") => continue,
@@ -1177,34 +1559,7 @@ impl Engine {
                     ("data", base64(&bytes).into()),
                 ]))
             }
-            "read" => {
-                let r = row()?;
-                let t = index.raw(r)?.get("data").ok_or(IO)?.clone();
-                let size = number(&t, "size", None)?;
-                let offset = number(req, "offset", None)?;
-                let count = number(req, "count", None)?;
-                if !(1..=1048576).contains(&count) {
-                    return Err(BAD);
-                }
-                if offset >= size {
-                    return Err("range");
-                }
-                let hash = self.checksum(&index, r, false)?;
-                if hash.is_empty() || hash != string(req, "sha256")? {
-                    return Err(CHANGED);
-                }
-                let bytes = index.media()?.snapshot(r.rel.as_ref(), &r.sig, |f| {
-                    let mut buf = vec![0; count.min(size - offset) as usize];
-                    f.read_exact_at(&mut buf, offset).map_err(|_| IO)?;
-                    Ok(buf)
-                })?;
-                Ok(object([
-                    ("mime", string(&t, "mime")?.into()),
-                    ("data", base64(&bytes).into()),
-                    ("sha256", hash.into()),
-                    ("size", size.into()),
-                ]))
-            }
+            "read" => Ok(self.audio_block(&index, req)?.legacy()),
             _ => Err(BAD),
         }
     }

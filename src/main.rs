@@ -3,6 +3,7 @@ mod catalog;
 #[cfg(test)]
 mod catalog_tests;
 mod codec;
+pub mod continuous;
 #[cfg(target_os = "macos")]
 mod desktop;
 mod extra;
@@ -11,28 +12,26 @@ mod json;
 #[cfg(target_os = "macos")]
 mod mac;
 mod organize;
+#[cfg(target_os = "macos")]
+mod output;
 mod probe;
 mod room;
 mod runtime;
 #[cfg(test)]
 mod scale_tests;
 mod storage;
+mod transport;
+mod version;
 use catalog::{scan, Engine};
 #[cfg(target_os = "macos")]
 use desktop::{desktop_request, desktop_rescan};
-use json::{object, Value as V};
 use std::path::{Path, PathBuf};
+use version::VERSION;
 type Result<T> = std::result::Result<T, &'static str>;
 
+#[cfg(test)]
 fn reply(engine: &Engine, line: &[u8]) -> String {
-    let result = std::str::from_utf8(line)
-        .map_err(|_| "invalid")
-        .and_then(json::parse)
-        .and_then(|r| engine.request(&r));
-    match result {
-        Ok(v) => object([("ok", true.into()), ("result", v)]).stringify(),
-        Err(e) => object([("ok", false.into()), ("error", V::from(e))]).stringify(),
-    }
+    transport::reply(engine, line).line
 }
 fn execute() -> Result<()> {
     let args = std::env::args_os()
@@ -61,6 +60,18 @@ fn execute() -> Result<()> {
         Some(_) => return Err("invalid"),
     };
     match action {
+        "join-flac" => {
+            let paths: Vec<_> = args[1..].iter().map(PathBuf::from).collect();
+            let mut out = std::io::BufWriter::with_capacity(65536, std::io::stdout().lock());
+            continuous::stream(&paths, &mut out).map(drop)
+        }
+        #[cfg(target_os = "macos")]
+        "output-info" if args.len() == 1 => output::info(),
+        #[cfg(target_os = "macos")]
+        "play-native" if args.len() > 1 => {
+            let paths: Vec<_> = args[1..].iter().map(PathBuf::from).collect();
+            output::play(&paths)
+        }
         "decode-flac" if args.len() == 1 => {
             use std::io::{BufReader, BufWriter, Write};
             let mut out = BufWriter::with_capacity(65536, std::io::stdout().lock());
@@ -73,11 +84,13 @@ fn execute() -> Result<()> {
             Ok(())
         }
         "-V" | "--version" => {
-            println!("MPX 0.0.1");
+            println!("MPX {VERSION}");
             Ok(())
         }
         "-h" | "--help" => {
-            println!("MPX 0.0.1\n  decode-flac      stdin FLAC to stdout integer PCM\n  index MEDIA DIRECTORY [--defer-hash]\n  serve DIRECTORY\n  open [DIRECTORY]     macOS\n  start | check | health | scan | proxy     Linux container");
+            println!("MPX {VERSION}\n  decode-flac      stdin FLAC to stdout integer PCM\n  join-flac FILE...    matching FLAC files to continuous stdout PCM\n  index MEDIA DIRECTORY [--defer-hash]\n  serve DIRECTORY\n  open [DIRECTORY]     macOS\n  start | check | health | scan | proxy     Linux container");
+            #[cfg(target_os = "macos")]
+            println!("  output-info     current output formats and rates\n  play-native FILE...     same-format local FLAC on current output");
             Ok(())
         }
         "index" if args.len() == 3 || args.len() == 4 && args[3] == "--defer-hash" => {

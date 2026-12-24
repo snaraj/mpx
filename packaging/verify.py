@@ -54,6 +54,13 @@ def input_name(name):
         r"|web/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.(?:html|css|js))", name))
 
 
+def release(files):
+    raw = files.get("src/version.rs", b"")
+    match = re.fullmatch(rb'pub const VERSION: &str = "((?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2})";\n', raw)
+    require(match)
+    return match[1].decode("ascii")
+
+
 def check_sources(files):
     """Only plain Rust modules and literal references to staged web assets."""
     require(files.get("src/main.rs") and files.get("web/index.html"))
@@ -360,6 +367,12 @@ def image_layer(raw, revision, inputs):
     config = blob(obj["config"], "config.v1+json")
     content = blob(layer, "layer.v1.tar")
     require(not blobs)
+    require(len(config) <= 8192)
+    version = json.loads(config)["config"]["Labels"]["org.opencontainers.image.version"]
+    require(isinstance(version, str))
+    declaration = f'pub const VERSION: &str = "{version}";\n'.encode("ascii")
+    require(release({"src/version.rs": declaration}) == version
+            and inputs.get("src/version.rs") == sha(declaration))
     require(config == canonical({
         **PLATFORM, "rootfs": {"type": "layers", "diff_ids": [layer["digest"]]},
         "config": {
@@ -367,6 +380,7 @@ def image_layer(raw, revision, inputs):
             "Entrypoint": ["/app/mpx"],
             "Env": ["PATH=/app", "HOME=/tmp", "TMPDIR=/tmp"],
             "Labels": {"org.opencontainers.image.revision": revision,
+                       "org.opencontainers.image.version": version,
                        "io.mpx.inputs": "sha256:" + sha(canonical(inputs))},
         },
     }))

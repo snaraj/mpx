@@ -431,6 +431,28 @@ fn stereo(samples: &mut [i64], block: usize, assignment: u8, depth: u32) -> Resu
     Ok(())
 }
 
+/// Keep the checked metadata and buffered frame bytes on the same open input.
+/// A caller can decide whether the format fits its sink before decoding.
+pub(crate) struct Decoder<R> {
+    input: BufReader<io::Take<R>>,
+    info: Info,
+    used: u64,
+}
+
+impl<R: Read> Decoder<R> {
+    pub(crate) fn new(input: R) -> Result<Self> {
+        // Allow one lookahead byte to distinguish an exact-limit EOF from excess input.
+        let mut input = BufReader::with_capacity(32 << 10, input.take(MAX_INPUT + 1));
+        let (info, used) = metadata(&mut input)?;
+        require(peek(&mut input)?.is_some())?;
+        Ok(Self { input, info, used })
+    }
+
+    pub(crate) fn format(&self) -> (u32, u32, u32) {
+        (self.info.rate, self.info.depth, self.info.channels as u32)
+    }
+}
+
 /// Decode a native FLAC stream, returning the number of sample frames per
 /// channel. PCM is signed little-endian in ceil(bits/8) bytes, right-aligned
 /// and sign-extended for non-byte depths. No resampling, clipping or dithering.
@@ -438,9 +460,18 @@ fn stereo(samples: &mut [i64], block: usize, assignment: u8, depth: u32) -> Resu
 /// Only frames with valid header and frame CRCs reach the writer. On error
 /// previous frames may already have been written. The STREAMINFO MD5 is skipped.
 pub fn decode(input: impl Read, mut output: impl Write) -> Result<u64> {
-    // Allow one lookahead byte to distinguish an exact-limit EOF from excess input.
-    let mut input = BufReader::with_capacity(32 << 10, input.take(MAX_INPUT + 1));
-    let (info, mut used) = metadata(&mut input)?;
+    let decoded = decode_frames(Decoder::new(input)?, &mut output)?;
+    output.flush().map_err(|_| IO)?;
+    Ok(decoded)
+}
+
+/// Write a complete track. The owner of the output decides when to flush.
+pub(crate) fn decode_frames(decoder: Decoder<impl Read>, output: &mut dyn Write) -> Result<u64> {
+    let Decoder {
+        mut input,
+        info,
+        mut used,
+    } = decoder;
     // STREAMINFO limits this allocation to 8 * 65535 signed samples. Reuse it
     // across frames and interleave into a fixed output buffer.
     let capacity = info.max_block * info.channels;
@@ -506,7 +537,6 @@ pub fn decode(input: impl Read, mut output: impl Write) -> Result<u64> {
         frames += 1;
     }
     require(decoded != 0 && (info.total == 0 || decoded == info.total))?;
-    output.flush().map_err(|_| IO)?;
     Ok(decoded)
 }
 

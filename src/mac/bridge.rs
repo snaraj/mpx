@@ -3,9 +3,10 @@
 use crate::{
     codec,
     json::{self, object, Value},
+    transport::Block,
     Result,
 };
-use std::io::{self, Read};
+use std::time::{Duration, Instant};
 
 const BLOCK: u64 = 512 * 1024;
 const MAX_ART: usize = 8 * 1024 * 1024;
@@ -56,9 +57,10 @@ impl Command {
         }
         let value = json::parse(payload)?;
         match value.get("op").and_then(Value::as_str) {
-            Some("state" | "control" | "search" | "detail" | "lyrics" | "artist" | "organize") => {
-                Ok(Self::Api(value))
-            }
+            Some(
+                "state" | "control" | "search" | "previews" | "detail" | "lyrics" | "artist"
+                | "organize",
+            ) => Ok(Self::Api(value)),
             _ => Err("invalid"),
         }
     }
@@ -250,108 +252,92 @@ pub(super) fn cover(
     Ok((mime.into(), bytes))
 }
 
-/// As bytes reach the page, optionally feed the very same slices to the
-/// streaming digest. Withhold the final chunk until the digest matches. A
-/// cancelled request or mismatched version can never produce a complete Blob.
+// WebKit provides backpressure through the synchronous delivery callback.
+// Keep just one block live. A new range starts a new window, so a seek
+// never inherits the preceding stream's large steady-state transfer.
+struct Window(u64);
+
+impl Window {
+    fn new(start: u64, verify: bool) -> Self {
+        Self(if verify {
+            BLOCK
+        } else if start == 0 {
+            32 * 1024
+        } else {
+            16 * 1024
+        })
+    }
+
+    fn observe(&mut self, elapsed: Duration) {
+        // A single in-flight read pays the full round trip every time.
+        // Double on success and skip steps if the previous service time
+        // would drain more than that at stereo 24-bit / 192 kHz. Service
+        // time includes transfer, so this is a sizing target, not an RTT
+        // measurement. Never shrink on slow replies or jitter within a
+        // range. Seeking starts over and cancellation interrupts the read.
+        const TARGET_BYTES_PER_SEC: u128 = 192_000 * 2 * 3;
+        let needed = (elapsed.as_nanos() * TARGET_BYTES_PER_SEC).div_ceil(1_000_000_000);
+        self.0 = (self.0 * 2).clamp(64 * 1024, BLOCK);
+        while self.0 < BLOCK && u128::from(self.0) < needed {
+            self.0 *= 2;
+        }
+    }
+}
+
+/// Verify the same slices that are delivered. Never publish the last block
+/// of a verified download until the complete digest has matched.
 pub(super) fn audio(
     track: &str,
     hash: &str,
     span: Span,
     verify: bool,
-    mut request: impl FnMut(&Value) -> Result<Value>,
+    mut request: impl FnMut(&Value) -> Result<Block>,
     mut deliver: impl FnMut(&str, &[u8], bool) -> Result<()>,
 ) -> Result<()> {
     if verify && span.partial {
         return Err("range");
     }
     let mut offset = span.start;
+    let mut window = Window::new(offset, verify);
     let mut mime = String::new();
-    let mut first = true;
-    let mut next = || {
-        if offset >= span.end {
-            return Ok(None);
-        }
-        // A short initial range limits time to first media data. Subsequent
-        // reads and offline integrity checks keep the larger transfer size.
-        let block = if first && !verify { 64 * 1024 } else { BLOCK };
-        let count = block.min(span.end - offset);
-        let value = request(&object([
+    let mut digest = verify.then(codec::Sha256::new);
+    while offset < span.end {
+        let count = window.0.min(span.end - offset);
+        let start = Instant::now();
+        let block = request(&object([
             ("op", "read".into()),
             ("track", track.into()),
             ("sha256", hash.into()),
             ("offset", offset.into()),
             ("count", count.into()),
         ]))?;
-        if value.get("size").and_then(Value::as_u64) != Some(span.size)
-            || field(&value, "sha256")? != hash
-        {
+        if block.size != span.size || block.hash != hash || block.bytes.len() as u64 != count {
             return Err("changed");
         }
-        let kind = field(&value, "mime")?;
-        if !kind.strip_prefix("audio/").is_some_and(|s| {
+        if !block.mime.strip_prefix("audio/").is_some_and(|s| {
             !s.is_empty()
                 && s.len() <= 32
                 && s.bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        }) || (!mime.is_empty() && mime != kind)
+        }) || (!mime.is_empty() && mime != block.mime)
         {
             return Err("invalid");
         }
-        let bytes = binary(&value, count as usize)?;
-        if bytes.len() as u64 != count {
-            return Err("changed");
+        let first = offset == span.start;
+        if first {
+            mime = block.mime;
         }
-        if mime.is_empty() {
-            mime.push_str(kind);
-        }
+        window.observe(start.elapsed());
         offset += count;
-        if verify && offset == span.end {
-            return Ok(Some(bytes));
+        if let Some(hasher) = &mut digest {
+            hasher.update(&block.bytes);
         }
-        deliver(&mime, &bytes, first)?;
-        first = false;
-        Ok(Some(bytes))
-    };
-    if verify {
-        let mut stream = Blocks {
-            next,
-            buffer: io::Cursor::new(Vec::new()),
-        };
-        if codec::digest(&mut stream).map_err(|_| "unavailable")? != hash {
+        if offset == span.end && digest.take().is_some_and(|h| h.finish() != hash) {
             return Err("changed");
         }
-        // Blocks retains the last buffer at EOF. No separate copy is
-        // necessary to delay this final delivery until verification.
-        let last = stream.buffer.into_inner();
-        deliver(&mime, &last, first)?;
-    } else {
-        while next()?.is_some() {}
+        deliver(&mime, &block.bytes, first)?;
     }
     Ok(())
-}
-
-struct Blocks<F> {
-    next: F,
-    buffer: io::Cursor<Vec<u8>>,
-}
-
-impl<F: FnMut() -> Result<Option<Vec<u8>>>> Read for Blocks<F> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let n = self.buffer.read(buf)?;
-        if n != 0 {
-            return Ok(n);
-        }
-        match (self.next)().map_err(io::Error::other)? {
-            None => Ok(0),
-            Some(bytes) => {
-                self.buffer = io::Cursor::new(bytes);
-                self.buffer.read(buf)
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -577,6 +563,15 @@ mod tests {
         assert!(binary(&object([("data", "!@#$".into())]), 9).is_err());
     }
 
+    fn block(data: &[u8], size: u64, hash: &str, mime: &str) -> Block {
+        Block {
+            bytes: data.to_vec(),
+            size,
+            hash: hash.into(),
+            mime: mime.into(),
+        }
+    }
+
     #[test]
     fn partial_reads_use_pinned_identity_and_exact_lengths() {
         let track = "a".repeat(32);
@@ -600,7 +595,7 @@ mod tests {
                         ("count", 3u64.into())
                     ])
                 );
-                Ok(response(b"456", 10, &hash, "audio/mpeg"))
+                Ok(block(b"456", 10, &hash, "audio/mpeg"))
             },
             |mime, part, first| {
                 assert!(first);
@@ -612,19 +607,19 @@ mod tests {
         .unwrap();
         assert_eq!(&got, b"456");
         for bad in [
-            response(b"456", 10, "wrong", "audio/mpeg"),
-            response(b"456", 11, &hash, "audio/mpeg"),
-            response(b"45", 10, &hash, "audio/mpeg"),
-            response(b"4567", 10, &hash, "audio/mpeg"),
-            response(b"456", 10, &hash, "audio/mp3\n"),
-            response(b"456", 10, &hash, "text/html"),
+            block(b"456", 10, "wrong", "audio/mpeg"),
+            block(b"456", 11, &hash, "audio/mpeg"),
+            block(b"45", 10, &hash, "audio/mpeg"),
+            block(b"4567", 10, &hash, "audio/mpeg"),
+            block(b"456", 10, &hash, "audio/mp3\n"),
+            block(b"456", 10, &hash, "text/html"),
         ] {
             assert!(audio(
                 &track,
                 &hash,
                 span,
                 false,
-                |_| Ok(bad.clone()),
+                |_| Ok(block(&bad.bytes, bad.size, &bad.hash, &bad.mime)),
                 |_, _, _| panic!()
             )
             .is_err());
@@ -633,6 +628,96 @@ mod tests {
             audio(&track, &hash, span, true, |_| panic!(), |_, _, _| panic!()),
             Err("range")
         );
+    }
+
+    #[test]
+    fn window_grows_through_sustained_latency_and_never_flaps() {
+        let mut window = Window::new(0, false);
+        assert_eq!(window.0, 32 * 1024);
+        for size in [64, 128, 256, 512, 512] {
+            window.observe(Duration::from_millis(20));
+            assert_eq!(window.0, size * 1024);
+        }
+        for (ms, second) in [(200, 256 * 1024), (450, 512 * 1024), (2000, BLOCK)] {
+            let mut seek = Window::new(123, false);
+            assert_eq!(seek.0, 16 * 1024);
+            seek.observe(Duration::from_millis(ms));
+            assert_eq!(seek.0, second);
+            for _ in 0..32 {
+                seek.observe(Duration::from_millis(ms));
+                assert_eq!(seek.0, BLOCK);
+            }
+            for jitter in [401, 119, 500, 200, 399, 120, 3000, 0] {
+                seek.observe(Duration::from_millis(jitter));
+                assert_eq!(seek.0, BLOCK);
+            }
+        }
+        let mut download = Window::new(0, true);
+        download.observe(Duration::MAX);
+        assert_eq!(download.0, BLOCK);
+    }
+
+    #[test]
+    fn sustained_serial_reads_cover_high_resolution_pcm_rates() {
+        // Model a fixed round trip plus the actual transfer time on a
+        // 4 MiB/s link. Count startup in the average, with no parallelism.
+        for (latency_ms, sample_rate) in [(200, 192_000u128), (600, 96_000)] {
+            for start in [0, 123] {
+                let mut window = Window::new(start, false);
+                let mut bytes = 0u128;
+                let mut time = Duration::ZERO;
+                for _ in 0..32 {
+                    let n = window.0;
+                    let elapsed = Duration::from_millis(latency_ms)
+                        + Duration::from_nanos((n * 1_000_000_000).div_ceil(4 << 20));
+                    bytes += u128::from(n);
+                    time += elapsed;
+                    window.observe(elapsed);
+                    assert!((n..=BLOCK).contains(&window.0));
+                }
+                assert!(bytes * 1_000_000_000 > time.as_nanos() * sample_rate * 2 * 3);
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_ranges_restart_on_seek_and_stop_on_cancel() {
+        let span = Span::parse(8 * BLOCK, Some("bytes=123-")).unwrap();
+        let mut pos = span.start;
+        let mut reads = 0;
+        let mut deliveries = 0;
+        let answer = audio(
+            "id",
+            "hash",
+            span,
+            false,
+            |req| {
+                assert_eq!(req.get("offset"), Some(&pos.into()));
+                let count = req.get("count").unwrap().as_u64().unwrap();
+                if reads == 0 {
+                    assert_eq!(count, 16 * 1024);
+                }
+                assert!(count <= BLOCK && count <= span.end - pos);
+                pos += count;
+                reads += 1;
+                Ok(block(
+                    &vec![0; count as usize],
+                    span.size,
+                    "hash",
+                    "audio/test",
+                ))
+            },
+            |_, _, first| {
+                deliveries += 1;
+                if first {
+                    Ok(())
+                } else {
+                    Err("unavailable")
+                }
+            },
+        );
+        assert_eq!(answer, Err("unavailable"));
+        assert_eq!((reads, deliveries), (2, 2));
     }
 
     #[test]
@@ -655,12 +740,7 @@ mod tests {
                     let n = req.get("count").unwrap().as_u64().unwrap() as usize;
                     let pos = req.get("offset").unwrap().as_u64().unwrap() as usize;
                     assert!(n <= BLOCK as usize);
-                    Ok(response(
-                        &data[pos..pos + n],
-                        span.size,
-                        &hash,
-                        "audio/flac",
-                    ))
+                    Ok(block(&data[pos..pos + n], span.size, &hash, "audio/flac"))
                 },
                 |_, part, first| {
                     assert_eq!(first, delivered == 0);

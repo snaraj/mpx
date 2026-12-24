@@ -1139,3 +1139,214 @@ fn organizer_failure_does_not_prevent_preparing_or_reading_source_audio() {
         b"damaged override"
     );
 }
+
+#[test]
+fn generated_sleeves_are_bounded_optional_and_tied_to_the_active_catalog() {
+    let f = Fixture::new();
+    f.put("a.flac", &flac(&["TITLE=First", "ALBUM=Album"], true));
+    f.put("b.flac", &flac(&["TITLE=Second", "ALBUM=Album"], true));
+    let db = f.index(false, 2);
+    let hash = sha256(PNG);
+    let stale = sha256(JPEG);
+    let path = f.state.join("sleeves-v1");
+    let page = |prev: &str| {
+        db.request(&object([
+            ("op", "search".into()),
+            ("shelf", prev.into()),
+            ("limit", 1usize.into()),
+        ]))
+        .unwrap()
+    };
+    let fetch = |ids: Vec<V>| {
+        db.request(&object([
+            ("op", "previews".into()),
+            ("hashes", V::Array(ids)),
+        ]))
+    };
+    assert_eq!(page("").get("previews"), Some(&V::Bool(false)));
+    storage::subdir(&path).unwrap();
+    let write = |key: &str, tier: &str| {
+        let bound = [key.as_bytes(), tier.as_bytes(), JPEG].concat();
+        let bytes = [sha256(&bound).as_bytes(), JPEG].concat();
+        storage::store(&path.join(format!("{key}.{tier}")), &bytes).unwrap();
+    };
+    for tier in ["tiny", "grid"] {
+        write(&hash, tier);
+        write(&stale, tier);
+    }
+    let rows = page("");
+    let shelf = rows.get("shelf").unwrap();
+    assert_eq!(shelf.get("cards").unwrap().as_array().unwrap().len(), 1);
+    let check = |data: &V| {
+        let pics = data.get("pictures").unwrap();
+        assert_eq!(unbase64(text(pics, &hash)).unwrap(), JPEG);
+        assert!(pics.get(&stale).is_none());
+    };
+    check(shelf);
+    assert_eq!(
+        page(text(&items(&rows)[0], "catalog_generation")).get("shelf"),
+        Some(&V::Null)
+    );
+    let keys = vec![V::from(hash.clone()), V::from(stale.clone())];
+    check(&fetch(keys.clone()).unwrap());
+    assert_eq!(fetch(vec!["../".into()]), Err("invalid"));
+    assert_eq!(fetch(vec![hash.clone().into(); 25]), Err("invalid"));
+    for src in [
+        path.join(format!("{stale}.grid")),
+        path.join(format!("{hash}.tiny")),
+    ] {
+        let file = path.join(format!("{hash}.grid"));
+        storage::store(&file, &fs::read(src).unwrap()).unwrap();
+        assert!(fetch(keys.clone())
+            .unwrap()
+            .get("pictures")
+            .unwrap()
+            .get(&hash)
+            .is_none());
+    }
+}
+
+#[test]
+fn unchanged_retry_must_sync_after_a_failed_post_rename_barrier() {
+    use crate::catalog::{sync_catalog_dir, FAIL_CATALOG_SYNC};
+
+    let f = Fixture::new();
+    f.put("one.flac", &flac(&["TITLE=Retained"], false));
+    let db = f.index(false, 1);
+    let expected = search(&db, "");
+    let path = f.state.join("library.mpx");
+    let stage = f.state.join("stage");
+
+    // Reproduce publish up to the successful rename. Leave the directory
+    // unsynchronized, then fail the first retry at the same barrier.
+    let parent = storage::state_fd(&f.state).unwrap();
+    fs::copy(&path, &stage).unwrap();
+    fs::File::open(&stage).unwrap().sync_all().unwrap();
+    fs::rename(&stage, &path).unwrap();
+    FAIL_CATALOG_SYNC.set(true);
+    assert_eq!(sync_catalog_dir(&parent), Err(storage::IO));
+    let published = storage::signature(&path.metadata().unwrap());
+
+    FAIL_CATALOG_SYNC.set(true);
+    assert_eq!(f.scan(false), Err(storage::IO));
+    assert!(!FAIL_CATALOG_SYNC.get());
+    assert_eq!(f.scan(false), Ok(1));
+    assert_eq!(storage::signature(&path.metadata().unwrap()), published);
+    assert_eq!(search(&db, ""), expected);
+}
+
+#[test]
+fn unchanged_scan_keeps_the_live_snapshot_but_checks_every_frame() {
+    let f = Fixture::new();
+    f.put("first.flac", &flac(&["TITLE=Unchanged"], false));
+    f.put("gone.flac", &flac(&[], false));
+    let db = f.index(false, 2);
+    fs::remove_file(f.media.join("gone.flac")).unwrap();
+    assert_eq!(f.scan(false), Ok(1));
+    let path = f.state.join("library.mpx");
+    let stamp = || storage::signature(&path.metadata().unwrap());
+    let before = (stamp(), search(&db, ""));
+    for defer in [true, false] {
+        assert_eq!(f.scan(defer), Ok(1));
+        assert_eq!(stamp(), before.0);
+        assert_eq!(search(&db, ""), before.1);
+    }
+    // Keep lengths, counts, JSON and source signatures intact.
+    let mut bytes = fs::read(&path).unwrap();
+    let title = bytes.windows(9).position(|b| b == b"Unchanged").unwrap();
+    bytes[title] = b'X';
+    storage::store(&path, &bytes).unwrap();
+    assert_eq!(f.scan(false), Err("changed"));
+    assert!(Engine::open(&f.state).is_err());
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn sidecar_only_changes_keep_embedded_art_tags_and_edition_order() {
+    let f = Fixture::new();
+    // Initially identical pixels make the two sources indistinguishable by hash.
+    f.put("cover.png", PNG);
+    for (name, edition, picture) in [("b", "Studio", true), ("c", "Deluxe", false)] {
+        f.put(
+            &format!("{name}.flac"),
+            &flac(
+                &["ALBUM=Set", &format!("EDITION={edition}"), "GENRE=Jazz"],
+                picture,
+            ),
+        );
+    }
+    let db = f.index(false, 2);
+    let old = search(&db, "jazz");
+    let before = items(&old);
+    assert_ne!(before[0].get("release"), before[1].get("release"));
+    let details = |row: &V| track(&db, "detail", text(row, "id")).unwrap();
+    let embedded = details(&before[0]);
+    let mut side = details(&before[1]);
+    // A new path sorts ahead of both stable cursors on disk.
+    f.put("a.flac", &flac(&["TITLE=Later"], false));
+    f.put("cover.jpg", JPEG);
+    assert_eq!(f.scan(false), Ok(3));
+    let next = search(&db, "");
+    let rows = items(&next);
+    assert_eq!(details(&rows[0]), embedded);
+    let V::Object(fields) = &mut side else {
+        panic!()
+    };
+    fields.insert("cover".into(), sha256(JPEG).into());
+    assert_eq!(details(&rows[1]), side);
+    assert_eq!(text(&rows[2], "title"), "Later");
+    assert_ne!(
+        text(&rows[0], "catalog_generation"),
+        text(&before[0], "catalog_generation")
+    );
+    assert_eq!(items(&search(&db, "jazz deluxe")), [rows[1].clone()]);
+    fs::remove_file(f.media.join("cover.jpg")).unwrap();
+    assert_eq!(f.scan(false), Ok(3));
+    let reverted = search(&db, "");
+    assert_ne!(
+        text(&items(&reverted)[0], "catalog_generation"),
+        text(&rows[0], "catalog_generation")
+    );
+    assert_eq!(text(&items(&reverted)[1], "cover"), sha256(PNG));
+    assert_eq!(details(&before[0]), embedded);
+}
+
+#[test]
+fn unchanged_folder_art_is_checked_and_missing_private_copy_repaired() {
+    let f = Fixture::new();
+    f.put("set/one.flac", &flac(&["TITLE=Folder"], false));
+    f.put("set/cover.png", PNG);
+    let db = f.index(false, 1);
+    let original = search(&db, "");
+    let hash = sha256(PNG);
+    let stored = f.state.join("art").join(&hash);
+    let snapshot = f.state.join("library.mpx");
+    let before = storage::signature(&snapshot.metadata().unwrap());
+    storage::store(&stored, JPEG).unwrap();
+    assert_eq!(f.scan(false), Err("changed"));
+    fs::remove_file(&stored).unwrap();
+    assert_eq!(f.scan(false), Ok(1));
+    assert_eq!(fs::read(&stored).unwrap(), PNG);
+    assert_eq!(storage::signature(&snapshot.metadata().unwrap()), before);
+    assert_eq!(search(&db, ""), original);
+    // A new inode of the same length must invalidate both gallery and hash.
+    let mut revised = PNG.to_vec();
+    *revised.last_mut().unwrap() ^= 1;
+    f.put("set/replacement", &revised);
+    fs::rename(
+        f.media.join("set/replacement"),
+        f.media.join("set/cover.png"),
+    )
+    .unwrap();
+    assert_eq!(f.scan(false), Ok(1));
+    let changed = search(&db, "");
+    assert_eq!(text(&items(&changed)[0], "cover"), sha256(&revised));
+    assert_ne!(
+        items(&changed)[0].get("catalog_generation"),
+        items(&original)[0].get("catalog_generation")
+    );
+    assert_eq!(
+        db.request(&object([("op", "cover".into()), ("hash", hash.into())])),
+        Err("missing")
+    );
+}

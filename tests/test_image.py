@@ -60,6 +60,7 @@ class ImageTests(unittest.TestCase):
         self.enterContext(patch.object(verifier, "DOCS", self.docs))
         self.owner = self.enterContext(patch.object(verifier, "owner", return_value="fixture:arm64"))
         self.sources = {
+            "src/version.rs": b'pub const VERSION: &str = "1.2.3";\n',
             "src/main.rs": b"mod nested; fn main() {}\n",
             "src/nested/mod.rs": b'#[path = "asset.rs"] mod asset;\n',
             "src/nested/asset.rs": b'const PAGE: &str = include_str!("../../web/index.html");\n',
@@ -358,6 +359,14 @@ class ImageTests(unittest.TestCase):
         self.build(lambda obj: obj["rootfs"].update(diff_ids=[]) if "rootfs" in obj else None)
         self.run_cli()
 
+    def test_rehashed_version_must_match_compiler_input(self):
+        for version in ("1.2.4", "01.2.3", "1.2", "v1.2.3", "latest"):
+            def mutate(obj):
+                if "rootfs" in obj:
+                    obj["config"]["Labels"]["org.opencontainers.image.version"] = version
+            self.build(mutate)
+            self.run_cli()
+
     def test_wrong_layer_descriptor_size_and_digest(self):
         for key, value in (("size", 1), ("digest", "sha256:" + "0" * 64)):
             def mutate(obj):
@@ -585,3 +594,26 @@ operator() {
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VersionTests(unittest.TestCase):
+    def test_release_metadata_is_exact(self):
+        from tools import version
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("src/version.rs", "README.md", "deploy/mpx/Chart.yaml",
+                         "deploy/mpx-storage/Chart.yaml", "mpx/__init__.py",
+                         "packaging/macos/desktop.cjs", "packaging/macos/Info.plist",
+                         "deploy/flux/library.yaml.in"):
+                target = root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(version.ROOT / name, target)
+            expected = version.check(root)
+            for name in ("README.md", "deploy/flux/library.yaml.in", "src/version.rs"):
+                file = root / name
+                original = file.read_text()
+                file.write_text(original.replace(expected, expected + "1", 1))
+                with self.assertRaises(ValueError):
+                    version.check(root)
+                file.write_text(original)

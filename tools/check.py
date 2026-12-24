@@ -17,20 +17,25 @@ ROOT = Path(__file__).resolve().parents[1]
 # private runtime data into the scan. Update this list when adding source.
 PUBLIC = {
     "": ("Makefile", "MPX.command", "MPX.cmd", "README.md", ".gitignore", ".gitattributes"),
-    "docs": ("architecture.md", "organizing.md", "portable.md", "storage.md", "ci.md", "listening-research.md",
+    "docs": ("continuous.md", "device.md", "flux.md", "playback-validation.md", "gallery.md",
+             "architecture.md", "organizing.md", "portable.md", "storage.md", "ci.md", "listening-research.md",
              "macos.md", "ownership.md", "transfer.md", "verification.md", "cluster.md", "container.md", "threat-model.md"),
-    "src": ("catalog.rs", "catalog_tests.rs", "codec.rs", "desktop.rs", "extra.rs", "flac.rs", "json.rs", "mac.rs", "main.rs", "organize.rs", "probe.rs", "room.rs", "runtime.rs", "scale_tests.rs", "storage.rs"),
+    "src": ("version.rs", "continuous.rs", "output.rs", "transport.rs",
+             "catalog.rs", "catalog_tests.rs", "codec.rs", "desktop.rs", "extra.rs", "flac.rs", "json.rs", "mac.rs", "main.rs", "organize.rs", "probe.rs", "room.rs", "runtime.rs", "scale_tests.rs", "storage.rs"),
     "src/mac": ("assets.rs", "bridge.rs", "native.rs", "objc.rs", "tasks.rs"),
     "src/probe": ("aac.rs", "aiff.rs", "ape.rs", "asf.rs", "flac.rs", "mp3.rs", "mp4.rs", "ogg.rs", "tests.rs", "wave.rs"),
     "src/runtime": ("activity.rs", "bootstrap.rs", "linux.rs", "proxy.rs", "tests.rs"),
     "mpx": ("__init__.py", "__main__.py", "catalog.py", "probe.py",
             "service.py", "sleeves.py", "runtime.py"),
-    "tests": ("__init__.py", "visual.cjs", "large.cjs", "organize.cjs", "test_folder.py", "test_migration.py", "collection.cjs", "slow.cjs", "lyric-versions.cjs", "portable.cjs", "test_portable.py", "player.cjs", "test_probe.py", "test_server.py",
+    "tests": ("stress.py", "join.py", "test_flux_plan.py",
+             "__init__.py", "visual.cjs", "large.cjs", "organize.cjs", "test_folder.py", "test_migration.py", "collection.cjs", "slow.cjs", "lyric-versions.cjs", "portable.cjs", "test_portable.py", "player.cjs", "test_probe.py", "test_server.py",
               "test_transfer.py", "test_runtime.py", "test_reconcile.py", "test_image.py", "recovery.cjs"),
-    "tools": ("migrate.py", "portable.py", "bundle.py", "bench.py", "check.py", "delivery.sh", "client.cjs", "demo.py", "play", "play-cluster",
+    "tools": ("version.py", "preview.py", "flux_plan.py",
+             "migrate.py", "portable.py", "bundle.py", "bench.py", "check.py", "delivery.sh", "client.cjs", "demo.py", "play", "play-cluster",
               "transfer.py", "verify_audio.py"),
     "packaging/macos": ("Info.plist", "folder.py", "Mark.m", "MPX.m", "native.sh", "desktop.cjs", "build.sh"),
     "packaging": ("build.py", "verify.py", "smoke.sh"),
+    "deploy/flux": ("library.yaml.in",),
     "deploy": ("namespace.yaml", "verify-storage.sh", "verify.sh", "library.json", "reconcile.py"),
     "deploy/mpx-storage": ("values.schema.json", "Chart.yaml", "values.yaml"),
     "deploy/mpx-storage/templates": ("_helpers.tpl", "claims.yaml"),
@@ -107,6 +112,10 @@ def run_gate(work, env):
     runpy.run_path(str(work / "packaging/build.py"))["sources"]()
     native(work, env, test=True)
     env = {**env, 'MPX_TEST_BINARY': str(native(work,env))}
+    release = runpy.run_path(str(work / "tools/version.py"))["check"]()
+    actual = subprocess.check_output([env["MPX_TEST_BINARY"], "--version"], env=env, text=True)
+    if actual != f"MPX {release}\n":
+        sys.exit("Native release metadata drift")
     for rel in paths:
         if rel.suffix == ".py":
             compile((work / rel).read_bytes(), str(rel), "exec", dont_inherit=True)
@@ -137,6 +146,9 @@ def integration(work, env):
     subprocess.run(["node", "tests/portable.cjs"], cwd=ROOT, env=env, check=True, timeout=120)
     snapshot(work)
     binary = native(work, env)
+    for test in ("join", "stress"):
+        subprocess.run([sys.executable, "-IB", f"tests/{test}.py", binary, demo],
+                       cwd=work, env=env, check=True, timeout=100)
     def new(name, deferred=False):
         dst = local / name
         subprocess.run([binary,"index",demo,dst,*(["--defer-hash"] if deferred else [])],

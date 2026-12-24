@@ -310,3 +310,62 @@ fn full_catalog_100k() -> Result<()> {
     assert_eq!(group(&after, "Genre 01")?, 5001);
     Ok(())
 }
+
+// Run separately from full_catalog_100k so setup of a real directory tree
+// and repeated scans do not affect the resident server's peak RSS measurement.
+#[test]
+#[ignore = "100k tiny metadata-only FLAC containers, unchanged and incremental scans"]
+fn incremental_scan_100k() -> Result<()> {
+    let temp = Temp::new()?;
+    let dir = temp.0.join("catalog");
+    let source = temp.0.join("source");
+    storage::subdir(&dir)?;
+    storage::subdir(&source)?;
+    timed("create_metadata", || {
+        for album in 0..ROWS / 100 {
+            let folder = source.join(format!("set-{album:04}"));
+            storage::subdir(&folder)?;
+            fs::write(folder.join("cover.jpg"), b"\xff\xd8\xffside").map_err(|_| IO)?;
+            for track in 0..100 {
+                let data = crate::catalog_tests::flac(
+                    &[
+                        &format!("TITLE=Title {album:04} {track:02}"),
+                        "ARTIST=Fixture",
+                    ],
+                    track == 0,
+                );
+                fs::write(folder.join(format!("{track:02}.flac")), data).map_err(|_| IO)?;
+            }
+        }
+        Ok(())
+    })?;
+    let scan = || crate::scan(&dir, &source, false);
+    assert_eq!(timed("first_scan", scan)?, ROWS);
+    let db = timed("open", || Engine::open(&dir))?;
+    let first = search(&db, "", 0)?;
+    assert_eq!(timed("unchanged", scan)?, ROWS);
+    timed("after_unchanged", || {
+        assert_eq!(search(&db, "", 0)?, first);
+        Ok(())
+    })?;
+    let folder = source.join("set-0000");
+    fs::write(folder.join("cover.jpg"), b"\xff\xd8\xffrevised").map_err(|_| IO)?;
+    fs::write(
+        folder.join("01.flac"),
+        crate::catalog_tests::flac(&["TITLE=Replacement"], false),
+    )
+    .map_err(|_| IO)?;
+    assert_eq!(timed("one_tag_one_sidecar", scan)?, ROWS);
+    let changed = timed("after_change", || search(&db, "", 0))?;
+    let (before, after) = (array(&first, "items")?, array(&changed, "items")?);
+    assert_eq!(before[1].get("id"), after[1].get("id"));
+    assert_eq!(
+        after[1].get("title").and_then(Value::as_str),
+        Some("Replacement")
+    );
+    assert_ne!(before[1].get("sha256"), after[1].get("sha256"));
+    assert_eq!(before[0].get("cover"), after[0].get("cover"));
+    assert_ne!(before[2].get("cover"), after[2].get("cover"));
+    assert_eq!(before[102].get("cover"), after[102].get("cover"));
+    Ok(())
+}
