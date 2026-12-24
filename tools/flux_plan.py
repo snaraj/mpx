@@ -140,13 +140,16 @@ def plan(approval_file, approved_sha256, pin_file, stage):
     raw = workload(pin)
     preflight(approved["evidence"], pin)
     verify_stage(stage, pin, approved["sourceSha256"])
+    versions = re.findall(rb' +mpx\.local/version: "([0-9.]+)"', raw)
+    require(len(versions) == 2 and versions[0] == versions[1], "Workload version mismatch")
 
     # Keep controller configuration outside the static, content-addressed path.
     path = Path("mpx") / pin["manifest"]
     controller = {
         "apiVersion": "kustomize.toolkit.fluxcd.io/v1", "kind": "Kustomization",
         "metadata": {"name": deploy.NAME, "namespace": approved["namespace"],
-                     "annotations": {"mpx.local/pin-commit": approved["pinCommit"],
+                     "annotations": {"mpx.local/version": versions[0].decode("ascii"),
+                                     "mpx.local/pin-commit": approved["pinCommit"],
                                      "mpx.local/source-commit": pin["source"],
                                      "mpx.local/image": pin["image"]}},
         "spec": {
@@ -255,6 +258,9 @@ def check_rollout(snapshot, files, commit, approved_node):
     require(pod.get("spec", {}).get("nodeName") == approved_node, "Pod placement differs from approved storage")
     ready = [c["status"] for c in pod["status"].get("conditions", []) if c["type"] == "Ready"]
     require(ready == ["True"], "Expected one Ready pod condition")
+    version = planned["metadata"]["annotations"]["mpx.local/version"]
+    require(all(obj["metadata"].get("annotations", {}).get("mpx.local/version") == version
+                for obj in (workload, pod)), "Running version mismatch")
     ref = planned["metadata"]["annotations"]["mpx.local/image"]
     container, = pod["status"]["containerStatuses"]
     require(pod["metadata"]["namespace"] == "mpx" and not pod["metadata"].get("deletionTimestamp")

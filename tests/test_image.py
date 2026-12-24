@@ -594,3 +594,26 @@ operator() {
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VersionTests(unittest.TestCase):
+    def test_release_metadata_is_exact(self):
+        from tools import version
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("src/version.rs", "README.md", "deploy/mpx/Chart.yaml",
+                         "deploy/mpx-storage/Chart.yaml", "mpx/__init__.py",
+                         "packaging/macos/desktop.cjs", "packaging/macos/Info.plist",
+                         "deploy/flux/library.yaml.in"):
+                target = root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(version.ROOT / name, target)
+            expected = version.check(root)
+            for name in ("README.md", "deploy/flux/library.yaml.in", "src/version.rs"):
+                file = root / name
+                original = file.read_text()
+                file.write_text(original.replace(expected, expected + "1", 1))
+                with self.assertRaises(ValueError):
+                    version.check(root)
+                file.write_text(original)

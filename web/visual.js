@@ -131,7 +131,9 @@ const screen=proximity(visible,'0px'),ahead=proximity(nearby,'180% 0px');
 function forget(node){
   screen.unobserve(node);
   ahead.unobserve(node);
+  const key=pending.get(node);
   pending.delete(node);
+  if(missed.has(key)&&![...pending.values()].includes(key))missed.delete(key);
   nearby.delete(node);
   visible.delete(node);
 }
@@ -219,6 +221,7 @@ export function primeShelf(page,request){
 }
 function finish(key,blob,stamp){
   if(stamp!==epoch)return;
+  missed.delete(key);
   if(blob&&blob.size<=MAX_PREVIEW)memory.set(key,blob);
   for(const [node,hash] of pending){
     if(hash!==key)continue;
@@ -239,7 +242,7 @@ async function batch(keys,stamp,idleKeys){
     for(const key of keys.slice(0,result.count)){
       const blob=jpeg(result.pictures?.[key],196608);
       if(!blob){
-        if(missed.size>=CARD_LIMIT)missed.delete(missed.values().next().value);
+        if(![...pending.values()].includes(key))continue;
         missed.add(key);
         continue;
       }
@@ -281,11 +284,13 @@ function pump(){
     scheduled=false;
     // Re-prioritize on every viewport change. A visible hit on disk never
     // waits behind a queue of original covers on the network.
-    if(batchRequest&&!fetchingBatch){
+    if(batchRequest&&!fetchingBatch&&active.size<13&&missed.size<32){
       const keys=new Set();
       const playing=!document.getElementById('audio')?.paused;
       const groups=playing||document.hidden?[visible]:[visible,nearby,pending.keys()];
-      const capacity=Math.min(16-active.size,playing?3:16);
+      // Keep three slots free for disk hits and original-cover fallback.
+      // Stop probing a sparse directory until the queued misses drain.
+      const capacity=Math.min(13-active.size,playing?3:13);
       const idleKeys=new Set();
       for(const group of groups){
         const idle=group!==visible&&group!==nearby;

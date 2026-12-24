@@ -18,15 +18,15 @@ def version(root=ROOT):
 
 def check(root=ROOT):
     expected = version(root)
-    checks = {
-        "deploy/mpx/Chart.yaml": f'appVersion: "{expected}"',
-        "README.md": "# MPX " + expected,
-        "mpx/__init__.py": f'__version__ = "{expected}"',
-        "packaging/macos/desktop.cjs": f"version:'{expected}'",
-        "deploy/flux/library.yaml.in": f'mpx.local/version: "{expected}"',
-    }
-    for path, marker in checks.items():
-        if marker not in (root / path).read_text():
+    checks = [
+        ("deploy/mpx/Chart.yaml", r'^appVersion: "([^"]*)"$', 1),
+        ("README.md", r'^# MPX (.*)$', 1),
+        ("mpx/__init__.py", r'^__version__ = "([^"]*)"$', 1),
+        ("packaging/macos/desktop.cjs", r"version:'([^']*)'", 1),
+        ("deploy/flux/library.yaml.in", r'^ +mpx\.local/version: "([^"]*)"$', 2),
+    ]
+    for path, pattern, count in checks:
+        if re.findall(pattern, (root / path).read_text(), re.M) != [expected] * count:
             raise ValueError("Application version drift in " + path)
     plist = plistlib.loads((root / "packaging/macos/Info.plist").read_bytes())
     if plist["CFBundleShortVersionString"] != expected or not re.fullmatch(

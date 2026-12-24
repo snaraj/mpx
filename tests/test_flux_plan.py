@@ -268,6 +268,8 @@ class PlanTests(unittest.TestCase):
         pod = dict(metadata=dict(namespace="mpx", ownerReferences=[dict(uid="rs", controller=True)]),
                    spec=dict(nodeName=node), status=dict(phase="Running", conditions=[ready],
                                                          containerStatuses=[container]))
+        for obj in (pod, deployment):
+            obj["metadata"]["annotations"] = {"mpx.local/version": controller["metadata"]["annotations"]["mpx.local/version"]}
         snapshot = dict(controller=controller, deployment=deployment, replicaSets=[rs], pods=[pod],
                         healthExit=0, proxy=dict(ok=True, result=dict(items=[], next=None)))
         flux.check_rollout(snapshot, files, commit, node)
@@ -277,6 +279,8 @@ class PlanTests(unittest.TestCase):
                                 (controller["spec"]["sourceRef"], "namespace", "elsewhere"),
                                 (deployment["status"], "availableReplicas", 0),
                                 (container, "imageID", "wrong"), (container, "ready", False),
+                                (pod["metadata"], "annotations", {"mpx.local/version": "wrong"}),
+                                (deployment["metadata"], "annotations", {}),
                                 (ready, "status", "False"), (ready, "status", "Unknown"),
                                 (pod["status"], "conditions", []), (pod["status"], "conditions", [ready, ready]),
                                 (pod["spec"], "nodeName", "other-node"), (pod, "spec", {}),

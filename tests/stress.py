@@ -36,41 +36,92 @@ def require(condition, message):
         raise Failure(message)
 
 
-def fixture_bytes(path, limit):
-    info = path.lstat()
-    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= limit,
-            "unsafe demo member")
-    with path.open("rb") as stream:
+READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+
+@contextmanager
+def directory(path, parent=None):
+    # Walk from / or an already pinned release parent. O_NOFOLLOW on a
+    # multi-component pathname alone would protect only the last component.
+    fd = None
+    try:
+        for name in path.parts:
+            require(name != "..", "unexpected parent traversal")
+            child = os.open(name, READ_FLAGS | os.O_DIRECTORY,
+                            dir_fd=parent if fd is None else fd)
+            if fd is not None:
+                os.close(fd)
+            fd = child
+        require(fd is not None and stat.S_ISDIR(os.fstat(fd).st_mode), "unsafe directory")
+        yield fd
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def fixture_bytes(parent, name, limit):
+    def stamp(info):
+        return (info.st_dev, info.st_ino, info.st_nlink, info.st_size,
+                info.st_mtime_ns, info.st_ctime_ns)
+
+    before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    require(stat.S_ISREG(before.st_mode), "unsafe demo member")
+    fd = os.open(name, READ_FLAGS, dir_fd=parent)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and 0 < info.st_size <= limit and stamp(info) == stamp(before),
+                "unsafe or replaced demo member")
         data = stream.read(limit + 1)
-    require(len(data) == info.st_size, "demo changed")
+        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        require(len(data) == info.st_size and stamp(info) == stamp(os.fstat(fd)) == stamp(current),
+                "demo changed")
     return data
 
 
 def fixtures(demo):
-    require(demo.parts[-2:] == (".local", "demo") and demo.resolve() == demo
-            and demo.is_dir(), "expected the real demo directory")
+    require(demo.is_absolute() and demo.parts[-2:] == (".local", "demo"),
+            "expected the real demo directory")
     audio, art = {}, {}
-    # Reject unexpected releases, nesting and linked inputs before indexing.
     expected = {"WFT-001", "WFT-001R", "WFT-002", "WFT-003", "WFT-004", "WFT-005"}
-    for folder in demo.iterdir():
-        if folder.name.startswith("."):
-            continue
-        label = folder.name.split(" - ")[0]
-        require(label in expected and stat.S_ISDIR(folder.lstat().st_mode), "unexpected release")
-        expected.remove(label)
-        cover = fixture_bytes(folder / "cover.jpg", 4 << 20)
-        key = sha256(cover).hexdigest()
-        art[key] = cover
-        for path in folder.iterdir():
-            if path.name.startswith(".") or path.name == "cover.jpg":
+    with directory(demo) as root:
+        for folder in sorted(os.listdir(root)):
+            if folder.startswith("."):
                 continue
-            require(path.suffix in MIME and len(audio) < 8, "unexpected demo file")
-            data = fixture_bytes(path, 16 << 20)
-            digest = sha256(data).hexdigest()
-            require(digest not in audio, "duplicate demo bytes")
-            audio[digest] = (data, key, MIME[path.suffix])
+            label = folder.split(" - ")[0]
+            require(label in expected, "unexpected release")
+            expected.remove(label)
+            with directory(Path(folder), root) as release:
+                cover = fixture_bytes(release, "cover.jpg", 4 << 20)
+                key = sha256(cover).hexdigest()
+                art[key] = cover
+                for name in sorted(os.listdir(release)):
+                    if name.startswith(".") or name == "cover.jpg":
+                        continue
+                    suffix = Path(name).suffix
+                    require(suffix in MIME and len(audio) < 8, "unexpected demo file")
+                    data = fixture_bytes(release, name, 16 << 20)
+                    digest = sha256(data).hexdigest()
+                    require(digest not in audio, "duplicate demo bytes")
+                    audio[digest] = (data, key, MIME[suffix])
     require(not expected and len(audio) == 8 and len(art) == 6, "incomplete demo")
     return audio, art
+
+
+def stage(media, audio, art):
+    # Use only the checked in-memory bytes. The engine never reopens the demo.
+    media.mkdir(mode=0o700)
+    folders = {}
+    for index, (key, cover) in enumerate(art.items()):
+        folder = media / f"release-{index:02d}"
+        folder.mkdir(mode=0o700)
+        with (folder / "cover.jpg").open("xb") as out:
+            out.write(cover)
+        folders[key] = folder
+    extensions = {mime: suffix for suffix, mime in MIME.items()}
+    for index, (data, key, mime) in enumerate(audio.values()):
+        with (folders[key] / f"track-{index:02d}{extensions[mime]}").open("xb") as out:
+            out.write(data)
 
 
 @contextmanager
@@ -311,9 +362,11 @@ def stats(values):
 
 def run(binary, demo, work):
     audio, art = fixtures(demo)
+    media = work / "media"
+    stage(media, audio, art)
     state = work / "state"
     env = {"HOME": str(work), "TMPDIR": str(work), "TZ": "UTC"}
-    subprocess.run([binary, "index", demo, state], cwd=work, env=env,
+    subprocess.run([binary, "index", media, state], cwd=work, env=env,
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                    stderr=subprocess.DEVNULL, timeout=30, check=True)
     samples = {"read": [], "read_binary": [], "cover": [], "search": []}

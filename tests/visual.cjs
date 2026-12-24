@@ -233,6 +233,45 @@ async function visual(browser) {
         },rows);
         assert.deepEqual(batches,{calls:[['previews',3],['previews',2],['previews',1]],
           widths:[448,448,448],placeholders:true});
+        const fairness=await page.evaluate(async rows=>{
+          const originalFetch=window.fetch,seen=new Set();
+          const api=await import('/visual.js');
+          const canvas=document.createElement('canvas');
+          canvas.width=canvas.height=1;
+          const picture=await new Promise(resolve=>canvas.toBlob(resolve));
+          const holder=document.createElement('div');
+          document.body.prepend(holder);
+          const nodes=[];
+          let requested=0;
+          try{
+            window.fetch=async(path,opts)=>{
+              if(!String(path).endsWith('/small'))return originalFetch(path,opts);
+              seen.add(path);
+              return new Response(picture);
+            };
+            api.primeShelf({items:rows,previews:true},async(op,{hashes})=>{
+              requested+=hashes.length;
+              return {count:hashes.length,pictures:{}};
+            });
+            // Simulate many visible misses. A full batch must not consume
+            // every slot before the first fallback can start.
+            for(let i=1;i<=256;i++){
+              const node=document.createElement('span');
+              node.textContent='.';
+              holder.append(node);
+              nodes.push(node);
+              api.sleeve(node,i.toString(16).padStart(64,'0'));
+            }
+            holder.scrollIntoView();
+            for(let n=0;n<480&&seen.size<256;n++)await new Promise(requestAnimationFrame);
+            return [seen.size,requested];
+          }finally{
+            window.fetch=originalFetch;
+            for(const node of nodes)api.dropSleeve(node);
+            holder.remove();
+          }
+        },rows);
+        assert.deepEqual(fairness,[256,256],'Missing previews starved original covers');
         assert.equal(await page.evaluate(async()=>{
           try { await (await import('/visual.js')).clearVisuals();return false; }
           catch {return true;}

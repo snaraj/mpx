@@ -27,7 +27,7 @@ For diagnostics launch the installed executable directly with `MPX_DESKTOP_EVENT
 
 ## Browsing quickly
 
-The album grid makes a local preview with a long edge of up to 512 pixels. Selecting an album still requests the full image. MPX gives visible covers priority over nearby rows and uses idle time to prepare more of the current grid. On a first visit the connection still has to deliver the original artwork.
+Prepared catalogs send 96-pixel previews for quick recognition and up to 448-pixel grid images in bounded batches. When a derivative is missing, the player makes a local preview with a long edge of up to 512 pixels. Selecting an album still requests the full image. MPX gives visible covers priority over nearby rows and uses idle time to prepare more of the current grid. A warm cache can serve the grid without a new artwork request.
 
 Each source uses separate device storage. The display cache holds up to 2,048 previews or 96 MiB of preview data, with a 24 MiB in-memory limit for compressed images. Decoded images, the full-size artwork cache, database overhead and the web view consume additional memory. A cover change creates a new key. Old previews do not become new album artwork.
 

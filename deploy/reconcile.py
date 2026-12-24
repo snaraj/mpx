@@ -188,6 +188,13 @@ def verify_running(request, items):
     verify(items[0], request('get networkpolicy '+NAME))
     deployment = request('get deployment '+NAME)
     verify(items[1], deployment)
+    meta, rollout = deployment['metadata'], deployment['status']
+    require(not meta.get('deletionTimestamp') and type(meta['generation']) is int
+            and type(rollout['observedGeneration']) is int
+            and meta['generation'] == rollout['observedGeneration'] > 0
+            and all(type(rollout[key]) is int and rollout[key] == 1
+                    for key in ('replicas', 'updatedReplicas', 'availableReplicas', 'readyReplicas')),
+            'Deployment has not converged')
     def owned(child, parent):
         refs = child['metadata'].get('ownerReferences', [])
         return len(refs) == 1 and refs[0].get('controller') and refs[0]['uid'] == parent['metadata']['uid']
@@ -195,13 +202,19 @@ def verify_running(request, items):
     require(len(pods) == 1, 'Expected one library pod')
     pod = pods[0]
     rs = request('get replicasets -l app.kubernetes.io/instance=library')['items']
-    require(any(owned(pod, obj) and owned(obj, deployment) for obj in rs), 'Unexpected pod owner')
+    require(any(not obj['metadata'].get('deletionTimestamp') and owned(pod, obj)
+                and owned(obj, deployment) for obj in rs), 'Unexpected pod owner')
+    ready = [c.get('status') for c in pod['status'].get('conditions', []) if c.get('type') == 'Ready']
+    template = items[1]['spec']['template']['metadata']
+    require(not pod['metadata'].get('deletionTimestamp') and pod['status'].get('phase') == 'Running'
+            and ready == ['True'] and matches(template['annotations'], pod['metadata'].get('annotations', {})),
+            'Pod readiness or version mismatch')
     labels = dict(pod['metadata']['labels'])
     require(labels.pop('pod-template-hash', None) and labels == LABELS, 'Unexpected pod labels')
     expected = items[1]['spec']['template']['spec']
     verify_pod(expected, pod['spec'], node)
     status = pod['status']['containerStatuses']
-    require(len(status) == 1 and status[0]['ready'] and status[0]['name'] == 'mpx'
+    require(len(status) == 1 and status[0]['ready'] is True and status[0]['name'] == 'mpx'
             and status[0]['imageID'].split('@')[-1] == expected['containers'][0]['image'].split('@')[1],
             'Running image or readiness mismatch')
 
