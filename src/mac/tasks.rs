@@ -300,6 +300,13 @@ pub(super) unsafe fn command(view: Id, source: Source, cmd: Command, block: Id, 
         reply(block, None);
         return;
     }
+    if let Command::Intake(req) = &cmd {
+        let result = TASKS.with(|tasks| tasks.borrow().drafts.get(&view)?.try_cancel(source, req));
+        if let Some(value) = result {
+            reply(block, Some(&bridge::envelope(value)));
+            return;
+        }
+    }
     let copy = _Block_copy(block);
     if copy.is_null() {
         reply(block, None);

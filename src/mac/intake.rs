@@ -206,9 +206,8 @@ fn step(
         *slot = None
     }
     if action == "begin" {
-        if slot.is_some() {
-            return Err("busy");
-        }
+        // One editor per view. A new file supersedes only this view's
+        // abandoned draft, even if a previous cancel never reached us.
         let next = draft(source, text("suffix")?, number("size")?)?;
         let response = object([("ticket", next.ticket.clone().into())]);
         *slot = Some(next);
@@ -294,6 +293,19 @@ fn step(
     Ok(object([]))
 }
 
+impl Slot {
+    // A pending chunk can fill the source queue behind another window's
+    // publication. Revoke its ticket without waiting on that queue or
+    // blocking Cocoa on a worker that is already using this slot.
+    pub(super) fn try_cancel(&self, source: Source, req: &Value) -> Option<Result<Value>> {
+        if req.get("action").and_then(Value::as_str) != Some("cancel") {
+            return None;
+        }
+        let mut slot = self.0.try_lock().ok()?;
+        Some(step(&mut slot, source, req, |_, _, _| Err(BAD)))
+    }
+}
+
 pub(super) fn handle(slot: &Arc<Slot>, source: Source, req: &Value) -> Result<Value> {
     // Dual-source operator builds must never write to the fallback share.
     if (source == Source::Folder && option_env!("MPX_NATIVE_TRANSPORT").is_some())
@@ -309,6 +321,35 @@ pub(super) fn handle(slot: &Arc<Slot>, source: Source, req: &Value) -> Result<Va
 mod tests {
     use super::*;
     use crate::json::parse;
+
+    #[test]
+    fn cancelling_a_queued_chunk_bypasses_the_worker_and_cannot_cancel_its_successor() {
+        let slot = Slot::default();
+        let folder = Source::Folder;
+        let begin = parse(r#"{"action":"begin","size":4,"suffix":".flac"}"#).unwrap();
+        let run = |req: &Value| step(&mut slot.0.lock().unwrap(), folder, req, |_, _, _| Err(BAD));
+        let res = run(&begin).unwrap();
+        let old = res.get("ticket").unwrap().as_str().unwrap();
+        let cancel = object([("action", "cancel".into()), ("ticket", old.into())]);
+        let queued = object([
+            ("action", "chunk".into()),
+            ("ticket", old.into()),
+            ("offset", 0u64.into()),
+            ("data", "ZkxhQw==".into()),
+        ]);
+        let busy = slot.0.lock().unwrap();
+        assert!(slot.try_cancel(folder, &cancel).is_none());
+        drop(busy);
+        slot.try_cancel(folder, &cancel).unwrap().unwrap();
+        assert!(run(&queued).is_err());
+        run(&begin).unwrap();
+        let new = run(&begin).unwrap();
+        assert!(slot.try_cancel(folder, &cancel).unwrap().is_err());
+        assert_eq!(
+            slot.0.lock().unwrap().as_ref().unwrap().ticket,
+            new.get("ticket").unwrap().as_str().unwrap()
+        );
+    }
 
     #[test]
     fn uploads_are_ordered_scoped_and_require_review() {
