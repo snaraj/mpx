@@ -208,7 +208,7 @@ async function run(){
   assert.equal(ended,0);
   console.log('Bounds, corruption, cancellation, boundary, pause, seek, skip and stale callbacks passed');
 }
-module.exports={offlineScript,render};
+module.exports={offlineScript,render,fixtures};
 if(require.main===module)run().then(async()=>{
   if(process.argv.includes('--browser')&&!process.argv.includes('--isolation-only')){
     const {chromium}=require('playwright');

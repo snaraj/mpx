@@ -55,3 +55,28 @@ The test uses the existing intercepted player routes and local child-process
 pipes. It drives the app without starting playback, checks interruption and
 resume, corrupt data, stale writes, local edits, cancellation, album and
 playlist saves, and confirmed removal. It uses a read-only playlist fixture.
+
+### Copy isolation across restarts
+
+Use the [integration environment](ci.md) with the existing synthetic demo.
+From the private temporary workspace created by `make integration`, the
+test invocation is
+
+```sh
+node "$ROOT/tests/copy-isolation.cjs" "$PWD/mpx-player" serve "$CATALOG"
+```
+
+`ROOT` is the source checkout. Use a fresh, fully hashed catalog directly
+under the workspace's `.local` directory. The test checks the build location,
+demo binding, eight-track index and idle room before launching the server.
+Never point it at a personal collection.
+
+The test saves one FLAC through the player, restarts Chromium, edits the
+copy and disconnects. A second disposable profile sees the original title
+and has no offline data. The first profile reopens offline, verifies the
+edited FLAC title and unchanged audio frames, removes the copy and restarts
+again to confirm removal. Only search, detail without preparation, cover
+and range reads reach the native server. Room polls use the initial local
+snapshot to avoid lease changes. Fresh server processes compare every source
+byte, the complete detail response and the catalog listing before and after.
+The test starts no playback and reports only the outcome or failing step.

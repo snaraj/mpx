@@ -1,4 +1,4 @@
-# MPX 0.2.0
+# MPX 0.3.0
 
 MPX is a private music player for collections you own. Pick a sleeve, compare editions, follow the credits, build a playlist or take a verified copy offline. The same Rust program indexes a local folder and serves a private hosted library.
 
@@ -36,7 +36,7 @@ This returns real catalog data. Keep output private. See [Mac application setup]
 
 ## Listening and recovery
 
-Follow the [0.2.0 walkthrough](docs/alpha.md) for playlist sync, device handoff, gapless playback, portable listening, incremental imports and restore tests.
+Follow the [0.3.0 walkthrough](docs/alpha.md) for playlist sync, device handoff, gapless playback, portable listening, incremental imports and restore tests.
 
 ## Release versions
 

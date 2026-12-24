@@ -79,10 +79,10 @@ db.catch(()=>{}); // Browsing and streaming still work without device storage.
 function check(signal){
   if(signal?.aborted)throw new DOMException('Download cancelled','AbortError');
 }
-async function read(store,key){
+async function read(store,key,all=key===undefined){
   const conn=await db;
   const table=conn.transaction(store).objectStore(store);
-  const req=key===undefined?table.getAll():table.get(key);
+  const req=all?table.getAll(key):table.get(key);
   return new Promise((resolve,reject)=>{
     req.onsuccess=()=>resolve(req.result);
     req.onerror=()=>reject(req.error);
@@ -137,7 +137,7 @@ function validate(item){
 const conflict=()=>Error('This copy changed in another window. Reopen Offline to check it.');
 // A fresh token takes over the exact source+digest checkpoint. A superseded
 // fetch cannot append, discard or publish under the new owner's token.
-async function claim(item,signal){
+async function claim(item,signal,freshOnly=false){
   const job={id:copyKey(item),size:item.size,mime:item.mime,title:item.title,
     token:crypto.randomUUID(),offset:0};
   await change(['pending','catalog'],signal,(store,then)=>{
@@ -146,6 +146,9 @@ async function claim(item,signal){
       const pending=store('pending');
       then(pending.get(job.id),prior=>{
         if(prior){
+          // Queue playback must never take over somebody else's checkpoint,
+          // including a paused or in-flight explicit save in another window.
+          if(freshOnly)throw Error('Download already started. Finish or resume it in Offline.');
           if(prior.size!==job.size||prior.mime!==job.mime||!Number.isSafeInteger(prior.offset)||
              prior.offset<0||prior.offset>job.size||(prior.offset!==job.size&&prior.offset%CHUNK))
             throw Error('Discard the incomplete copy and try again.');
@@ -157,19 +160,22 @@ async function claim(item,signal){
   });
   return job;
 }
-function owned(job,extra,signal,fn){
+function owned(job,extra,signal,fn,tokenOnly=false){
   return change(['pending',...extra],signal,(store,then)=>{
     then(store('pending').get(job.id),current=>{
-      if(current?.token!==job.token||current.offset!==job.offset)throw conflict();
+      if(!current||current.token!==job.token||(!tokenOnly&&current.offset!==job.offset))throw conflict();
       fn(store);
     });
   });
 }
-export function discard(job){
+function discardCheckpoint(job,tokenOnly){
   return owned(job,['chunks'],null,store=>{
     store('pending').delete(job.id);
     store('chunks').delete(blocks(job.id));
-  });
+  },tokenOnly);
+}
+export function discard(job){
+  return discardCheckpoint(job,false);
 }
 async function bytes(res,limit,signal){
   if(!res.body)throw Error('Missing download data.');
@@ -231,12 +237,37 @@ async function verify(job,signal){
     if(final)return digest===job.id.slice(-64);
   }
 }
+const saving=new Map();
 export async function save(item,progress=()=>{},signal){
   item={...item};
   validate(item);
   check(signal);
-  const blobs=await supportsBlobs(),job=await claim(item,signal);
+  const key=copyKey(item),work=download(item,progress,signal,false);
+  saving.set(key,work);
+  try{await work;}
+  finally{if(saving.get(key)===work)saving.delete(key);}
+}
+async function download(item,progress,signal,queued){
+  const blobs=await supportsBlobs(),job=await claim(item,signal,queued);
+  // A cancelled fetch can stay pending. Clean up immediately, including a
+  // chunk committed just before abort whose completion callback hasn't run.
+  let cleanup;
+  const abandon=()=>cleanup??=discardCheckpoint(job,true).catch(()=>{});
+  if(queued)signal.addEventListener('abort',abandon,{once:true});
+  try{
+    await fill(item,progress,signal,blobs,job,queued);
+  }catch(error){
+    // A queued job always started empty. A subsequent explicit Resume owns
+    // a different token and even a late cancellation cannot discard it.
+    if(queued)await abandon();
+    throw error;
+  }finally{
+    if(queued)signal.removeEventListener('abort',abandon);
+  }
+}
+async function fill(item,progress,signal,blobs,job,queued){
   const report=()=>progress(Math.floor(job.offset/job.size*99));
+  check(signal);
   report();
   while(job.offset<job.size){
     check(signal);
@@ -250,7 +281,7 @@ export async function save(item,progress=()=>{},signal){
     report();
   }
   if(!await verify(job,signal)){
-    await discard(job);
+    if(!queued)await discard(job);
     throw Error('File changed. Download cancelled.');
   }
   const cover=await artwork(item.cover,blobs,signal);
@@ -281,8 +312,11 @@ async function audioSlice(id,first=0,last=Infinity,original=false){
     req.onsuccess=guard(()=>{
       const entry=req.result;
       if(!entry)return;
-      if(entry instanceof Blob){
-        result=original?entry.slice(first,last):entry;
+      const single=entry instanceof Blob?entry:entry.original;
+      if(single instanceof Blob){
+        const edit=entry.edit;
+        result=original?single.slice(first,last):edit?
+          new Blob([single.slice(0,edit.start),edit.bytes,single.slice(edit.end)],{type:entry.mime}):single;
         return;
       }
       const {size,mime,edit}=entry;
@@ -314,6 +348,186 @@ async function audioSlice(id,first=0,last=Infinity,original=false){
   });
 }
 export const localAudio=id=>audioSlice(id);
+
+const RANGE=2*1024*1024;
+const changedRecording=()=>Error('Recording changed. Refresh the library and try again.');
+// A deferred catalog entry has no digest yet. Look at this source's saved
+// versions only, without asking the server to prepare an already saved file.
+async function savedCopy(item){
+  if(item.sha256)return read('catalog',copyKey(item));
+  const prefix=item.id+':';
+  const rows=await read('catalog',IDBKeyRange.bound(prefix,prefix+'\uffff'),true);
+  return rows.find(row=>row.sourceId===item.id&&row.version===item.version);
+}
+async function originalReader(copy,signal,closed){
+  const {id,size,sha256}=copy;
+  const entry=await read('audio',id);
+  check(signal);
+  const single=entry instanceof Blob?entry:entry?.original;
+  if((single??entry)?.size!==size)throw Error('Incomplete offline copy.');
+  if(single instanceof Blob){
+    // Older versions rewrote TITLE in place. Never pass such a Blob off as
+    // the pinned original, even if the replacement had exactly the same size.
+    const sha=new Sha256();
+    for(let start=0;start<size;start+=RANGE){
+      const bytes=await single.slice(start,start+RANGE).arrayBuffer();
+      check(signal);
+      const final=start+RANGE>=size;
+      const digest=sha.update(bytes,final);
+      if(final&&digest!==sha256)
+        throw Error('Original bytes unavailable for this edited legacy copy.');
+    }
+  }
+  return async(start,end,signal)=>{
+    check(closed);
+    check(signal);
+    if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end<start||end>size)
+      throw new RangeError('Invalid recording range.');
+    let out;
+    for(let pos=start;pos<end;){
+      // Align larger requests so even a mid-chunk start visits at most
+      // four stored chunks per transaction.
+      const next=Math.min(end,pos+RANGE-pos%CHUNK);
+      const blob=await audioSlice(id,pos,next,true);
+      check(closed);
+      check(signal);
+      if(blob?.size!==next-pos)throw Error('Incomplete offline copy.');
+      const bytes=new Uint8Array(await blob.arrayBuffer());
+      check(closed);
+      check(signal);
+      if(pos===start&&next===end)return bytes;
+      out??=new Uint8Array(end-start);
+      out.set(bytes,pos-start);
+      pos=next;
+    }
+    return out??new Uint8Array();
+  };
+}
+
+// One instance per playback session. An urgent request promotes a matching
+// warm job. Each caller can abandon its own wait without cancelling its peers.
+export function queueDownloads(resolve,progress=()=>{}){
+  const session=new AbortController(),jobs=new Map();
+  let speculative;
+  function key(item){
+    if(item?.mime!=='audio/flac'||!Number.isSafeInteger(item.size)||item.size<1||
+       typeof item.id!=='string'||!/^[a-f0-9]{32}$/.test(item.id)||
+       !(item.sha256===''?typeof item.version==='string'&&item.version:
+         typeof item.sha256==='string'&&/^[a-f0-9]{64}$/.test(item.sha256)))throw changedRecording();
+    return JSON.stringify([item.id,item.version||item.sha256,item.size]);
+  }
+  async function prepare(job){
+    const {item,controller}=job,{signal}=controller;
+    const report=percent=>{
+      if(!signal.aborted&&job.waiters.size)progress(job.requested,percent);
+    };
+    // Let synchronous changes of selection settle before opening a transaction.
+    await Promise.resolve();
+    check(signal);
+    let copy=await savedCopy(item),pinned=item.sha256||copy?.sha256;
+    check(signal);
+    if(!copy){
+      const known=item.sha256&&(item.tags||saving.has(copyKey(item)));
+      const row=known?item:await resolve(item,signal);
+      check(signal);
+      if(!row||row.id!==item.id||row.size!==item.size||row.mime!==item.mime||
+         (item.sha256?row.sha256!==item.sha256:row.version!==item.version))throw changedRecording();
+      validate(row);
+      // A rescan can change the version without changing the bytes. After
+      // resolving that version the exact digest can reuse an older copy.
+      pinned=row.sha256;
+      const id=copyKey(row);
+      copy=await read('catalog',id);
+      check(signal);
+      if(!copy){
+        // Explicit downloads own their cancellation and keep their checkpoints.
+        // If one wins a race with our claim, join it or use its published copy.
+        try{
+          await (saving.get(id)??download(row,p=>{if(p<100)report(p);},signal,true));
+        }catch(error){
+          check(signal);
+          const other=saving.get(id);
+          if(other)await other;
+          else if(!await read('catalog',id))throw error;
+        }
+        check(signal);
+        copy=await read('catalog',id);
+      }
+    }
+    check(signal);
+    if(!copy||copy.sourceId!==item.id||copy.id!==item.id+':'+pinned||
+       copy.sha256!==pinned||copy.size!==item.size||copy.mime!==item.mime)throw changedRecording();
+    validate({...copy,id:copy.sourceId});
+    const reader=await originalReader(copy,signal,session.signal);
+    check(signal);
+    report(100);
+    return {reader,pinned};
+  }
+  function finish(job,error,result){
+    clearTimeout(job.timer);
+    if(speculative===job)speculative=null;
+    if(jobs.get(job.key)===job)jobs.delete(job.key);
+    for(const done of job.waiters)done(error,result);
+  }
+  function stop(job){
+    job.controller.abort();
+    finish(job,new DOMException('Download cancelled','AbortError'));
+  }
+  function start(job){
+    clearTimeout(job.timer);
+    if(job.work)return;
+    job.work=prepare(job).then(result=>finish(job,null,result),error=>finish(job,error||changedRecording()));
+  }
+  function request(item,warm){
+    const id=key(item);
+    if(speculative&&speculative.key!==id)stop(speculative);
+    let job=jobs.get(id);
+    if(!job){
+      job={key:id,item:{...item},controller:new AbortController(),waiters:new Set()};
+      jobs.set(id,job);
+      if(warm){
+        speculative=job;
+        job.timer=setTimeout(()=>start(job),150);
+      }
+    }
+    if(!warm){
+      job.requested=item;
+      if(speculative===job)speculative=null;
+    }
+    return job;
+  }
+  async function get(item,signal){
+    check(session.signal);
+    check(signal);
+    const job=request(item,false);
+    return new Promise((accept,reject)=>{
+      const done=(error,result)=>{
+        job.waiters.delete(done);
+        signal?.removeEventListener('abort',abort);
+        if(error)reject(error);
+        else if(item.sha256&&item.sha256!==result.pinned)reject(changedRecording());
+        else accept(result.reader);
+      };
+      const abort=()=>{
+        done(new DOMException('Download cancelled','AbortError'));
+        if(!job.waiters.size)stop(job);
+      };
+      job.waiters.add(done);
+      signal?.addEventListener('abort',abort,{once:true});
+      start(job);
+    });
+  }
+  function warm(item){
+    if(session.signal.aborted)return;
+    if(!item){if(speculative)stop(speculative);return;}
+    request(item,true);
+  }
+  function close(){
+    session.abort();
+    for(const job of jobs.values())stop(job);
+  }
+  return {get,warm,close};
+}
 
 function mutate(item,stores,apply){
   return change(['catalog','audio',...stores],null,(store,then)=>{
@@ -403,9 +617,9 @@ export async function rename(item,title){
   const patch=item.mime==='audio/flac'?await titlePatch(item.id,title):null;
   await mutate(item,[],(stored,store,then)=>{
     if(patch)then(store('audio').get(item.id),entry=>{
+      // A legacy single Blob also needs an immutable original for range reads.
       const value=entry instanceof Blob?
-        new Blob([entry.slice(0,patch.start),patch.bytes,entry.slice(patch.end)],{type:item.mime}):
-        {...entry,edit:patch};
+        {original:entry,mime:item.mime,edit:patch}:{...entry,edit:patch};
       store('audio').put(value,item.id);
     });
     store('catalog').put({...stored,title,tags:{...stored.tags,title:[title]},

@@ -27,7 +27,8 @@ PUBLIC = {
     "src/runtime": ("activity.rs", "bootstrap.rs", "linux.rs", "proxy.rs", "tests.rs"),
     "mpx": ("__init__.py", "__main__.py", "catalog.py", "probe.py",
             "service.py", "sleeves.py", "runtime.py"),
-    "tests": ("test_recovery.py", "gapless.cjs", "offline.cjs", "test_watch.py", "stress.py", "join.py", "test_flux_plan.py",
+    "tests": ("blocks.cjs", "rolling.cjs", "queue-store.cjs", "copy-isolation.cjs", "queue-player.cjs",
+              "test_recovery.py", "gapless.cjs", "offline.cjs", "test_watch.py", "stress.py", "join.py", "test_flux_plan.py",
              "__init__.py", "visual.cjs", "large.cjs", "organize.cjs", "test_folder.py", "test_migration.py", "collection.cjs", "slow.cjs", "lyric-versions.cjs", "portable.cjs", "test_portable.py", "player.cjs", "test_probe.py", "test_server.py",
               "test_transfer.py", "test_runtime.py", "test_reconcile.py", "test_image.py", "recovery.cjs"),
     "tools": ("recovery.py", "watch.py", "version.py", "preview.py", "flux_plan.py",
@@ -145,6 +146,8 @@ def integration(work, env):
     subprocess.run([sys.executable, "-IB", "tools/bundle.py"], cwd=ROOT, env=env, check=True)
     subprocess.run(["node", "tests/portable.cjs"], cwd=ROOT, env=env, check=True, timeout=120)
     subprocess.run(["node", "tests/gapless.cjs", "--browser"], cwd=ROOT, env=env, check=True, timeout=120)
+    for test in ("blocks", "rolling", "queue-store", "queue-player"):
+        subprocess.run(["node", f"tests/{test}.cjs"], cwd=ROOT, env=env, check=True, timeout=120)
     snapshot(work)
     binary = native(work, env)
     for test in ("join", "stress"):
@@ -164,6 +167,8 @@ def integration(work, env):
                     *server, "--queue", *queue, "--slow", *slow],
                    cwd=work, env=env, check=True, timeout=100)
     subprocess.run(["node", ROOT / "tests/offline.cjs", *new("offline")],
+                   cwd=work, env=env, check=True, timeout=150)
+    subprocess.run(["node", ROOT / "tests/copy-isolation.cjs", *new("isolation")],
                    cwd=work, env=env, check=True, timeout=150)
     subprocess.run(["node", ROOT / "tests/player.cjs", *server],
                    cwd=work, env=env, check=True, timeout=120)

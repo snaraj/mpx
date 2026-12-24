@@ -1,60 +1,96 @@
 # Gapless listening in the graphical player
 
-Pause ordinary playback, open a release in **Collection** and click **Gapless**.
-Choose the first and last tracks in album order, then **Play selection**.
-The dialog shows the length, format and decoded size. For a long album,
-choose a smaller section. Playback starts after the entire selection is
-verified and decoded.
+Pause ordinary playback and open **Gapless** in **Collection**. Choose the
+selected album or **Up next**, then the first and last tracks. If the room
+has a current recording, it comes first in the queue choice. MPX takes a
+snapshot of that order and keeps duplicates. The storage estimate counts
+each recording once, including copies already on this device.
 
-Use the usual play, pause, previous, next, volume, mute and seek controls.
-The slider seeks within the current track. The arrow keys skip five seconds
-and can cross a join. **Stop gapless** returns to the paused player. The
-Playback devices panel also has a stop button. The end of the selection
-returns to the paused player without advancing the shared queue.
+## Save & play
 
-## Limits and ownership
+Select 2 to 1,000 consecutive matching FLAC tracks. MPX downloads and
+verifies the first recording in full before starting. It then prepares the
+next recording while the current one plays. It saves recordings as they
+come up. Skipping a long way ahead can require a fresh download. For a
+whole album or playlist before a trip, use [Save album or Save playlist
+offline](offline.md). That also makes the first play faster.
 
-- This opt-in mode plays **2–16 consecutive indexed FLAC tracks** on this
-  device. Use ordinary playback for offline copies, playlists, shuffle,
-  repeat, timed lyrics and other formats.
-- The tracks must match in sample rate, channel count and valid bit depth.
-  Supported input is mono or stereo, 16 or 24 bits, with a known frame count
-  and a rate from 8 to 192 kHz that Web Audio accepts at that exact rate.
-- The limits are 64 MiB per file, 128 MiB of compressed input in total and
-  192 MiB of decoded PCM, about 9½ minutes of stereo at 44.1 kHz. The player
-  reads one file at a time. Browser buffers and verification require extra
-  memory. Each file may have at most 4,096 metadata blocks and 65,536 FLAC
-  frames, with at most 1 MiB per encoded frame. Preparation times out after
-  three minutes.
-- Leave the collection connected. The selection never claims a room lease.
-  A new room revision, transfer of control, lost connection, source change,
-  or ordinary playback cancels the selection. The local player observes
-  remote changes on its next poll. A five-second gain cutoff limits playback
-  if successful polls stop. Other controllers cannot remotely seek this
-  private selection.
+Completed downloads stay in **Offline** after you stop. Replaying reuses
+matching copies. A local title edit stays in Offline. Gapless follows the
+collection labels and reads the preserved original audio. To reclaim space,
+select a copy in **Offline**, choose **Remove copy**, then **Remove from
+device**. The library on the server stays intact. Stop Gapless before
+removing a copy you are playing. Existing unfinished manual downloads
+may require **Resume** or **Discard** in **Incomplete downloads** first.
 
-## What is continuous
+A skip cancels stale reads. A short delay before fetching the following
+recording avoids downloading every song while you skip. Interrupted
+automatic downloads release their private partial data on cancellation.
+A verified copy, a manual download and a newer attempt keep their own
+ownership. A crash may leave a checkpoint in **Incomplete downloads**.
 
-The player checks deferred versions, reads pinned bytes through the native
-verified route or verifies browser ranges with SHA-256, and checks FLAC
-frame numbering, CRCs and actual sample counts. It reconstructs signed
-integers directly into one planar Float32 AudioBuffer. One source is
-scheduled for the entire selection. Track labels follow its audio clock.
-A pause, seek or skip can replace that source. Automatic joins require no
-timer, extra decode, network call, fade, silence insertion or trimming.
-Silence already in the recording remains intact.
+## Play without saving
 
-The guarantee is about PCM continuity in this mode. The Web Audio mixer,
-volume control, OS and device may change the final output. Ordinary playback
-and the portable player keep their existing behavior.
+Small selections also offer **Play without saving**. This loads and
+verifies the entire selection in memory and schedules a single buffer.
+The limits for this option are 2–16 tracks, 64 MiB per file, 128 MiB
+of compressed data in total, 192 MiB of decoded PCM and 65,536 encoded
+frames per recording. Preparation times out after three minutes.
 
-## Targeted checks
+## Controls and connection
 
-Run `node tests/gapless.cjs` with the existing synthetic demo and FFmpeg.
-The test compares every stereo sample with independently decoded references
-and checks limits, failures and transport operations. With the project's
-existing Playwright and Chromium, use `node tests/gapless.cjs --browser` to
-also render the production scheduler through OfflineAudioContext and test
-the current app controls. The UI test uses the shared player modules, a
-fixture-backed indexed transport and a silent offline audio graph. No
-listener, audible output or new recording is required.
+Play, pause, previous, next, volume, mute and seek work during the selection.
+Seek moves within the current track. Arrow keys skip five seconds across
+tracks. **Stop gapless** returns to ordinary playback. This mode leaves
+the shared queue and playback position alone. Shuffle, repeat and timed
+lyrics are available in ordinary playback.
+
+Keep the collection connected. Gapless is a local session while the
+shared player is paused. A room revision, handoff, lost connection, source
+change or ordinary playback stops it. The five-second gain cutoff mutes
+the audio if successful polls stop. Use **Offline** for disconnected
+playback of saved recordings. Other devices cannot remotely seek this
+selection.
+
+## Continuity and limits
+
+Inputs must be mono or stereo FLAC, 16 or 24 bits, with a known length.
+All tracks in the selection must match in channel count, bit depth and
+sample rate. Web Audio must accept the exact rate, between 8 and 192 kHz.
+Each file can have up to 4,096 metadata blocks and 1 MiB per encoded
+frame. Device storage, transfer speed and decoding capacity still matter.
+
+Save & play verifies source identity and SHA-256 at download. The decoder
+checks STREAMINFO, frame numbers, CRCs and sample counts while reading
+through a 1 MiB compressed window. It builds sparse seek points as it
+goes. A first seek far ahead may need to decode the intervening frames.
+MPX schedules up to six seconds of PCM with one additional decoded block
+of at most half a second. At stereo 192 kHz the scheduled Float32 data
+alone takes about 8.8 MiB. Browser, decoder and storage overhead are extra.
+
+Consecutive blocks share an audio clock with start times derived from
+integer frame distances. There is no fade, trimming or inserted silence
+at a ready boundary. A late download or slow decode can cause a pause.
+After a stall the clock restarts at the next unplayed frame. A manual
+skip cancels the old sources and starts the new selection with a short
+scheduling lead. No fixed skip latency is guaranteed. The Web Audio mixer,
+volume, OS and output device can all affect the final signal.
+
+## Reproduce the checks
+
+Run `make integration` with the [test prerequisites](ci.md). The tests
+use existing fixtures and isolated browser storage. No listener or
+physical audio output is required.
+
+- `tests/blocks.cjs` compares decoded samples and offsets against FFmpeg
+  and checks cancellation, corruption and large file offsets.
+- `tests/rolling.cjs` covers joins, bounded scheduling, rapid skips,
+  underruns and stale callbacks with a simulated clock.
+- `tests/queue-store.cjs` checks download ownership, verified reuse,
+  identity changes and local edits.
+- `tests/queue-player.cjs` uses the graphical player, actual IndexedDB,
+  cached replay and a silent Web Audio render across a join. It compares
+  the result at the source's PCM16 resolution and checks the unrounded
+  error is at most 0.0001 of one quantization step.
+- `tests/gapless.cjs --browser` checks the small in-memory selection
+  against the independent PCM reference.

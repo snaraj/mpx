@@ -1,5 +1,5 @@
 import {installGapless} from './gapless.js';
-import {savedItems,localAudio,localCover,audioUrl,save,rename,offlineControls} from './local.js';
+import {savedItems,localAudio,localCover,audioUrl,save,rename,offlineControls,queueDownloads} from './local.js';
 import {sleeve,dropSleeve,resetSleeves,labels,restored,saveLabels,shelfHint,primeShelf} from './visual.js';
 import {organize} from './organize.js';
 import {lists} from './lists.js';
@@ -119,6 +119,16 @@ const details=explore({panel,el,button,call,audio,select,items:()=>items,current
 const gapless=installGapless({
   audio,call,audioUrl,panel,button,el,attr,icon,time,now,notify,updateControls,
   state:()=>state,selected:()=>selected,libraryView:()=>view==='library',
+  downloads:progress=>queueDownloads(verifiedDetail,progress),
+  queue:()=>{
+    if(!libraryComplete||view!=='library')return [];
+    const ids=state.track?[state.track,...state.queue]:state.queue;
+    const rows=ids.map(id=>cache.get(id));
+    return rows.every(Boolean)?rows:[];
+  },
+  copiesChanged:async()=>{
+    try{saved=await savedItems();updateControls();}catch{}
+  },
   album:()=>selected&&view==='library'?albumTracks(selected,false):[],
   ready:()=>view==='library'&&libraryComplete&&online&&!changing&&!busy&&!scrub&&
     !pendingPause&&!pendingEnd&&!preparing&&audio.paused&&!state.playing&&
