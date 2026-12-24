@@ -23,11 +23,12 @@ device**. The library on the server stays intact. Stop Gapless before
 removing a copy you are playing. Existing unfinished manual downloads
 may require **Resume** or **Discard** in **Incomplete downloads** first.
 
-A skip cancels stale reads. A short delay before fetching the following
+Pausing stops speculative work. A skip cancels stale reads. A short delay before fetching the following
 recording avoids downloading every song while you skip. Interrupted
 automatic downloads release their private partial data on cancellation.
 A verified copy, a manual download and a newer attempt keep their own
-ownership. A crash may leave a checkpoint in **Incomplete downloads**.
+ownership. If cleanup fails, check **Incomplete downloads**. A crash can
+also leave a checkpoint there.
 
 ## Play without saving
 

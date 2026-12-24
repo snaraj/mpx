@@ -3,9 +3,53 @@
 'use strict';
 const assert=require('node:assert/strict');
 const {createHash}=require('node:crypto');
-const {attach,origin,childEnv}=require('../tools/client.cjs');
+const {Bridge,attach,origin,childEnv}=require('../tools/client.cjs');
 const {fixtures}=require('./gapless.cjs');
 const {chromium}=require('playwright');
+
+// Occupy both real deferred-hash slots. The current selection must wait
+// for capacity while rapid skips abandon old waiters and leave polls live.
+async function saturated(browser,args){
+  const command=['/bin/sh','-c','sleep 2; exec "$@"','mpx-prepare',...args];
+  const bridge=new Bridge(args,{prepareCommand:command});
+  const ctx=await browser.newContext({serviceWorkers:'block'});
+  try{
+    await attach(ctx,bridge);
+    const p=await ctx.newPage();
+    p.setDefaultTimeout(12000);
+    await p.addInitScript(()=>{
+      window.AudioContext=class extends OfflineAudioContext{
+        constructor({sampleRate}){super(2,1,sampleRate);}
+        get state(){return 'running';}
+        async resume(){}
+        async close(){}
+      };
+    });
+    const rows=(await bridge.call({op:'search'})).result.items;
+    assert.equal(rows.length,8);
+    assert(rows.every(t=>t.sha256===''));
+    await p.goto(origin);
+    await p.waitForSelector('#tracks .track');
+    await p.click('#gapless');
+    await p.waitForSelector('#gaplessSave:enabled');
+    const jobs=rows.slice(-2).map(t=>bridge.call({op:'detail',track:t.id,prepare:true}));
+    const done=Promise.all(jobs);
+    done.catch(()=>{});
+    const blocked=p.waitForResponse(r=>r.url()===origin+'/api'&&r.status()===429);
+    await p.click('#gaplessSave');
+    await blocked;
+    await p.click('#next');
+    await p.click('#prev');
+    assert.equal(bridge.preparing.size,2);
+    assert.equal((await bridge.call({op:'state'})).result.playing,false);
+    assert((await done).every(v=>v.ok));
+    await p.locator('#download:disabled').filter({hasText:'Saved'}).waitFor();
+    assert.equal(await p.textContent('#song'),rows[0].title);
+    assert.equal(await p.textContent('#gapless'),'Stop gapless');
+    await p.click('#gapless');
+    console.log('Deferred queue retried after two occupied workers and recovered the latest skip');
+  }finally{await ctx.close();bridge.close();}
+}
 
 async function run(){
   const {files,tracks,pcm}=fixtures();
@@ -121,6 +165,7 @@ async function run(){
     await page.waitForFunction(()=>graph.state==='closed');
     console.log('Queue UI, saved replay, duplicate skips, handoff and',rendered,'matching PCM16 stereo frames spanning a join passed');
     await context.close();
+    if(process.argv.length>2)await saturated(browser,process.argv.slice(2));
   }finally{await browser.close();}
 }
 run().catch(e=>{console.error(e.name,String(e.message).slice(0,180));process.exitCode=1;});

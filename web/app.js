@@ -119,7 +119,12 @@ const details=explore({panel,el,button,call,audio,select,items:()=>items,current
 const gapless=installGapless({
   audio,call,audioUrl,panel,button,el,attr,icon,time,now,notify,updateControls,
   state:()=>state,selected:()=>selected,libraryView:()=>view==='library',
-  downloads:progress=>queueDownloads(verifiedDetail,progress),
+  downloads:progress=>queueDownloads(queueDetail,progress,()=>{
+    // A cancelled queue may already be gone. Keep recovery visible even
+    // when the original download can no longer report through its session.
+    void transfers.refreshPending();
+    notify('Could not clear a partial download. Check Incomplete downloads before retrying.');
+  }),
   queue:()=>{
     if(!libraryComplete||view!=='library')return [];
     const ids=state.track?[state.track,...state.queue]:state.queue;
@@ -582,6 +587,27 @@ async function verifiedDetail(t,signal){
       !(deferred?sameVersion(t,record):t.sha256===record.sha256))
     throw Error('Recording changed. Refresh the library and try again.');
   return record;
+}
+// A skipped track can still occupy one of the bridge's two hashing workers.
+// Retry only explicit backpressure. A new choice drops the previous waiter.
+async function queueDetail(item,signal){
+  const deadline=performance.now()+125000;
+  for(let delay=75;;delay=Math.min(600,delay*2)){
+    signal.throwIfAborted();
+    try{return await verifiedDetail(item,signal);}
+    catch(error){
+      if(item.sha256!==''||error.code!=='busy'||performance.now()>=deadline)throw error;
+    }
+    signal.throwIfAborted();
+    await new Promise((resolve,reject)=>{
+      const abort=()=>{clearTimeout(timer);reject(signal.reason);};
+      const timer=setTimeout(()=>{
+        signal.removeEventListener('abort',abort);
+        resolve();
+      },delay);
+      signal.addEventListener('abort',abort,{once:true});
+    });
+  }
 }
 // Hashing is independent of the control pipe. A completed digest is a candidate,
 // never authority to play: only a state read begun afterwards can admit it.

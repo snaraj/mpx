@@ -146,7 +146,7 @@ def integration(work, env):
     subprocess.run([sys.executable, "-IB", "tools/bundle.py"], cwd=ROOT, env=env, check=True)
     subprocess.run(["node", "tests/portable.cjs"], cwd=ROOT, env=env, check=True, timeout=120)
     subprocess.run(["node", "tests/gapless.cjs", "--browser"], cwd=ROOT, env=env, check=True, timeout=120)
-    for test in ("blocks", "rolling", "queue-store", "queue-player"):
+    for test in ("blocks", "rolling", "queue-store"):
         subprocess.run(["node", f"tests/{test}.cjs"], cwd=ROOT, env=env, check=True, timeout=120)
     snapshot(work)
     binary = native(work, env)
@@ -160,6 +160,8 @@ def integration(work, env):
         return [binary,"serve",dst]
     server, folder = new("server"), new("folder", True)
     queue, slow = new("queue"), new("slow", True)
+    subprocess.run(["node", ROOT / "tests/queue-player.cjs", *new("saturated", True)],
+                   cwd=work,env=env,check=True,timeout=90)
     subprocess.run(["node", ROOT / "tests/large.cjs"], cwd=work,env=env,check=True,timeout=150)
     subprocess.run(["node", ROOT / "tests/organize.cjs", *new("organizer")],
                    cwd=work,env=env,check=True,timeout=90)

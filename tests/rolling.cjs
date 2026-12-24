@@ -141,7 +141,7 @@ async function controls(rolling){
   const {clock,nodes,opens}=r;
   clock.play(0);
   await flush();
-  await r.advance(1234/rate);
+  await r.advance(nodes[0].at+1234/rate);
   clock.pause();
   assert.ok(clock.paused&&opens.every(o=>o.signal.aborted));
   assert.equal(r.live().length,0);
@@ -229,7 +229,7 @@ async function underrun(rolling,late){
   assert.equal(r.opens.length,2);
   if(late)r.context.currentTime=12; // The ended event itself is delayed.
   else{
-    await r.advance(half/rate);
+    await r.advance(r.nodes[0].end);
     assert.deepEqual(r.waits,[true]);
     await r.advance(12);
   }
@@ -251,6 +251,44 @@ async function underrun(rolling,late){
   await flush();
   assert.equal(r.ends,1);
   assert.deepEqual(r.errors,[]);
+}
+
+async function lateSetup(rolling){
+  for(const delay of [0.1,-0.001]){
+    const r=rig(rolling,[half,rate]);
+    const {context,clock,nodes}=r;
+    const create=context.createBufferSource;
+    context.createBufferSource=()=>{
+      const node=create();
+      if(nodes.length===1){
+        // No ended event can run while source setup holds the thread.
+        if(delay>0)context.currentTime=nodes[0].end+delay;
+        else{
+          const connect=node.connect;
+          node.connect=target=>{
+            connect.call(node,target);
+            context.currentTime=nodes[0].end+delay;
+          };
+        }
+      }
+      return node;
+    };
+    clock.play(0);
+    await flush();
+    assert.deepEqual(r.errors,[]);
+    assert.equal(nodes.length,3);
+    const [first,late,next]=nodes;
+    assert.ok(first.at>first.started);
+    assert.ok(late.at>=late.started+0.005);
+    assert.equal(late.at,Math.round(late.at*rate)/rate);
+    assert.equal(next.at,late.end);
+    if(delay<0)assert.equal(clock.location().index,0);
+    await r.advance(late.at);
+    assert.equal(clock.location().index,1);
+    assert.equal(clock.location().offset,0);
+    await r.advance(next.end);
+    assert.equal(r.ends,1);
+  }
 }
 
 async function reconnect(rolling){
@@ -307,12 +345,61 @@ async function cancelPreparation(rolling){
   assert.deepEqual(r.waits,[true,false]);
 }
 
+async function preloadFailure(rolling){
+  const error=Error('next track unavailable');
+  for(const action of ['drain','pause','skip','close']){
+    const r=rig(rolling,[6*rate,rate,rate],(entry,index,offset)=>{
+      if(index===1)throw error;
+      return blocks(entry,index,offset);
+    });
+    const {clock,opens,nodes}=r;
+    clock.play(0.125);
+    await flush();
+    assert.equal(opens.length,2);
+    assert.equal(r.live().length,12);
+    assert.deepEqual(r.errors,[]);
+    assert.ok(!clock.paused);
+    const last=nodes.at(-1);
+    if(action==='drain'){
+      await r.advance(last.end-1/rate);
+      assert.deepEqual(r.errors,[]);
+      assert.equal(clock.location().offset,6*rate-1);
+      await r.advance(last.end);
+      last.fire();
+      assert.deepEqual(r.errors,[error]);
+      assert.ok(nodes.every(n=>!n.stopped));
+      assert.ok(clock.paused);
+      assert.equal(r.ends,0);
+    }else{
+      await r.advance(nodes[0].at+0.25);
+      if(action==='skip')clock.skip(7);
+      else if(action==='pause'){
+        clock.pause();
+        assert.equal(clock.location().offset,rate/4);
+        clock.play();
+        assert.equal(opens.at(-1).offset,rate/4);
+        clock.step(2);
+      }else clock.close();
+      assert.ok(last.stopped);
+      last.fire();
+      await flush();
+      await r.advance(last.end+1);
+      assert.deepEqual(r.errors,[]);
+      assert.equal(r.ends,action==='close'?0:1);
+    }
+    assert.ok(opens[0].signal.aborted);
+    assert.deepEqual(r.waits,[]);
+    assert.equal(r.live().length,0);
+  }
+}
+
 async function failures(rolling){
   const error=Error('read failed');
   async function* broken(){yield block(0,half);throw error;}
+  async function* short(){yield block(0,half);}
   for(const read of [
-    broken,
-    async function* (){yield block(0,half);},
+    broken,short,
+    async function* (){throw error;},
     async function* (){yield block(0,rate+1);},
     async function* (){yield {planes:[],frames:half};},
     async function* (){yield block(0,0);}
@@ -320,6 +407,11 @@ async function failures(rolling){
     const r=rig(rolling,[rate],read);
     r.clock.play();
     await flush();
+    if(read===broken||read===short){
+      assert.deepEqual(r.errors,[]);
+      await r.advance(r.nodes[0].end);
+      assert.ok(!r.nodes[0].stopped);
+    }
     assert.equal(r.errors.length,1);
     if(read===broken)assert.equal(r.errors[0],error);
     assert.ok(r.clock.paused&&r.opens[0].signal.aborted);
@@ -345,8 +437,10 @@ async function run(){
   await rapid(rolling);
   await underrun(rolling,false);
   await underrun(rolling,true);
+  await lateSetup(rolling);
   await reconnect(rolling);
   await cancelPreparation(rolling);
+  await preloadFailure(rolling);
   await failures(rolling);
   console.log('Rolling clock passed joins, bounded scheduling, controls, 1000 skips, underruns, reconnect and failures');
 }

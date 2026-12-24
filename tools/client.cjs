@@ -56,7 +56,7 @@ class Bridge {
         return Promise.reject(Error('unavailable'));
       const existing=this.preparing.get(request.track);
       if(existing)return existing.promise;
-      if(this.preparing.size>=2)return Promise.reject(Error('busy'));
+      if(this.preparing.size>=2)return Promise.resolve({ok:false,error:'busy'});
       // Slow file hashing must never stall the control pipe or reset its lease.
       const worker=new Bridge(this.prepareCommand,{prepareCommand:null});
       const promise=worker.exchange(request,this.prepareMs).finally(()=>{
@@ -174,7 +174,7 @@ async function attach(context,hosted,folder=null) {
         const request = JSON.parse(data);
         if(!['search','control','state','detail','artist','lyrics','organize','playlists'].includes(request.op)) return send(400);
         const reply = await bridge.call(request);
-        return send(reply.ok?200:(reply.error==='changed'?409:400),JSON.stringify(reply),{'Content-Type':'application/json'});
+        return send(reply.ok?200:(reply.error==='changed'?409:reply.error==='busy'?429:400),JSON.stringify(reply),{'Content-Type':'application/json'});
       }
       let match = name.match(/^\/art\/([0-9a-f]{64})(\/small)?$/);
       if(match) {

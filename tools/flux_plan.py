@@ -10,7 +10,7 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "deploy/flux/library.yaml.in"
-TEMPLATE_SHA = "71909d9a06e4d699def27d9c113c885c5651184d1dd8e3eac3186f1cf7fa3968"
+TEMPLATE_SHA = "e3a68a5271cadc7948184b5dcc719857120d96bbf7349b2f387b74a80baaac1a"
 
 
 def local_module(name, path):

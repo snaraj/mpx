@@ -137,10 +137,8 @@ function validate(item){
 const conflict=()=>Error('This copy changed in another window. Reopen Offline to check it.');
 // A fresh token takes over the exact source+digest checkpoint. A superseded
 // fetch cannot append, discard or publish under the new owner's token.
-async function claim(item,signal,freshOnly=false){
-  const job={id:copyKey(item),size:item.size,mime:item.mime,title:item.title,
-    token:crypto.randomUUID(),offset:0};
-  await change(['pending','catalog'],signal,(store,then)=>{
+function claim(job,signal,freshOnly){
+  return change(['pending','catalog'],signal,(store,then)=>{
     then(store('catalog').getKey(job.id),saved=>{
       if(saved!==undefined)throw new DOMException('Already saved','ConstraintError');
       const pending=store('pending');
@@ -158,21 +156,25 @@ async function claim(item,signal,freshOnly=false){
       });
     });
   });
-  return job;
 }
-function owned(job,extra,signal,fn,tokenOnly=false){
+function owned(job,extra,signal,fn,abandoning=false){
   return change(['pending',...extra],signal,(store,then)=>{
     then(store('pending').get(job.id),current=>{
-      if(!current||current.token!==job.token||(!tokenOnly&&current.offset!==job.offset))throw conflict();
+      if(!current||current.token!==job.token){
+        // Nothing left to abandon, or another client now owns the checkpoint.
+        if(abandoning)return;
+        throw conflict();
+      }
+      if(!abandoning&&current.offset!==job.offset)throw conflict();
       fn(store);
     });
   });
 }
-function discardCheckpoint(job,tokenOnly){
+function discardCheckpoint(job,abandoning){
   return owned(job,['chunks'],null,store=>{
     store('pending').delete(job.id);
     store('chunks').delete(blocks(job.id));
-  },tokenOnly);
+  },abandoning);
 }
 export function discard(job){
   return discardCheckpoint(job,false);
@@ -247,19 +249,25 @@ export async function save(item,progress=()=>{},signal){
   try{await work;}
   finally{if(saving.get(key)===work)saving.delete(key);}
 }
-async function download(item,progress,signal,queued){
-  const blobs=await supportsBlobs(),job=await claim(item,signal,queued);
-  // A cancelled fetch can stay pending. Clean up immediately, including a
-  // chunk committed just before abort whose completion callback hasn't run.
-  let cleanup;
-  const abandon=()=>cleanup??=discardCheckpoint(job,true).catch(()=>{});
+const warnCleanup=()=>console.warn('Could not discard an incomplete download. Check Offline.');
+async function download(item,progress,signal,queued,cleanupFailed){
+  const blobs=await supportsBlobs();
+  check(signal);
+  const job={id:copyKey(item),size:item.size,mime:item.mime,title:item.title,
+    token:crypto.randomUUID(),offset:0};
+  // Queue cleanup on abort even if the claim just committed and its completion
+  // event is still pending. A reselect can then claim without waiting on fetch.
+  let cleanup,claimed=false;
+  const abandon=()=>cleanup??=discardCheckpoint(job,true).catch(async()=>{
+    try{await cleanupFailed();}catch{warnCleanup();}
+  });
   if(queued)signal.addEventListener('abort',abandon,{once:true});
   try{
+    await claim(job,signal,queued);
+    claimed=true;
     await fill(item,progress,signal,blobs,job,queued);
   }catch(error){
-    // A queued job always started empty. A subsequent explicit Resume owns
-    // a different token and even a late cancellation cannot discard it.
-    if(queued)await abandon();
+    if(queued&&claimed)await abandon();
     throw error;
   }finally{
     if(queued)signal.removeEventListener('abort',abandon);
@@ -388,7 +396,8 @@ async function originalReader(copy,signal,closed){
       // Align larger requests so even a mid-chunk start visits at most
       // four stored chunks per transaction.
       const next=Math.min(end,pos+RANGE-pos%CHUNK);
-      const blob=await audioSlice(id,pos,next,true);
+      // An older client may replace the stored Blob after verification.
+      const blob=single instanceof Blob?single.slice(pos,next):await audioSlice(id,pos,next,true);
       check(closed);
       check(signal);
       if(blob?.size!==next-pos)throw Error('Incomplete offline copy.');
@@ -406,7 +415,7 @@ async function originalReader(copy,signal,closed){
 
 // One instance per playback session. An urgent request promotes a matching
 // warm job. Each caller can abandon its own wait without cancelling its peers.
-export function queueDownloads(resolve,progress=()=>{}){
+export function queueDownloads(resolve,progress=()=>{},cleanupFailed=warnCleanup){
   const session=new AbortController(),jobs=new Map();
   let speculative;
   function key(item){
@@ -418,13 +427,15 @@ export function queueDownloads(resolve,progress=()=>{}){
   }
   async function prepare(job){
     const {item,controller}=job,{signal}=controller;
-    const report=percent=>{
-      if(!signal.aborted&&job.waiters.size)progress(job.requested,percent);
+    const report=(percent,published=false)=>{
+      if(!signal.aborted&&(job.waiters.size||published))
+        progress(job.requested??item,percent,published);
     };
     // Let synchronous changes of selection settle before opening a transaction.
     await Promise.resolve();
     check(signal);
     let copy=await savedCopy(item),pinned=item.sha256||copy?.sha256;
+    const missing=!copy;
     check(signal);
     if(!copy){
       const known=item.sha256&&(item.tags||saving.has(copyKey(item)));
@@ -443,7 +454,7 @@ export function queueDownloads(resolve,progress=()=>{}){
         // Explicit downloads own their cancellation and keep their checkpoints.
         // If one wins a race with our claim, join it or use its published copy.
         try{
-          await (saving.get(id)??download(row,p=>{if(p<100)report(p);},signal,true));
+          await (saving.get(id)??download(row,p=>{if(p<100)report(p);},signal,true,cleanupFailed));
         }catch(error){
           check(signal);
           const other=saving.get(id);
@@ -460,7 +471,7 @@ export function queueDownloads(resolve,progress=()=>{}){
     validate({...copy,id:copy.sourceId});
     const reader=await originalReader(copy,signal,session.signal);
     check(signal);
-    report(100);
+    report(100,missing);
     return {reader,pinned};
   }
   function finish(job,error,result){
@@ -756,5 +767,5 @@ export function offlineControls({button,el,panel,notify,selected,offline,album,d
   }
   update();
   void list();
-  return {batch,update};
+  return {batch,update,refreshPending:list};
 }

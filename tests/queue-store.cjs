@@ -41,6 +41,11 @@ function storage(){
           table().set(encode(key),structuredClone(value));
         }),
         delete:key=>request(()=>{
+          if(tables.failDelete===name){
+            tables.failDelete=null;
+            tx.error=new DOMException('Synthetic deletion detail','UnknownError');
+            return tx.abort();
+          }
           if(key?.includes&&typeof key==='object'){
             for(const [k] of entries(key))table().delete(encode(k));
           }else table().delete(encode(key));
@@ -62,7 +67,14 @@ function storage(){
       for(const name of [names].flat())staged[name]=new Map(tables[name]);
       while(!aborted&&requests.length)requests.shift()();
       if(aborted)return tx.onabort();
-      if(mode==='readwrite')Object.assign(tables,staged);
+      if(mode==='readwrite'){
+        Object.assign(tables,staged);
+        if(tables.pauseAfterCommit){
+          const pause=tables.pauseAfterCommit;
+          tables.pauseAfterCommit=null;
+          return pause(()=>tx.oncomplete());
+        }
+      }
       tx.oncomplete?.();
     });
     return tx;
@@ -121,7 +133,8 @@ async function run(){
     hold={id:row.id,offset,enter,block};
     return {entered,release};
   }
-  const q=loc.queueDownloads(resolve,(item,p)=>events.push([item.id,p]));
+  const failures=[];
+  const q=loc.queueDownloads(resolve,(item,p)=>events.push([item.id,p]),(...args)=>failures.push(args));
   const a=fixture(1,chunk*5+17),b=fixture(2),c=fixture(3),d=fixture(4);
   const abort={name:'AbortError'};
   const ctl=new AbortController(),other=new AbortController();
@@ -218,8 +231,16 @@ async function run(){
   q.warm(d);
   await late.entered;
   const promoted=q.get(d);
-  await loc.save(d);
+  const takeover=stall(d,chunk);
+  const resumed=loc.save(d);
+  await takeover.entered;
+  const owned=await loc.pendingItems();
   late.release();
+  await tick();
+  assert.deepEqual(await loc.pendingItems(),owned);
+  assert.deepEqual(failures,[],'a new owner is not a cleanup failure');
+  takeover.release();
+  await resumed;
   await promoted;
   assert.equal((await loc.savedItems()).length,3);
   assert.deepEqual(await loc.pendingItems(),prior);
@@ -237,16 +258,37 @@ async function run(){
   assert.deepEqual([resolved.length,requests.length],before);
   console.log('Completed prefetch reused without resolution or transfer');
 
+  // Abort after the claim commits, before its completion event reaches the caller.
+  const retry=fixture(8,80),seek=new AbortController();
+  const committed=new Promise(r=>{tables.pauseAfterCommit=r;});
+  const stale=q.get(retry,seek.signal);
+  const complete=await committed;
+  seek.abort();
+  const reselected=q.get(retry);
+  setImmediate(complete);
+  await assert.rejects(stale,abort);
+  const replay=await reselected;
+  await tick();
+  assert.deepEqual(await replay(0,retry.size),files.get(retry.id).bytes);
+  assert.deepEqual(await loc.pendingItems(),prior);
+  assert.deepEqual(failures,[]);
+  console.log('Immediate reselection during claim completion passed');
+
   const legacy=fixture(5);
   const store=(table,k,v)=>tables[table].set(JSON.stringify(k),v);
   const old={...legacy,sourceId:legacy.id,id:key(legacy)};
   store('catalog',old.id,old);
   store('audio',old.id,new Blob([files.get(legacy.id).bytes],{type:legacy.mime}));
+  const bareRead=await q.get(legacy);
   await loc.rename(old,'Legacy edit');
   const legacyRead=await q.get(legacy);
   assert.deepEqual(await legacyRead(0,40),files.get(legacy.id).bytes.slice(0,40));
   assert.match(await (await loc.localAudio(old.id)).slice(0,48).text(),/Legacy edit/);
   store('audio',old.id,new Blob([new Uint8Array(legacy.size)]));
+  for(const pinned of [bareRead,legacyRead]){
+    assert.deepEqual(await pinned(0,40),files.get(legacy.id).bytes.slice(0,40));
+    assert.deepEqual(await pinned(chunk,legacy.size),files.get(legacy.id).bytes.slice(chunk));
+  }
   await assert.rejects(q.get(legacy),/Original bytes unavailable/);
   const closingTrack=fixture(6),inFlight=stall(closingTrack);
   const work=q.get(closingTrack);
@@ -258,8 +300,40 @@ async function run(){
   await tick();
   await assert.rejects(q.get(a),abort);
   await assert.rejects(read(0,4),abort);
+  await assert.rejects(bareRead(0,4),abort);
   assert.deepEqual(await loc.pendingItems(),prior);
+  assert.deepEqual(failures,[]);
   console.log('Legacy validation and close passed');
+
+  // A failed discard must surface separately from the original download error.
+  const broken=fixture(9);
+  const closingQueue=loc.queueDownloads(resolve,undefined,(...args)=>failures.push(args));
+  tables.failDelete='pending';
+  corrupt=true;
+  await assert.rejects(closingQueue.get(broken),/File changed/);
+  corrupt=false;
+  assert.deepEqual(failures,[[]]);
+  await loc.discard((await loc.pendingItems()).find(job=>job.id===key(broken)));
+
+  // A failed chunk deletion rolls back the pending deletion too. Report it
+  // once, without storage details, even if the fetch outlives the session.
+  const blocked=stall(broken,chunk);
+  const pending=closingQueue.get(broken);
+  await blocked.entered;
+  tables.failDelete='chunks';
+  closingQueue.close();
+  await assert.rejects(pending,abort);
+  await tick();
+  assert.deepEqual(failures,[[],[]]);
+  const partial=(await loc.pendingItems()).find(job=>job.id===key(broken));
+  assert.equal(partial.offset,chunk);
+  assert.ok(tables.chunks.has(JSON.stringify([partial.id,0])));
+  blocked.release();
+  await tick();
+  assert.deepEqual(failures,[[],[]]);
+  await loc.discard(partial);
+  assert.deepEqual(await loc.pendingItems(),prior);
+  console.log('Cleanup failures before and after close reported once each without details');
 }
 const timeout=setTimeout(()=>{console.error('Queue test timed out');process.exit(1);},10000);
 run().catch(e=>{console.error(e.name,e.message,e.stack.split('\n').find(s=>s.includes('queue-store.cjs')));process.exitCode=1;})

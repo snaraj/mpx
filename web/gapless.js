@@ -546,7 +546,16 @@ export function installGapless(api){
   function act(action){
     if(!session)return;
     if(!session.clock)return revoke();
-    try{action(session.clock);paint();updateControls();}
+    try{
+      const s=session;
+      action(s.clock);
+      if(s.clock?.paused){
+        s.downloads?.warm(null);
+        s.progress='';
+      }
+      paint();
+      updateControls();
+    }
     catch{revoke('Gapless playback interrupted.');}
   }
   async function start(tracks,download=false){
@@ -593,13 +602,14 @@ export function installGapless(api){
             'Storage full. Remove an offline copy and retry.':
             'Could not prepare the recording. Check Offline downloads and refresh the library.');
         };
-        s.downloads=api.downloads((item,percent)=>{
+        s.downloads=api.downloads((item,percent,published)=>{
           if(session!==s)return;
           s.progress=percent<100?'Saving '+item.title+' · '+percent+'%':'';
-          if(percent===100)void api.copiesChanged();
+          if(published)void api.copiesChanged();
         });
         async function* open(entry,index,offset,active){
           active.throwIfAborted();
+          s.progress='';
           const read=await s.downloads.get(entry.item,active);
           active.throwIfAborted();
           const next=program.entries[index+1]?.item;
@@ -703,7 +713,7 @@ export function installGapless(api){
 // through frames already scheduled. Only an underrun needs a new anchor.
 export function rolling(context,layout,target,ended,open,failed,buffering){
   const {rate,channels,frames,entries}=layout;
-  const limit=6*rate;
+  const limit=6*rate,headroom=0.005;
   // Align the very first start too. A 25 ms delay lands on a half sample
   // at 44.1 kHz and fractional starts can round differently at each join.
   const anchor=()=>Math.ceil((context.currentTime+0.025)*rate)/rate;
@@ -711,9 +721,11 @@ export function rolling(context,layout,target,ended,open,failed,buffering){
 
   function position(){
     if(!run)return base;
-    const {origin,when,tail,waiting}=run;
-    if(waiting)return Math.min(frames-1,tail);
-    const elapsed=Math.max(0,Math.round((context.currentTime-when)*rate));
+    if(run.waiting)return Math.min(frames-1,run.tail);
+    const now=context.currentTime;
+    // A tight deadline can leave the previous block playing for a few ms.
+    const {origin,when,tail}=run.previous&&now<run.when?run.previous:run;
+    const elapsed=Math.max(0,Math.round((now-when)*rate));
     return Math.min(frames-1,tail,origin+elapsed);
   }
   function location(){
@@ -747,7 +759,11 @@ export function rolling(context,layout,target,ended,open,failed,buffering){
     // A temporarily empty queue is not EOF. Require both the decoder's
     // successful return and the last source's natural completion.
     if(run!==r||r.nodes.size)return;
-    if(r.done){
+    if(r.failure){
+      closed=true;
+      pause();
+      failed(r.failure.error);
+    }else if(r.done){
       run=null;
       closed=true;
       ended();
@@ -756,16 +772,6 @@ export function rolling(context,layout,target,ended,open,failed,buffering){
   function schedule(r,{planes,frames:count}){
     const buffer=context.createBuffer(channels,count,rate);
     for(let c=0;c<channels;c++)buffer.getChannelData(c).set(planes[c].subarray(0,count));
-    // Compute every start from integer frame distances, never by adding
-    // durations. The clock may have outrun even the delivery of onended.
-    let at=r.when+(r.tail-r.origin)/rate;
-    const now=context.currentTime;
-    if(r.tail!==r.origin&&at<=now)waiting(r,true);
-    if(run!==r)return;
-    if(r.waiting||at<now){
-      r.origin=r.tail;
-      at=r.when=anchor();
-    }
     const node=context.createBufferSource();
     node.buffer=buffer;
     node.onended=()=>{
@@ -777,8 +783,21 @@ export function rolling(context,layout,target,ended,open,failed,buffering){
     };
 
     node.connect(target);
-    try{node.start(at,0);}
-    catch(error){node.disconnect();throw error;}
+    try{
+      if(run!==r){node.disconnect();return;}
+      // Setup can consume the remaining lead. A late start plays immediately,
+      // so move the whole following timeline together before submitting it.
+      let at=r.when+(r.tail-r.origin)/rate;
+      const now=context.currentTime;
+      if(r.waiting||at<now+headroom){
+        if(r.tail!==r.origin)waiting(r,true);
+        if(run!==r){node.disconnect();return;}
+        r.previous=at>now?{origin:r.origin,when:r.when,tail:r.tail}:null;
+        r.origin=r.tail;
+        at=r.when=anchor();
+      }
+      node.start(at,0);
+    }catch(error){node.disconnect();throw error;}
     r.nodes.add(node);
     r.queued+=count;
     r.tail+=count;
@@ -815,12 +834,12 @@ export function rolling(context,layout,target,ended,open,failed,buffering){
   function play(at=anchor()){
     if(closed||run)return;
     const r=run={abort:new AbortController(),nodes:new Set(),queued:0,wake:null,
-      origin:base,tail:base,when:at,waiting:false,done:false};
+      origin:base,tail:base,when:at,previous:null,waiting:false,done:false,failure:null};
     fill(r).catch(error=>{
       if(run!==r)return;
-      closed=true;
-      pause();
-      failed(error);
+      // Let verified sources drain. Pause or skip discards this run's error.
+      r.failure={error};
+      finish(r);
     });
   }
   function jump(frame){
