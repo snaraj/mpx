@@ -194,11 +194,12 @@ class PrivateDaemon(unittest.TestCase):
                 self.fail('Daemon did not become ready')
             time.sleep(0.02)
 
-    def start(self, interval=60):
+    def start(self, interval=60, *, probe=True):
         self.process = subprocess.Popen([*self.command, 'start', str(interval)], stdin=subprocess.DEVNULL,
                                         **self.options)
         self.addCleanup(self.stop, self.process)
-        self.ready()
+        if probe:
+            self.ready()
 
     def client(self):
         peer = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
@@ -522,8 +523,21 @@ class PrivateDaemon(unittest.TestCase):
         self.assertEqual(json.loads(source.readline()), control)
 
     def test_bounded_connections_and_frames_recover(self):
-        self.start()
-        clients = [self.client() for _ in range(runtime.MAX_CLIENTS)]
+        # A successful health check can still occupy a worker until it sees EOF.
+        # Use the first sustained client for readiness so no probe competes for
+        # the last slot. Never retry an accepted connection or a failed frame.
+        self.start(probe=False)
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                first = self.enterContext(runtime._client(self.root, 2))
+                break
+            except (FileNotFoundError, ConnectionRefusedError):
+                if self.process.poll() is not None or time.monotonic() >= deadline:
+                    self.fail('Daemon did not accept the first client')
+                time.sleep(0.01)
+        clients = [(first, self.enterContext(first.makefile('rb')))]
+        clients.extend(self.client() for _ in range(runtime.MAX_CLIENTS - 1))
         for peer, source in clients:
             peer.sendall(b'{"op":"search"}\n' * 8)
         for peer, source in clients:
