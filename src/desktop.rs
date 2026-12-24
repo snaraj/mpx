@@ -795,6 +795,9 @@ impl DesktopReply for V {
         Ok(data)
     }
 }
+pub(crate) fn local_media() -> Result<PathBuf> {
+    LOCAL.get().ok_or(IO)?.source()
+}
 pub fn desktop_rescan() -> Result<()> {
     let media = LOCAL.get().ok_or(IO)?.source()?;
     scan(DIR.get().ok_or(IO)?, &media, true).map(drop)

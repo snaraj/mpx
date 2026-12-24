@@ -43,6 +43,7 @@ impl Source {
 #[derive(Debug)]
 pub(super) enum Command {
     Api(Value),
+    Intake(Value),
     Rescan,
 }
 
@@ -50,6 +51,14 @@ impl Command {
     pub fn parse(source: Source, body: &str) -> Result<Self> {
         if body == "/rescan" && source == Source::Folder {
             return Ok(Self::Rescan);
+        }
+        if let Some(data) = body.strip_prefix("/intake\n") {
+            if data.len() > MAX_BODY { return Err("invalid"); }
+            let value = json::parse(data)?;
+            return match value.get("action").and_then(Value::as_str) {
+                Some("begin" | "chunk" | "inspect" | "cancel" | "commit") => Ok(Self::Intake(value)),
+                _ => Err("invalid"),
+            };
         }
         let payload = body.strip_prefix("/api\n").ok_or("invalid")?;
         if payload.len() > MAX_BODY {
@@ -67,7 +76,7 @@ impl Command {
 
     pub fn slow(&self) -> bool {
         match self {
-            Self::Rescan => true,
+            Self::Rescan | Self::Intake(_) => true,
             Self::Api(req) => {
                 req.get("op").and_then(Value::as_str) == Some("detail")
                     && req.get("prepare").and_then(Value::as_bool) == Some(true)

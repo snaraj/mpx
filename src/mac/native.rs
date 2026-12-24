@@ -157,7 +157,30 @@ unsafe extern "C" fn message(delegate: Id, _: Id, _: Id, message: Id, block: Id)
                 (None, body.as_str())
             };
             match Command::parse(source, payload) {
-                Ok(cmd) => tasks::command(view, source, cmd, block, tag),
+                Ok(cmd) => {
+                    if let Command::Intake(req) = &cmd {
+                        if req.get("action").and_then(crate::json::Value::as_str) == Some("commit") {
+                            // Do not let page code alone authorize a permanent copy.
+                            let alert = msg!(Id,class(c"NSAlert"),c"new");
+                            let question = if source == Source::Hosted {
+                                "Add this recording to the server library?"
+                            } else {
+                                "Add this recording to your local music folder?"
+                            };
+                            msg!((),alert,c"setMessageText:",Id=>string(question));
+                            msg!((),alert,c"setInformativeText:",Id=>string("MPX will save a new copy with the reviewed tags. Your original file will stay unchanged."));
+                            msg!(Id,alert,c"addButtonWithTitle:",Id=>string("Cancel"));
+                            msg!(Id,alert,c"addButtonWithTitle:",Id=>string("Add music"));
+                            let accepted = msg!(isize,alert,c"runModal") == 1001;
+                            objc_release(alert);
+                            if !accepted || live_frame(view, msg!(Id, message, c"frameInfo")) != Some((source,both)) {
+                                reply(block, Some(r#"{"ok":false,"error":"cancelled"}"#));
+                                return;
+                            }
+                        }
+                    }
+                    tasks::command(view, source, cmd, block, tag)
+                },
                 Err(_) => reply(block, None),
             }
             return;
@@ -179,26 +202,33 @@ unsafe extern "C" fn navigate(_: Id, _: Id, view: Id, action: Id, decision: Id) 
 
 // A native, user-confirmed, single text-file selection for local lyric
 // imports. There is no script message for opening or reading a path.
-unsafe extern "C" fn open_panel(_: Id, _: Id, view: Id, _: Id, frame: Id, block: Id) {
+unsafe extern "C" fn open_panel(_: Id, _: Id, view: Id, params: Id, frame: Id, block: Id) {
     if live_frame(view, frame).is_none() {
         selected(block, NIL);
         return;
     }
     let panel = msg!(Id, class(c"NSOpenPanel"), c"openPanel");
-    let extensions = [string("lrc"), string("txt")];
+    // Only the audio picker requests multiple files. The lyric picker
+    // remains single-selection with its original extension restrictions.
+    let audio = msg!(Bool, params, c"allowsMultipleSelection") == YES;
+    let names: &[&str] = if audio { &super::intake::EXTENSIONS } else { &["lrc","txt"] };
+    let extensions: Vec<Id> = names.iter().map(|name| string(name)).collect();
     let types = msg!(Id,class(c"NSArray"),c"arrayWithObjects:count:",*const Id=>extensions.as_ptr(),usize=>extensions.len());
     msg!((),panel,c"setAllowedFileTypes:",Id=>types);
     msg!((),panel,c"setAllowsOtherFileTypes:",Bool=>NO);
     msg!((),panel,c"setCanChooseDirectories:",Bool=>NO);
-    msg!((),panel,c"setAllowsMultipleSelection:",Bool=>NO);
+    msg!((),panel,c"setAllowsMultipleSelection:",Bool=>if audio { YES } else { NO });
     let mut urls = NIL;
     if msg!(isize, panel, c"runModal") == 1 && player(view).is_some() {
         let choices = msg!(Id, panel, c"URLs");
-        let url = msg!(Id, choices, c"firstObject");
-        if msg!(usize, choices, c"count") == 1
-            && msg!(Bool, url, c"isFileURL") == YES
-            && text(msg!(Id, url, c"pathExtension"), 3)
-                .is_some_and(|s| s.eq_ignore_ascii_case("lrc") || s.eq_ignore_ascii_case("txt"))
+        let count = msg!(usize, choices, c"count");
+        if count > 0 && count <= (if audio { 128 } else { 1 })
+            && (0..count).all(|i| {
+                let url = msg!(Id,choices,c"objectAtIndex:",usize=>i);
+                msg!(Bool, url, c"isFileURL") == YES
+                    && text(msg!(Id, url, c"pathExtension"), 5)
+                        .is_some_and(|s| names.iter().any(|name|s.eq_ignore_ascii_case(name)))
+            })
         {
             urls = choices;
         }
@@ -589,11 +619,9 @@ pub(super) fn run(folder: bool, hosted: bool) -> Result<()> {
             msg!(Bool,app,c"setActivationPolicy:",isize=>0);
             msg!((),app,c"setDelegate:",Id=>delegate);
             menu(app);
-            open_window(if folder {
-                Source::Folder
-            } else {
-                Source::Hosted
-            })?;
+            // A configured server is authoritative even if a local
+            // fallback remains available for older offline collections.
+            open_window(if hosted { Source::Hosted } else { Source::Folder })?;
             msg!((), app, c"run");
             msg!((), timer, c"invalidate");
             Ok(())

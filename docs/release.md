@@ -7,7 +7,7 @@ The preview is a testable subset of MPX. Attaching files to a release, verifying
 Use a clean, locally reviewed revision and the prerequisites in [CI](ci.md). Configure the private delivery environment there. Set `MPX_HEAD` to the full signed source revision and `MPX_BASE` to its reviewed base. Run the following in the repository root.
 
 ```sh
-unset MPX_NATIVE_INDEX MPX_NATIVE_TRANSPORT MPX_NATIVE_NOTES
+unset MPX_NATIVE_INDEX MPX_NATIVE_TRANSPORT MPX_NATIVE_NOTES MPX_NATIVE_IMPORT
 make candidate ALPHA_NUMBER=1
 ```
 

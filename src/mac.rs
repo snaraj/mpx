@@ -22,3 +22,10 @@ pub fn run(has_folder: bool, has_host: bool) -> crate::Result<()> {
     #[cfg(not(target_os = "macos"))]
     Err("unavailable")
 }
+
+#[cfg(target_os = "macos")]
+mod intake;
+#[cfg(target_os = "macos")]
+mod publish;
+#[cfg(target_os = "macos")]
+mod tags;

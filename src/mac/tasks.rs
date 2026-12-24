@@ -116,7 +116,7 @@ impl Artwork {
 impl Work {
     fn queue(&self) -> Queue {
         match self {
-            Work::Command(Command::Rescan) => Queue::Rescan,
+            Work::Command(Command::Rescan | Command::Intake(_)) => Queue::Rescan,
             Work::Command(cmd) if cmd.slow() => Queue::Prepare,
             Work::Command(Command::Api(req))
                 if matches!(
@@ -150,9 +150,6 @@ pub(super) fn start_workers(source: Source) -> Result<()> {
         (Queue::Stream, 6),
         (Queue::Download, 2),
     ] {
-        if source == Source::Hosted && queue == Queue::Rescan {
-            continue;
-        }
         let (tx, rx) = mpsc::sync_channel::<Job>(limit);
         std::thread::Builder::new()
             .spawn(move || {
@@ -493,6 +490,8 @@ impl Job {
                     if req.get("op").and_then(crate::json::Value::as_str)==Some("organize") && req.get("edit").is_some());
                 let value = match cmd {
                     Command::Api(req) => request(&req),
+                    Command::Intake(req) => self.request.check().and_then(|()|
+                        super::intake::handle(self.source, &req)) ,
                     Command::Rescan => self
                         .request
                         .check()

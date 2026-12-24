@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BUNDLE = "local.mpx.collection"
 MAC_FILES = {"Contents/Info.plist", "Contents/Resources/Mark.icns",
              "Contents/MacOS/MPX", "Contents/_CodeSignature/CodeResources"}
-CONFIG = ("MPX_NATIVE_INDEX", "MPX_NATIVE_TRANSPORT", "MPX_NATIVE_NOTES")
+CONFIG = ("MPX_NATIVE_INDEX", "MPX_NATIVE_TRANSPORT", "MPX_NATIVE_NOTES", "MPX_NATIVE_IMPORT")
 
 
 def require(ok, msg):

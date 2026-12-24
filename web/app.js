@@ -287,7 +287,7 @@ function connected(value) {
   if (value&&!online) $('notice').hidden=true;
   online=value;
   $('connection').classList.toggle('online',value);
-  $('connection').querySelector('b').textContent=value?'Connected':'Offline';
+  $('connection').querySelector('b').textContent=value?($('connection').dataset.library||'Connected'):'Offline';
 }
 async function call(op,data={},signal) {
   const response=await fetch('/api',{method:'POST',body:JSON.stringify({op,...data}),signal});
