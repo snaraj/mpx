@@ -43,7 +43,11 @@ async function call(op,data={}) {
   const response=await fetch('/api',{method:'POST',body:JSON.stringify({op,...data})});
   if(response.status===503) throw Error('Server unavailable');
   const message=await response.json();
-  if(!message.ok) throw Error(message.error==='changed'?'Playback changed on another device. Try again.':'Request unavailable');
+  if(!message.ok){
+    const error=Error(message.error==='changed'?'Playback changed on another device. Try again.':'Request unavailable');
+    error.code=message.error;
+    throw error;
+  }
   return message.result;
 }
 async function cover(node,item) {
@@ -372,6 +376,7 @@ async function apply(nextState,force=false){
 }
 async function command(action,params={}) {
   if(changing)return false;
+  const advancing=pendingEnd&&['select','next'].includes(action)?pendingEnd:null;
   changing=true;
   let result;
   try{
@@ -379,7 +384,16 @@ async function command(action,params={}) {
   }catch(e){
     // A conflict or a lost reply is ambiguous. Only a later state poll may
     // retry an end, using the latest queue and the same owner/occurrence.
-    if(!pendingEnd)notify(e.message);
+    if(advancing&&advancing===pendingEnd&&sameTurn(advancing,state)&&ownsTurn()&&
+       ['missing','invalid','range'].includes(e.code)){
+      // A rescan may have removed the next implicit track. The rejection is
+      // definitive. Pause this occurrence on the next poll unless it changed.
+      pendingEnd=null;
+      pendingPause=state;
+      audio.pause();
+      updateControls();
+      notify('Next recording unavailable. Refresh the collection or choose another song.');
+    }else if(!pendingEnd)notify(e.message);
     return false;
   }
   finally{changing=false;}

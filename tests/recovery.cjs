@@ -295,8 +295,33 @@ async function queueRaces(page,bridge){
   }
 
   await command(page,'enqueue',addB);
-  const cold=await command(page,'next','#next');
+  let cold=await command(page,'next','#next');
   assert.equal(cold.track,b,'cold Next ignored the queue');
+  await page.waitForFunction(audioPlaying);
+  const first=await command(page,'select','#tracks .track:first-child button:first-child');
+  await page.waitForFunction(audioPlaying);
+  const beforeMissing=await attempts();
+  let missingAttempts=0;
+  // Simulate a rescan removing the next implicit recording. Exercise the
+  // server's real missing-copy rejection without deleting fixture files.
+  bridge.call=async req=>{
+    if(req.op==='control'&&req.action==='select'&&req.track===b){
+      missingAttempts++;
+      return call({...req,track:'f'.repeat(32)});
+    }
+    return call(req);
+  };
+  try{
+    await finish();
+    const stopped=await settled(first.rev+1);
+    assert.equal(stopped.track,a);
+    assert.equal(stopped.playing,false);
+    assert.equal(stopped.occurrence,first.occurrence);
+    assert.equal(missingAttempts,1);
+    assert.equal(await attempts(),beforeMissing);
+    await page.getByText(/Next recording unavailable/).waitFor();
+  }finally{bridge.call=original;}
+  cold=await command(page,'select','#tracks .track:nth-child(2) button:first-child');
   await page.waitForFunction(audioPlaying);
   const started=await attempts();
   await hold('enqueue',()=>page.click(addB),finish);
