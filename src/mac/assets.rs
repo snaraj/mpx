@@ -108,7 +108,7 @@ const BRIDGE: &str = r#"
         const text = await request(path === '/api' ? '/api\n' + options.body : path,options.signal);
         const error = text.startsWith('{"error":') && JSON.parse(text).error;
         if (path === '/rescan' && !error) return new Response(null,{status:204});
-        const status = !error ? 200 : error === 'changed' ? 409 : error === 'unavailable' ? 503 : 400;
+        const status = !error ? 200 : error === 'changed' ? 409 : error === 'busy' ? 429 : error === 'unavailable' ? 503 : 400;
         return new Response(text,{status,headers:{'Content-Type':'application/json'}});
       } catch(e) {
         if(options.signal?.aborted)throw e;
