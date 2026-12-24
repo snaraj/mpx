@@ -32,7 +32,7 @@ in the background.
 
 **L** opens the current recording's lyrics. MPX reads supported embedded text
 and matching UTF-8 LRC files. Import a UTF-8 LRC or TXT file to supply or
-override lyrics locally. Clearing the import restores the underlying text.
+override lyrics locally. Clearing the import restores the underlying text. Imports apply to a specific recording version. An earlier saved copy keeps its own text when the file is replaced.
 Timed lines follow local playback. Ordinary text has no inferred timestamps.
 
 Use **Add to playlist** on a recording or the track menu. In **Playlists**,
@@ -60,6 +60,12 @@ before building. Point the build at the private database, never the media tree.
 python3 -B -m mpx --db .local/folder.sqlite scan --defer-hash "$MUSIC_FOLDER"
 export MPX_FOLDER_INDEX="$PWD/.local/folder.sqlite"
 ```
+
+The build checks the existing database, its media root, and any existing queue
+before signing the selection. Keep the database outside the music tree in
+a private directory you own. If a drive remount changes its identity, confirm
+the correct source and build a new index and app. Preserve the previous index
+and profile until you have checked the replacement.
 
 Run `make macos`. It creates a new private staging directory, compiles the
 launcher and icon, assembles the local assets, signs the bundle ad hoc and

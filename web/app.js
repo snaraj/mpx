@@ -19,7 +19,12 @@ const albumTracks=(t,offline)=> (offline?saved:library).filter(x=>x.release===t.
 let state={rev:-1,queue:[]},recoverLibrary=false,isLocal=false,busy=false,timer,serial=0,loading=0,changing=false;
 // Commands use the newest observed revision. Only a completed transition can
 // suppress another poll of that revision (detail may be temporarily unavailable).
-let appliedRev=-1,loadedOccurrence,pendingPause=null;
+let appliedRev=-1,loadedOccurrence,pendingPause=null,pendingEnd=null,preparing=null;
+const preparations=new Map();
+const sameTurn=(a,b)=>a.owner===b.owner&&a.occurrence===b.occurrence&&a.track===b.track;
+const ownsTurn=()=>!isLocal&&state.owner===id&&state.playing&&!pendingPause;
+const loadedTurn=()=>current?.id===state.track&&loadedOccurrence===state.occurrence;
+const awaitingStart=()=>ownsTurn()&&(!loadedTurn()||!!preparing||!!pendingEnd);
 const remote=()=>state.owner&&state.owner!==id&&!isLocal;
 const collection=lists({panel,button,el,notify,command,track,remote,getState:()=>state,getItems:()=>items,
   lyrics:t=>details.lyrics(t),artist:t=>details.artist(t)});
@@ -79,8 +84,8 @@ function trackRow(track,list=false) {
   return row;
 }
 function updateControls(){
-  const active=current&&current.id===selected?.id&&isLocal===(view==='saved');
-  const playing=remote()?state.playing:!audio.paused;
+  const active=(isLocal?current?.id:state.track)===selected?.id&&isLocal===(view==='saved');
+  const playing=remote()?state.playing:!audio.paused||awaitingStart();
   const play=active&&playing;
   icon($('play'),play?'pause':'play');
   $('play').querySelector('span').textContent=play?'Pause':'Play';
@@ -281,14 +286,36 @@ function sameVersion(t,record){
 // Prepare only at the point of use. Never accept an unpinned replacement.
 async function verifiedDetail(t){
   const deferred=t.sha256==='';
-  const record=await call('detail',deferred?{track:t.id,prepare:true}:{track:t.id});
+  const key=JSON.stringify([t.id,t.version]);
+  if(deferred&&!preparations.has(key)){
+    const request=call('detail',{track:t.id,prepare:true}).finally(()=>preparations.delete(key));
+    preparations.set(key,request);
+  }
+  const record=await (deferred?preparations.get(key):call('detail',{track:t.id}));
   if(record.id!==t.id||typeof record.sha256!=='string'||!record.sha256||
       !(deferred?sameVersion(t,record):t.sha256===record.sha256))
     throw Error('Recording changed. Refresh the library and try again.');
   return record;
 }
+// Hashing is independent of the control pipe. A completed digest is a candidate,
+// never authority to play: only a state read begun afterwards can admit it.
+async function preparePlayback(t){
+  const job=preparing={turn:state};
+  try{
+    job.record=await verifiedDetail(t);
+  }catch(e){
+    if(preparing!==job)return;
+    // Latch the failure until the server acknowledges pause. Play retries
+    // explicitly, rather than rehashing on each poll or queue edit.
+    pendingPause=state;
+    notify(e.message+' Press Play to retry.');
+    updateControls();
+  }
+  if(preparing===job)void sync();
+}
 async function load(t,local) {
   const tick=++loading;
+  if(local){pendingEnd=null;preparing=null;}
   audio.pause();
   if(audio.src.startsWith('blob:'))URL.revokeObjectURL(audio.src);
   const blob=local?await localAudio(t.id):null;
@@ -303,30 +330,41 @@ async function load(t,local) {
 async function play(){
   try{await audio.play();}catch(e){if(e.name!=='AbortError')notify('Press Play here to enable audio, or check codec support.');}
 }
+function rememberEnd(){
+  // The media can already be ended when a control reply arrives, even before
+  // the browser delivers the ended event. Do not restart it on a queue edit.
+  if(audio.ended&&ownsTurn()&&loadedTurn())pendingEnd??=state;
+}
+function settle(){
+  if(changing||!online)return;
+  if(pendingPause)void command('pause');
+  else if(pendingEnd&&ownsTurn()&&sameTurn(pendingEnd,state))void adjacent(1,true);
+}
 async function apply(nextState,force=false){
   if(nextState.rev<state.rev||(nextState.rev===appliedRev&&!force))return;
+  rememberEnd();
   state=nextState;
-  if(pendingPause&&(!state.playing||state.owner!==id||
-      state.track!==pendingPause.track||state.occurrence!==pendingPause.occurrence))pendingPause=null;
+  if(pendingPause&&(!state.playing||!sameTurn(pendingPause,state)))pendingPause=null;
+  if(pendingEnd&&(!ownsTurn()||!sameTurn(pendingEnd,state)))pendingEnd=null;
+  if(preparing&&(!ownsTurn()||!sameTurn(preparing.turn,state)))preparing=null;
   if(isLocal&&!force)return;
-  const replace=force||isLocal||current?.id!==state.track||loadedOccurrence!==state.occurrence||
-    (state.owner===id&&state.playing&&!current?.sha256);
-  if(replace||state.owner!==id||!state.playing||pendingPause)audio.pause();
+  const replace=force||isLocal||!loadedTurn();
+  if(replace||!ownsTurn()||pendingEnd)audio.pause();
   updateControls();
   if(state.track&&replace){
     const tick=loading;
-    let t=await track(state.track);
-    if(state!==nextState||tick!==loading)return;
-    if(t.sha256===''&&state.owner===id&&state.playing)t=await verifiedDetail(t);
+    const t=await track(state.track);
     if(state!==nextState||tick!==loading)return;
     await load(t,false);
     if(state!==nextState||isLocal)return;
     loadedOccurrence=state.occurrence;
   }
-  if(state.track&&state.owner===id&&state.playing&&!pendingPause){
+  if(state.track&&ownsTurn()&&!pendingEnd){
     // play() can wait indefinitely for media. Keep controls and polls live so
     // a newer pause or handoff can cancel the pending start via audio.pause().
-    if(audio.paused)void play();
+    if(current.sha256===''){
+      if(!preparing)void preparePlayback(current);
+    }else if(audio.paused)void play();
   }else audio.pause();
   if(state!==nextState)return;
   appliedRev=state.rev;
@@ -335,12 +373,20 @@ async function apply(nextState,force=false){
 async function command(action,params={}) {
   if(changing)return false;
   changing=true;
+  let result;
   try{
-    const result=await call('control',{action,client:id,rev:state.rev,...params});
-    await apply(result,action==='select'||action==='take'||action==='sequence');
-    return true;
-  }catch(e){notify(e.message);return false;}
+    result=await call('control',{action,client:id,rev:state.rev,...params});
+  }catch(e){
+    // A conflict or a lost reply is ambiguous. Only a later state poll may
+    // retry an end, using the latest queue and the same owner/occurrence.
+    if(!pendingEnd)notify(e.message);
+    return false;
+  }
   finally{changing=false;}
+  void apply(result,action==='select'||action==='take'||action==='sequence')
+    .catch(e=>notify(e.message));
+  settle();
+  return true;
 }
 async function start(t,local=view==='saved') {
   if(!t)return;
@@ -352,13 +398,16 @@ async function start(t,local=view==='saved') {
 }
 async function toggle(){
   if(remote()&&!online)return notify('Reconnect to control the other player.');
-  if(!current)return start(selected);
+  if(!current&&!state.track)return start(selected);
   if(isLocal){
     if(audio.paused)await play();else audio.pause();
-  }else if(state.owner===id&&!audio.paused){
+  }else if(state.owner===id&&(!audio.paused||awaitingStart())){
     // Stop buffered sound even if the network fails before the next poll.
     pendingPause=state;
+    pendingEnd=null;
+    preparing=null;
     audio.pause();
+    updateControls();
     if(online)await command('pause');
   }else if(!online)notify('Reconnect to resume streaming.');
   else if(!pendingPause)await command(remote()&&state.playing?'pause':'play');
@@ -378,11 +427,12 @@ function albumSequence(){
   return shuffled.map(key=>byId.get(key)).filter(Boolean);
 }
 function adjacent(step,ended=false){
+  if(step===1&&!isLocal&&state.queue.length&&!(ended&&repeat==='one'))return command('next');
   if(!current)return start(selected);
   if(ended&&repeat==='one')return start(current,isLocal);
   // Explicit queue edits take priority over implicit album order. Never seed
   // the shared queue with album tracks or replace another controller's edits.
-  if(step===1&&!isLocal&&(state.queue.length||state.playlist))return command('next');
+  if(step===1&&!isLocal&&state.playlist)return command('next');
   const sequence=albumSequence(),pos=sequence.findIndex(t=>t.id===current.id);
   let t=pos<0?null:sequence[pos+step];
   if(!t&&repeat==='album'&&!remote())t=step===1?sequence[0]:sequence.at(-1);
@@ -400,14 +450,18 @@ function adjacent(step,ended=false){
   return start(t,isLocal);
 }
 async function sync(){
-  if(changing)return;
+  const ready=preparing?.record?preparing:null;
   try{
     const fresh=await call('state',{client:isLocal?null:id});connected(true);
-    if(!changing) {
+    if(!changing&&fresh.rev>=state.rev) {
       try {await apply(fresh);}
       catch {notify('The active recording is unavailable. Choose another track.');}
-      // Retry with the latest revision after a disconnect or a queue-only race.
-      if(pendingPause&&!changing)await command('pause');
+      if(ready&&ready===preparing&&!changing&&ownsTurn()&&sameTurn(ready.turn,fresh)&&loadedTurn()){
+        preparing=null;
+        await load(ready.record,false);
+        if(ownsTurn()&&sameTurn(ready.turn,state)&&!pendingEnd)void play();
+      }
+      settle();
     }
     if(recoverLibrary&&!isLocal) {
       recoverLibrary=false;
@@ -543,7 +597,9 @@ audio.ontimeupdate=()=>{
 };
 audio.onpause=audio.onplay=updateControls;
 audio.onended=()=>{
-  if(audio.ended&&(isLocal||(online&&state.owner===id&&state.playing&&!pendingPause)))adjacent(1,true);
+  if(isLocal){if(audio.ended)adjacent(1,true);return;}
+  rememberEnd();
+  settle();
 };
 audio.onerror=()=>{if(state.owner===id||isLocal)notify('Unable to play. Check the source or codec.');};
 for(const name of ['library','saved'])$(name).onclick=()=>{

@@ -228,4 +228,121 @@ async function mismatchedCover(page,bridge){
   }finally{await page.unroute(url,swap);}
   console.log('mismatched cover rejected with empty catalog, audio and cover stores');
 }
-module.exports={transportRecovery,staleRename,changedDownload,mismatchedCover};
+// Invoke on a freshly opened demo page with a dedicated, empty transport.
+// Hold actual control requests, not the clock: the browser must finish the
+// occurrence while the chosen command is still waiting for a response.
+async function queueRaces(page,bridge){
+  await page.waitForSelector('#collection[aria-busy=false] .tile');
+  const original=bridge.call;
+  const call=req=>original.call(bridge,req);
+  const state=async()=>(await call({op:'state'})).result;
+  const [a,b]=await page.locator('#tracks .track').evaluateAll(rows=>rows.map(row=>row.dataset.track));
+  assert.ok(a&&b&&a!==b,'use the two-track demo album');
+  const initial=await state();
+  assert.ok(!initial.track&&!initial.queue.length,'queueRaces needs its own empty room');
+  const addB='#tracks .track:nth-child(2) button:last-child';
+  const attempts=()=>page.evaluate(()=>window.playAttempts);
+  await pauseProbe(page);
+  async function finish(){
+    await page.evaluate(()=>{
+      const audio=document.querySelector('audio');
+      window.finished=false;
+      audio.addEventListener('ended',()=>{
+        // Duplicate delivery must not consume the next occurrence as well.
+        audio.dispatchEvent(new Event('ended'));
+        window.finished=true;
+      },{once:true});
+      audio.currentTime=audio.duration;
+    });
+    await page.waitForFunction(()=>window.finished);
+  }
+  async function hold(action,trigger,during,loseReply=false){
+    let release,signal,timer;
+    const gate=new Promise(resolve=>{release=resolve;});
+    const entered=new Promise(resolve=>{signal=resolve;});
+    let intercepted=false;
+    bridge.call=async req=>{
+      if(intercepted||req.op!=='control'||req.action!==action)return call(req);
+      intercepted=true;
+      signal();
+      await gate;
+      const reply=await call(req);
+      return loseReply?{ok:false,error:'unavailable'}:reply;
+    };
+    try{
+      await trigger();
+      await Promise.race([entered,new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(Error('Missing delayed '+action)),4000);
+      })]);
+      await during();
+    }finally{
+      clearTimeout(timer);
+      bridge.call=original;
+      release();
+    }
+  }
+  const edit=async (action,params={})=>{
+    const {rev}=await state();
+    const result=await call({op:'control',client:'second-controller',rev,action,...params});
+    assert.ok(result.ok);
+  };
+  async function settled(rev){
+    await observed(page,rev);
+    await observed(page,rev);
+    const result=await state();
+    assert.equal(result.rev,rev,'unexpected extra control commit');
+    return result;
+  }
+
+  await command(page,'enqueue',addB);
+  const cold=await command(page,'next','#next');
+  assert.equal(cold.track,b,'cold Next ignored the queue');
+  await page.waitForFunction(audioPlaying);
+  const started=await attempts();
+  await hold('enqueue',()=>page.click(addB),finish);
+  const repeated=await settled(cold.rev+2);
+  assert.equal(repeated.occurrence,cold.occurrence+1);
+  assert.equal(repeated.track,b);
+  assert.deepEqual(repeated.queue,[]);
+  await page.waitForFunction(audioPlaying);
+  assert.equal(await attempts(),started+1,'queue edit replayed the ended audio');
+
+  await command(page,'enqueue',addB);
+  const queued=await command(page,'enqueue',addB);
+  await hold('next',finish,()=>edit('prepend',{track:a}));
+  const advanced=await settled(queued.rev+2);
+  assert.equal(advanced.track,a);
+  assert.equal(advanced.occurrence,queued.occurrence+1);
+  assert.deepEqual(advanced.queue,[b,b]);
+  await page.waitForFunction(audioPlaying);
+  assert.equal(await attempts(),started+2,'conflict replayed the old occurrence');
+
+  // The server advances, but its response never reaches the player.
+  await hold('next',finish,()=>{},true);
+  const committed=await settled(advanced.rev+1);
+  assert.equal(committed.occurrence,advanced.occurrence+1);
+  assert.deepEqual(committed.queue,[b]);
+  await page.waitForFunction(audioPlaying);
+
+  for(const action of ['select','pause','take']){
+    const before=await state(),plays=await attempts();
+    await hold('next',finish,()=>edit(action,action==='select'?{track:b}:{}));
+    const after=await settled(before.rev+1);
+    assert.deepEqual(after.queue,[b],action+' must cancel the pending end');
+    assert.equal(after.occurrence,before.occurrence+Number(action==='select'));
+    if(action==='select'){
+      await page.waitForFunction(audioPlaying);
+      assert.equal(await attempts(),plays+1);
+    }else{
+      assert.ok(await page.evaluate(()=>document.querySelector('audio').paused));
+      assert.equal(await attempts(),plays);
+      if(action==='pause'){
+        assert.equal(after.playing,false);
+        await command(page,'play','#toggle');
+        await page.waitForFunction(audioPlaying);
+      }else assert.equal(after.owner,'second-controller');
+    }
+  }
+  console.log('Cold Next, delayed edits, duplicate ends, lost acknowledgement, replacement, pause and takeover passed');
+}
+module.exports={transportRecovery,staleRename,changedDownload,mismatchedCover,queueRaces};

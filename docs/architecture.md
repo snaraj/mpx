@@ -16,6 +16,8 @@ Search uses normalized Unicode terms, token-prefix matches, an ordered FTS row c
 
 A folder index can defer reading all audio bytes until the recording is first used. An empty digest denotes an unprepared item. An opaque generation derived from the copy ID and file signature lets the player detect a rescan between browsing and preparation. Preparation pins the file during hashing and updates the database only if the same signature is still present. The range reader rejects an empty digest. The default server scan still hashes all changed recordings before publication.
 
+The desktop uses a separate, time-limited process for deferred preparation. A slow hash leaves polling and playback control available. The owner must still hold the same playback occurrence after preparation before sound starts. At track end, the player retains the pending transition through a concurrent queue edit. A pause, replacement or transfer invalidates that transition.
+
 ## Transport and playback
 
 For this prototype the process boundary supplies access control. Any client with pipe access can read the collection and control its transport. The backend accepts operations for catalog search, detail, artist credits, lyrics, artwork, bounded original-byte reads, state and commands. There are no remote shell, media write, delete or arbitrary file-path operations. A local Chromium harness intercepts requests on a reserved synthetic origin. It maps fixed routes to the local interface and the private pipe. No website is deployed. Browser automation is a temporary adapter for testing the client contract across platforms.

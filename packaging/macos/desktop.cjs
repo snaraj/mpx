@@ -8,7 +8,7 @@ const path=require('node:path');
 const {createInterface}=require('node:readline');
 const config=JSON.parse(fs.readFileSync(path.join(__dirname,'configuration.json'),'utf8'));
 const command='kubectl -n mpx exec -i deployment/library-mpx -c mpx -- /usr/bin/python3 -m mpx.runtime proxy';
-const bridge=new Bridge([config.transport,'run',command]);
+const bridge=new Bridge([config.transport,'run',command],{prepareCommand:null});
 let ctx,screen,exiting=false,folder,scanner;
 if(config.folderIndex){
   const command=[config.python,'-IB',path.join(__dirname,'folder.py'),config.folderIndex];

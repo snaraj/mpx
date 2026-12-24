@@ -20,7 +20,7 @@ PUBLIC = {
              "macos.md", "ownership.md", "transfer.md", "verification.md", "cluster.md", "container.md", "threat-model.md"),
     "mpx": ("__init__.py", "__main__.py", "catalog.py", "probe.py",
             "service.py", "sleeves.py", "runtime.py"),
-    "tests": ("__init__.py", "test_folder.py", "collection.cjs", "portable.cjs", "test_portable.py", "player.cjs", "test_probe.py", "test_server.py",
+    "tests": ("__init__.py", "test_folder.py", "collection.cjs", "slow.cjs", "lyric-versions.cjs", "portable.cjs", "test_portable.py", "player.cjs", "test_probe.py", "test_server.py",
               "test_transfer.py", "test_runtime.py", "test_reconcile.py", "test_image.py", "recovery.cjs"),
     "tools": ("portable.py", "bundle.py", "bench.py", "check.py", "delivery.sh", "client.cjs", "demo.py", "play", "play-cluster",
               "transfer.py", "verify_audio.py"),
@@ -106,7 +106,12 @@ def integration(work, env):
     subprocess.run([*server, "scan", demo], cwd=ROOT, env=env, check=True)
     folder = [*server[:-1], str(local / 'folder.sqlite')]
     subprocess.run([*folder, "scan", "--defer-hash", demo], cwd=ROOT, env=env, check=True)
-    subprocess.run(["node", ROOT / "tests/collection.cjs", *folder, "serve"],
+    queue = [*server[:-1], str(local / 'queue.sqlite')]
+    subprocess.run([*queue, "scan", demo], cwd=ROOT, env=env, check=True)
+    slow = [*server[:-1], str(local / 'slow.sqlite')]
+    subprocess.run([*slow, "scan", "--defer-hash", demo], cwd=ROOT, env=env, check=True)
+    subprocess.run(["node", ROOT / "tests/collection.cjs", *folder, "serve", "--hosted",
+                    *server, "serve", "--queue", *queue, "serve", "--slow", *slow, "serve"],
                    cwd=work, env=env, check=True, timeout=100)
     subprocess.run(["node", ROOT / "tests/player.cjs", *server, "serve"],
                    cwd=work, env=env, check=True, timeout=120)

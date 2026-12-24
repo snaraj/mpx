@@ -16,7 +16,10 @@ function childEnv() {
   return Object.fromEntries(keys.filter(key=>key in process.env).map(key=>[key,process.env[key]]));
 }
 class Bridge {
-  constructor(command=['python3','-m','mpx','serve']) {
+  constructor(command=['python3','-m','mpx','serve'],{prepareCommand=command,prepareMs=120000}={}) {
+    this.prepareCommand=prepareCommand;
+    this.prepareMs=prepareMs;
+    this.preparing=new Map();
     this.command = command;
     this.requests = [];
     this.offline = false;
@@ -47,10 +50,32 @@ class Bridge {
     });
   }
   call(request) {
+    if(request.op==='detail'&&request.prepare===true&&this.prepareCommand){
+      if(this.offline||!/^[a-f0-9]{32}$/.test(request.track)||typeof request.track!=='string')
+        return Promise.reject(Error('unavailable'));
+      const existing=this.preparing.get(request.track);
+      if(existing)return existing.promise;
+      if(this.preparing.size>=2)return Promise.reject(Error('busy'));
+      // Slow file hashing must never stall the control pipe or reset its lease.
+      const worker=new Bridge(this.prepareCommand,{prepareCommand:null});
+      const promise=worker.exchange(request,this.prepareMs).finally(()=>{
+        this.preparing.delete(request.track);
+        worker.close();
+      });
+      this.preparing.set(request.track,{worker,promise});
+      return promise;
+    }
+    return this.exchange(request,30000);
+  }
+  exchange(request,timeout) {
     return new Promise((resolve,reject)=>{
       if(this.offline || Date.now()<this.retryAt || this.requests.length>=64) return reject(new Error('unavailable'));
       if(!this.child) this.connect();
-      const timer = setTimeout(()=>{ this.child?.kill(); },30000);
+      const child=this.child;
+      const timer=setTimeout(()=>{
+        reject(Error('timeout'));
+        if(this.child===child)child.kill('SIGKILL');
+      },timeout);
       this.requests.push({
         resolve(value){ clearTimeout(timer); resolve(value); },
         reject(error){ clearTimeout(timer); reject(error); }
@@ -84,7 +109,11 @@ class Bridge {
     this.fetching.set(hash,promise);
     return promise;
   }
-  close() { this.offline=true; this.child?.stdin.end(); }
+  close() {
+    this.offline=true;
+    this.child?.stdin.end();
+    for(const {worker} of this.preparing.values())worker.child?.kill('SIGKILL');
+  }
 }
 function byteRange(value,size) {
   const match = /^bytes=(\d*)-(\d*)$/.exec(value || 'bytes=0-');
@@ -98,12 +127,28 @@ async function attach(context,hosted,folder=null) {
     const req = route.request();
     const url = new URL(req.url());
     const bridge=url.origin===origin ? hosted : url.origin===folderOrigin ? folder : null;
-    if(!bridge)return route.abort();
-    // Both origins are synthetic and served only by this local route. Keep their
-    // storage and control channels separate even when a second window is open.
-    if(folder&&!req.isNavigationRequest()&&req.frame().url()&&
-       new URL(req.frame().url()).origin!==url.origin)return route.abort();
-    const name = url.pathname;
+    const name=url.pathname,method=req.method();
+    if(!bridge||url.username||url.password)return route.abort();
+    // Only a top-level player document may switch source. Every data request
+    // must be initiated by that same source's live player document.
+    const documentURL=u=>u.pathname==='/'&&(!u.search||u.search==='?controller');
+    try {
+      if(req.isNavigationRequest()){
+        if(!documentURL(url)||method!=='GET'||req.resourceType()!=='document')return route.abort();
+        // A new noopener controller can request its static document before
+        // Chromium creates a frame. This exception never authorizes data.
+        let frame;
+        try{frame=req.frame();}catch{if(url.search!=='?controller')return route.abort();}
+        if(frame?.parentFrame())return route.abort();
+      }else{
+        const frame=req.frame(),from=new URL(frame.url());
+        if(frame.parentFrame()||from.origin!==url.origin||!documentURL(from)||url.search||name==='/')
+          return route.abort();
+        if(name==='/api'||name==='/rescan'){
+          if(method!=='POST'||req.headers().origin!==url.origin)return route.abort();
+        }else if(method!=='GET')return route.abort();
+      }
+    }catch{return route.abort();}
     function send(status,body='',headers={}) {
       return route.fulfill({status,body,headers:{'Cache-Control':'no-store','X-Content-Type-Options':'nosniff',
         'Content-Security-Policy':policy,...headers}}).catch(()=>{});

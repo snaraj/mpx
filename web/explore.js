@@ -23,9 +23,18 @@ function embedded(t) {
   return values.find(text => /\[\d{1,5}:[0-5]\d/.test(text)) || values[0] || '';
 }
 
-// Keep the original text under the same key for streamed and saved copies.
+// Preparation fills in sha256, but the catalog generation stays the same.
+// Compound keys keep generations, older digest-only copies and legacy string
+// keys separate even if their identifiers happen to have the same bytes.
+function lyricKey(t) {
+  const source = t.sourceId || t.id;
+  if (typeof t.version === 'string' && t.version.trim()) return [source, 'version', t.version];
+  if (typeof t.sha256 === 'string' && t.sha256.trim()) return [source, 'sha256', t.sha256];
+  return null;
+}
+
 // Resolve writes only on commit so a failed replacement cannot mask the old copy.
-async function imported(id, value) {
+async function imported(scope, value) {
   const db = await new Promise((resolve, reject) => {
     const req = indexedDB.open('mpx-lyrics', 1);
     req.onupgradeneeded = () => req.result.createObjectStore('imports');
@@ -36,8 +45,14 @@ async function imported(id, value) {
     return await new Promise((resolve, reject) => {
       const tx = db.transaction('imports', value === undefined ? 'readonly' : 'readwrite');
       const store = tx.objectStore('imports');
-      const request = value === undefined ? store.get(id) : value === null ? store.delete(id) : store.put(value, id);
-      tx.oncomplete = () => resolve(request.result);
+      if (value === undefined) {
+        const custom = store.get(scope), legacy = store.get(scope[0]);
+        tx.oncomplete = () => resolve({custom:custom.result, legacy:legacy.result});
+      } else {
+        if (value === null) store.delete(scope);
+        else store.put(value, scope);
+        tx.oncomplete = () => resolve();
+      }
       tx.onabort = () => reject(tx.error);
     });
   } finally { db.close(); }
@@ -206,7 +221,7 @@ export function explore({panel, el, button, call, notify, audio, select, items, 
   async function lyrics(t, offline = false) {
     const {root, signal, alive} = open('Lyrics', 'lyrics');
     if (!t?.id) return root.append(message('Select a recording to see its lyrics.'));
-    const id = t.sourceId || t.id;
+    const scope = lyricKey(t);
     const content = el('div', null, 'lyrics-content');
     const toolbar = el('div', null, 'lyrics-tools');
     const source = el('span', 'Checking lyrics…', 'lyrics-source');
@@ -222,10 +237,16 @@ export function explore({panel, el, button, call, notify, audio, select, items, 
     const clear = action('Clear import', 'explore-chip', () => change(null));
     clear.id = 'lyrics-clear';
     clear.hidden = true;
+    const recovery = el('div', null, 'lyrics-tools');
+    recovery.hidden = true;
+    const copy = action('Copy earlier import to this version', 'explore-chip', () => change(legacy));
+    copy.id = 'lyrics-recover';
+    recovery.append(el('span', 'An earlier import has no recording version. Copy it only if it matches.'), copy);
     toolbar.append(source, add, clear, file);
     root.append(el('h3', t.title, 'explore-title'), el('div', join([t.artist, t.album]), 'explore-subtitle'),
-      toolbar, status, content, el('small', 'Imports stay on this device. Original files are unchanged.', 'lyrics-note'));
-    let mode, original;
+      toolbar, status, recovery, content,
+      el('small', 'Imports stay on this device for this version. Original files are unchanged.', 'lyrics-note'));
+    let mode, original, legacy;
     signal.addEventListener('abort', () => mode?.abort(), {once:true});
 
     async function loadOriginal() {
@@ -243,6 +264,7 @@ export function explore({panel, el, button, call, notify, audio, select, items, 
       const text = result.text?.trim() || '';
       const cues = text && parseLrc(text);
       clear.hidden = !custom;
+      recovery.hidden = !!custom || !legacy;
       add.textContent = custom ? 'Replace lyrics' : 'Import lyrics';
       source.dataset.source = result.source;
       const label = {embedded:'Embedded', sidecar:'Sidecar', imported:'On this device', none:''}[result.source];
@@ -261,12 +283,12 @@ export function explore({panel, el, button, call, notify, audio, select, items, 
       }
     }
     async function change(input) {
-      if (add.disabled) return;
-      add.disabled = clear.disabled = true;
+      if (!scope || add.disabled) return;
+      add.disabled = clear.disabled = copy.disabled = true;
       status.textContent = '';
       try {
-        let text = null;
-        if (input) {
+        let text = input;
+        if (input instanceof File) {
           if (!/\.(lrc|txt)$/i.test(input.name) || !input.size || input.size > importLimit) {
             status.textContent = 'Choose a nonempty .lrc or .txt file up to 512 KiB.';
             return;
@@ -279,10 +301,10 @@ export function explore({panel, el, button, call, notify, audio, select, items, 
           }
         }
         if (!alive()) return;
-        await imported(id, text);
+        await imported(scope, text);
         if (alive()) await display(text);
       } catch { status.textContent = 'Could not update lyrics in device storage.'; }
-      finally { add.disabled = clear.disabled = false; }
+      finally { add.disabled = clear.disabled = copy.disabled = false; }
     }
     file.onchange = () => {
       const input = file.files?.[0];
@@ -290,8 +312,17 @@ export function explore({panel, el, button, call, notify, audio, select, items, 
       if (input) void change(input);
     };
     add.disabled = true;
+    if (!scope) {
+      status.textContent = 'Imports require a recording version or file digest.';
+      return display();
+    }
     let custom;
-    try { custom = await imported(id); }
+    try {
+      ({custom, legacy} = await imported(scope));
+      // A source-only import cannot identify which generation it belonged to.
+      if (typeof legacy !== 'string' || !legacy.trim() || legacy.includes('\0') ||
+          new Blob([legacy]).size > importLimit) legacy = null;
+    }
     catch { status.textContent = 'Device storage is unavailable. Imports cannot be read.'; }
     if (alive()) await display(custom);
     add.disabled = false;
