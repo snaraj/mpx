@@ -5,13 +5,14 @@ const {chromium} = require('playwright');
 const {attach, childEnv, origin} = require('../tools/client.cjs');
 
 const large = 100_000, small = 2_029, windowSize = 240;
+const version = n => n.toString(16).padStart(64,'0');
 const id = n => n.toString(16).padStart(32,'0');
 function row(n,total) {
   // Interleave the albums so the featured release spans many responses.
   const albums = total === large ? 10_000 : 176;
   const album = (n-1)%albums+1;
   const artist = 'Artist '+((album-1)%1000+1);
-  return {seq:n,id:id(n),title:'Row '+n,album:'Album '+album,release:id(album),
+  return {seq:n,id:id(n),version:version(n),title:'Row '+n,album:'Album '+album,release:id(album),
     artist,album_artist:artist,year:'2000',edition:'',disc_no:1,track_no:Math.ceil(n/albums),
     mime:n===total?'audio/flac':'audio/mpeg',audio:{duration:n},cover:null,sha256:''};
 }
@@ -70,6 +71,7 @@ async function run() {
       if (req.op==='organize' && !req.edit) {
         // Return the tail first so a jump needs data outside the mounted page.
         return ok({revision:'test',total,fields:['artist'],values:[],next:40,
+          versions:Array.from({length:40},(_,i)=>version(total-i)),
           ids:Array.from({length:40},(_,i)=>id(total-i))});
       }
       blocked++;
