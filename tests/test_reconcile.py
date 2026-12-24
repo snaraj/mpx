@@ -92,11 +92,15 @@ class DeliveryTests(TestCase):
         obj['metadata']['managedFields'].append(dict(entry, manager='other'))
         with self.assertRaises(ValueError):
             r.owner(obj)
-        with r.single_writer():
-            with self.assertRaises(BlockingIOError), r.single_writer():
-                self.fail('Second writer entered')
-        with r.single_writer():
-            pass
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(r, 'OPERATOR_LOCK', Path(tmp)/'exclusive.lock'):
+                with r.single_writer():
+                    with self.assertRaises(BlockingIOError), r.single_writer():
+                        self.fail('Second writer entered')
+                with r.single_writer():
+                    pass
 
     def test_private_storage_roots_and_binding(self):
         import os
@@ -147,3 +151,25 @@ class DeliveryTests(TestCase):
             return dict(items=[policy] if cmd == 'get networkpolicies' else [])
         with self.assertRaisesRegex(ValueError, 'policy'):
             r.reconcile([self.policy,self.deploy],request,True)
+
+    @mock.patch.object(r, 'preflight', return_value='target')
+    def test_running_pod_requires_expected_owner_and_digest(self, _):
+        deployment = deepcopy(self.deploy)
+        deployment['metadata']['uid'] = 'workload'
+        status = dict(ready=True,name='mpx',imageID=self.pin['image'])
+        rs = dict(metadata=dict(uid='owned',ownerReferences=[dict(controller=True,uid='workload')]))
+        pod = dict(metadata=dict(labels=dict(r.LABELS,**{'pod-template-hash':'example'}),
+                    ownerReferences=[dict(controller=True,uid='owned')]),
+                   status=dict(containerStatuses=[status]),
+                   spec=dict(deepcopy(deployment['spec']['template']['spec']),nodeName='target'))
+        def request(command):
+            return {'networkpolicy':self.policy,'deployment':deployment,
+                    'replicasets':dict(items=[rs]),'pods':dict(items=[pod])}[command.split()[1]]
+        items = [self.policy,self.deploy]
+        r.verify_running(request,items)
+        for target, key, bad in [(status,'ready',False),(status,'imageID','bad'),
+                                 (pod['metadata'],'ownerReferences',[]),
+                                 (rs['metadata'],'uid','unknown'),
+                                 (pod['spec'],'initContainers',[{}])]:
+            with self.subTest(field=key), mock.patch.dict(target,{key:bad}), self.assertRaises(ValueError):
+                r.verify_running(request,items)

@@ -7,6 +7,7 @@ ci: check chart integration
 
 chart:
 	deploy/verify.sh
+	KUBECONFORM_SCHEMA_FILE="$(if $(KUBECONFORM_SCHEMA_DIR),$(KUBECONFORM_SCHEMA_DIR)/persistentvolumeclaim-v1.json)" deploy/verify-storage.sh
 
 integration:
 	python3 -IB tools/check.py --integration
@@ -25,3 +26,7 @@ watch:
 .PHONY: deploy-library
 deploy-library:
 	python3 -IB deploy/reconcile.py --promote --apply
+
+.PHONY: portable
+portable:
+	python3 -IB tools/bundle.py

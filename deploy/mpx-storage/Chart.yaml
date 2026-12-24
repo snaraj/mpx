@@ -1,0 +1,5 @@
+apiVersion: v2
+name: mpx-storage
+description: Optional pre-bound or explicitly dynamic claims for an MPX library
+type: application
+version: 0.1.0
