@@ -555,7 +555,7 @@ impl<C: Connection> Hosted<C> {
         connect: impl FnOnce(&Request) -> Result<C>,
     ) -> Result<V> {
         let op = string(req, "op")?;
-        let pipeline = if matches!(op, "organize" | "detail") {
+        let pipeline = if matches!(op, "organize" | "detail" | "playlists") {
             &self.organizer
         } else {
             &self.main

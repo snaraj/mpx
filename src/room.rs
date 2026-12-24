@@ -256,6 +256,27 @@ struct Room {
     occurrence: u64,
     playlist: Option<bool>,
     heartbeat: Option<f64>,
+    cursor: Option<Cursor>,
+}
+
+// The revision serializes commands. Reports use a separate per-occurrence
+// counter so they cannot invalidate queue edits. Keep the most recent seek
+// revision through intervening commands and missed polls.
+#[derive(Clone, Copy, Default)]
+struct Cursor {
+    ms: u32,
+    seq: u64,
+    seek_rev: u64,
+}
+
+const MAX_SEQUENCE: u64 = (1 << 53) - 1;
+
+fn position_ms(value: &Value) -> Result<u32> {
+    let ms = value
+        .get("position_ms")
+        .and_then(integer)
+        .ok_or("invalid")?;
+    u32::try_from(ms).map_err(|_| "range")
 }
 
 fn id(value: &Value) -> Result<&str> {
@@ -300,6 +321,21 @@ impl Room {
             None => None,
             _ => return Err("invalid"),
         };
+        let cursor = match (
+            value.get("position_ms"),
+            value.get("position_seq"),
+            value.get("seek_rev"),
+        ) {
+            (None, None, None) => None,
+            (Some(_), Some(seq), Some(seek)) => Some(Cursor {
+                ms: position_ms(value)?,
+                seq: integer(seq)
+                    .filter(|n| (1..=MAX_SEQUENCE).contains(n))
+                    .ok_or("invalid")?,
+                seek_rev: integer(seek).ok_or("invalid")?,
+            }),
+            _ => return Err("invalid"),
+        };
         let room = Self {
             rev: value.get("rev").and_then(integer).ok_or("invalid")?,
             track: optional_id("track")?,
@@ -317,8 +353,11 @@ impl Room {
                 .map(|v| v.as_bool().ok_or("invalid"))
                 .transpose()?,
             heartbeat,
+            cursor,
         };
-        if room.track.is_none() && (room.playing || room.owner.is_some()) {
+        if room.track.is_none() && (room.playing || room.owner.is_some() || room.cursor.is_some())
+            || room.cursor.is_some_and(|c| c.seek_rev > room.rev)
+        {
             return Err("invalid");
         }
         Ok(room)
@@ -343,6 +382,11 @@ impl Room {
             ("occurrence", self.occurrence.into()),
         ]);
         if let Value::Object(map) = &mut out {
+            if let Some(cursor) = self.cursor {
+                map.insert("position_ms".into(), cursor.ms.into());
+                map.insert("position_seq".into(), cursor.seq.into());
+                map.insert("seek_rev".into(), cursor.seek_rev.into());
+            }
             if let Some(playlist) = self.playlist {
                 map.insert("playlist".into(), playlist.into());
             }
@@ -376,6 +420,7 @@ impl Room {
 
     fn start(&mut self, track: String) -> Result<()> {
         self.occurrence = self.occurrence.checked_add(1).ok_or("range")?;
+        self.cursor = None;
         self.track = Some(track);
         self.playing = true;
         Ok(())
@@ -393,6 +438,56 @@ impl Room {
             return Err("changed");
         }
         let action = field("action")?.as_str().ok_or("invalid")?;
+        if action == "take"
+            && (req.get("track").is_some() || req.get("occurrence").is_some())
+            && (self.track.as_deref() != Some(id(field("track")?)?)
+                || integer(field("occurrence")?) != Some(self.occurrence))
+        {
+            return Err("changed");
+        }
+        // Explicit seeks are transport commands from either controller.
+        // Progress and a pause checkpoint may only come from the live owner.
+        // Pausing still wins if a progress sample just landed at this rev.
+        if matches!(action, "position" | "seek")
+            || (action == "pause" && req.get("position_ms").is_some())
+        {
+            let track = id(field("track")?)?;
+            if self.track.as_deref() != Some(track)
+                || integer(field("occurrence")?) != Some(self.occurrence)
+            {
+                return Err("changed");
+            }
+            let mut cursor = self.cursor.unwrap_or_default();
+            let ms = position_ms(req)?;
+            if action == "seek" {
+                cursor.seek_rev = self.rev.checked_add(1).ok_or("range")?;
+            } else {
+                if self.owner.as_deref() != Some(client) || !self.playing {
+                    return Err("changed");
+                }
+                if action == "position"
+                    && (integer(field("position_seq")?) != Some(cursor.seq) || ms <= cursor.ms)
+                {
+                    return Err("changed");
+                }
+            }
+            if action != "pause" && !available(track) {
+                return Err("missing");
+            }
+            if action != "pause" || ms > cursor.ms {
+                cursor.seq = cursor
+                    .seq
+                    .checked_add(1)
+                    .filter(|n| *n <= MAX_SEQUENCE)
+                    .ok_or("range")?;
+                cursor.ms = ms;
+                self.cursor = Some(cursor);
+            }
+            if action == "position" {
+                self.heartbeat = Some(now);
+                return Ok(());
+            }
+        }
         let track = || {
             let item = id(field("track")?)?;
             if !available(item) {
@@ -463,14 +558,16 @@ impl Room {
                 } else {
                     self.queue.clear();
                     self.playing = false;
+                    self.cursor = None;
                 }
             }
             "clear" => self.queue.clear(),
+            "seek" => {}
             "take" if self.track.is_some() => self.owner = Some(client.to_owned()),
             "play" | "pause" if self.track.is_some() => self.playing = action == "play",
             _ => return Err("invalid"),
         }
-        if self.playing && self.owner.is_none() {
+        if action != "seek" && self.playing && self.owner.is_none() {
             self.owner = Some(client.to_owned());
         }
         if self.owner.as_deref() == Some(client) {
@@ -810,6 +907,7 @@ mod tests {
             playing: true,
             playlist: Some(true),
             heartbeat: Some(10.25),
+            cursor: None,
             occurrence: u64::MAX,
             rev: 6,
             queue: vec!["bad/id".into()],
@@ -825,6 +923,166 @@ mod tests {
         assert_eq!(expired.get("owner"), Some(&Value::Null));
         assert_eq!(expired.get("playlist"), Some(&true.into()));
         assert_eq!(expired.get("queue"), Some(&queue(&["b"])));
+    }
+
+    #[test]
+    fn reports_are_owner_only_ordered_and_do_not_conflict_with_the_queue() {
+        let dir = Fixture::new();
+        let run = |req| dir.run(10., req);
+        let first = run(command(
+            0,
+            "one",
+            "sequence",
+            [("tracks", queue(&["a", "a"]))],
+        ))
+        .unwrap();
+        assert!(first.get("position_ms").is_none());
+        let sample = |rev, client, track: &str, occ: u64, seq: u64, ms: u64| {
+            command(
+                rev,
+                client,
+                "position",
+                [
+                    ("track", track.into()),
+                    ("occurrence", occ.into()),
+                    ("position_seq", seq.into()),
+                    ("position_ms", ms.into()),
+                ],
+            )
+        };
+        let reported = run(sample(1, "one", "a", 1, 0, 9300)).unwrap();
+        assert_eq!(reported.get("rev"), first.get("rev"));
+        assert_eq!(reported.get("position_seq"), Some(&1u64.into()));
+        assert_eq!(dir.state(10., "two"), reported);
+        for req in [
+            sample(1, "two", "a", 1, 1, 10000),
+            sample(1, "one", "a", 2, 1, 10000),
+            sample(1, "one", "b", 1, 1, 10000),
+            sample(1, "one", "a", 1, 0, 10000),
+            sample(1, "one", "a", 1, 2, 10000),
+            sample(1, "one", "a", 1, 1, 9250),
+            sample(1, "one", "a", 1, 1, 9300),
+            sample(0, "one", "a", 1, 1, 10000),
+        ] {
+            assert_eq!(run(req), Err("changed"));
+        }
+        assert_eq!(dir.state(10., "two"), reported);
+        let edited = run(command(1, "two", "enqueue", [("track", "b".into())])).unwrap();
+        assert_eq!(edited.get("position_ms"), Some(&9300u64.into()));
+        assert_eq!(run(sample(1, "one", "a", 1, 1, 10000)), Err("changed"));
+        let second = run(command(2, "two", "next", [])).unwrap();
+        assert_eq!(second.get("track"), reported.get("track"));
+        assert_eq!(second.get("occurrence"), Some(&2u64.into()));
+        assert!(second.get("position_ms").is_none());
+        assert_eq!(run(sample(3, "one", "a", 1, 0, 10000)), Err("changed"));
+        run(sample(3, "one", "a", 2, 0, 200)).unwrap();
+    }
+
+    #[test]
+    fn seeks_survive_handoff_pause_expiry_and_stale_replies() {
+        let dir = Fixture::new();
+        let run = |req| dir.run(10., req);
+        run(command(0, "one", "select", [("track", "a".into())])).unwrap();
+        let seek = |rev, occ: u64, ms: Value| {
+            command(
+                rev,
+                "two",
+                "seek",
+                [
+                    ("track", "a".into()),
+                    ("occurrence", occ.into()),
+                    ("position_ms", ms),
+                ],
+            )
+        };
+        let report = |rev, client, seq: u64, ms: u64| {
+            command(
+                rev,
+                client,
+                "position",
+                [
+                    ("track", "a".into()),
+                    ("occurrence", 1u64.into()),
+                    ("position_seq", seq.into()),
+                    ("position_ms", ms.into()),
+                ],
+            )
+        };
+        run(report(1, "one", 0, 9000)).unwrap();
+        for bad in [
+            Value::Null,
+            true.into(),
+            "9".into(),
+            Value::Num("-1".into()),
+            Value::Num("1.5".into()),
+        ] {
+            assert_eq!(run(seek(1, 1, bad)), Err("invalid"));
+        }
+        assert_eq!(run(seek(1, 1, (1u64 << 32).into())), Err("range"));
+        assert_eq!(run(seek(1, 2, 3000u64.into())), Err("changed"));
+        let jumped = run(seek(1, 1, 3000u64.into())).unwrap();
+        assert_eq!(jumped.get("rev"), Some(&2u64.into()));
+        assert_eq!(jumped.get("seek_rev"), jumped.get("rev"));
+        assert_eq!(jumped.get("position_ms"), Some(&3000u64.into()));
+        assert_eq!(jumped.get("owner"), Some(&"one".into()));
+        assert_eq!(jumped.get("playing"), Some(&true.into()));
+        assert_eq!(run(report(1, "one", 1, 9500)), Err("changed"));
+        assert_eq!(run(seek(1, 1, 7000u64.into())), Err("changed"));
+        let take = |occ: u64| {
+            command(
+                2,
+                "two",
+                "take",
+                [("track", "a".into()), ("occurrence", occ.into())],
+            )
+        };
+        assert_eq!(run(take(2)), Err("changed"));
+        let moved = run(take(1)).unwrap();
+        assert_eq!(moved.get("position_ms"), jumped.get("position_ms"));
+        assert_eq!(moved.get("occurrence"), jumped.get("occurrence"));
+        assert_eq!(run(report(3, "one", 2, 5000)), Err("changed"));
+        run(report(3, "two", 2, 4200)).unwrap();
+        let pause = |client| {
+            command(
+                3,
+                client,
+                "pause",
+                [
+                    ("track", "a".into()),
+                    ("occurrence", 1u64.into()),
+                    ("position_ms", 4450u64.into()),
+                ],
+            )
+        };
+        assert_eq!(run(pause("one")), Err("changed"));
+        let paused = run(pause("two")).unwrap();
+        assert_eq!(paused.get("position_ms"), Some(&4450u64.into()));
+        assert_eq!(run(report(4, "two", 4, 5000)), Err("changed"));
+        run(seek(4, 1, 1200u64.into())).unwrap();
+        let back = run(command(5, "one", "take", [])).unwrap();
+        assert_eq!(back.get("playing"), Some(&false.into()));
+        assert_eq!(back.get("position_ms"), Some(&1200u64.into()));
+        let expired = dir.state(26., "two");
+        assert_eq!(expired.get("owner"), Some(&Value::Null));
+        assert_eq!(expired.get("playing"), Some(&false.into()));
+        assert_eq!(expired.get("position_ms"), back.get("position_ms"));
+        let resumed = dir.run(27., command(7, "two", "play", [])).unwrap();
+        assert_eq!(resumed.get("position_ms"), back.get("position_ms"));
+        assert_eq!(resumed.get("owner"), Some(&"two".into()));
+        let saved = json::parse(&fs::read_to_string(dir.0.join("room.json")).unwrap()).unwrap();
+        let copy = Fixture::new();
+        import(&copy.0, &saved).unwrap();
+        assert_eq!(copy.state(27., "other"), resumed);
+        let rewind = dir.run(27., seek(8, 1, 0u64.into())).unwrap();
+        assert_eq!(rewind.get("position_ms"), Some(&0u64.into()));
+        let edited = dir.run(27., command(9, "one", "clear", [])).unwrap();
+        assert_eq!(edited.get("seek_rev"), rewind.get("rev"));
+        assert_eq!(edited.get("position_seq"), rewind.get("position_seq"));
+        let Value::Object(mut fields) = saved else {
+            panic!()
+        };
+        fields.remove("position_seq");
+        assert!(Room::decode(&Value::Object(fields)).is_err());
     }
 
     #[test]

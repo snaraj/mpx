@@ -15,7 +15,7 @@ async function run() {
   const base = {op:'organize',field,filters:[],limit:40};
   const values = ['<b>Test</b>','Second'];
   const calls = [], writes = [], errors = [];
-  let stale = true;
+  let stale = true, refreshed = false;
   let browser, restore = false, race = true;
   async function read(req=base) {
     const response = await send(req);
@@ -34,6 +34,11 @@ async function run() {
     // Force a real cursor boundary on the small fixture. Membership and
     // revisions still come from the backend for every query and preview.
     bridge.call = async req => {
+      if (req.op==='search'&&restore&&!req.query&&!req.after){
+        const reply=await send(req);
+        refreshed=!!reply.ok&&/^[0-9a-f]{64}$/.test(reply.result.display_generation);
+        return reply;
+      }
       if (req.op !== 'organize') return send(req);
       calls.push(req);
       if (req.edit) {
@@ -196,6 +201,7 @@ async function run() {
     await visible(root.getByText('Original files are unchanged.',{exact:false}));
     await total(initial.total);
     assert.equal(writes.length,2);
+    assert(refreshed,'Confirmed edits must reload the collection with a fresh display generation');
     const changed = await read();
     for (const value of values) assert(changed.values.some(v=>v.value===value && v.count===initial.total));
     await root.getByLabel('Saved views').selectOption({label:'Needs tags'});

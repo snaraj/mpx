@@ -39,9 +39,13 @@ WELCOME = """
       <button id="openFolder"><svg viewBox="0 0 24 24"><path d="M2 6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2zM2 10h20"/></svg>Open folder</button>
       <button id="openFiles">Choose files</button>
     </div>
-    <small>Reopen your music each time you start MPX.</small>
+    <small>Session only by default. Choose Keep offline after opening to save a copy in this browser.</small>
   </div>
 </section>
+<div id="storage" hidden>
+  <span id="localState" role="status"></span>
+  <button id="manage" aria-haspopup="dialog">Keep offline</button>
+</div>
 <div id="shelf" hidden>"""
 
 # The main sheet, SVG sprites, controls and layout come from the real desktop UI.
@@ -94,12 +98,95 @@ nav #pickers button:hover{color:var(--orange)}
 """
 
 
+MOBILE = """
+.intro small{max-width:380px;line-height:1.5}
+#storage{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}
+#localState{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+#manage{flex:none;border:1px solid var(--line);border-radius:24px;padding:9px 16px;font-size:14px}
+#manage:hover{border-color:var(--orange)}
+#body .primary{background:var(--ink);color:white;border-color:var(--ink)}
+#body .danger{color:var(--orange);border-color:currentColor}
+#body .options{display:flex;flex-wrap:wrap;gap:10px;margin-top:20px}
+#body li{gap:4px}
+#body li button{min-width:40px;min-height:44px}
+#body li button:first-child{min-width:0;overflow-wrap:anywhere;display:block}
+#body li button:not(:first-child){font-size:20px}
+#body li small{display:block;color:var(--muted);font-weight:400;margin-top:3px}
+#artist,#description h1,#song,#by{max-width:100%}
+#queue{position:relative}
+#count:not(:empty){font-variant-numeric:tabular-nums}
+#seek{height:32px}
+dialog{max-height:80dvh;overscroll-behavior:contain}
+@media(max-width:760px){
+  body{padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left)}
+  html{scroll-padding-bottom:calc(120px + env(safe-area-inset-bottom))}
+  main{padding-bottom:calc(140px + env(safe-area-inset-bottom))}
+  .wrap{width:92%}
+  .top{gap:10px;padding:10px 0}
+  .intro small{margin:16px auto 0;max-width:310px}
+  #welcome{gap:28px;padding:24px 0 12px;min-height:calc(100svh - 120px)}
+  #welcome .sleeve{width:min(54vw,28svh,265px)}
+  #pickers{flex-wrap:wrap}
+  button,.actions button,#pickers button,nav #pickers button,.layouts button,.track button,dialog button{min-height:44px;min-width:44px}
+  nav#sources{margin:0 0 0 auto;max-width:100%}
+  nav #pickers{gap:5px}
+  nav #pickers button{padding:6px 10px}
+  .search input{min-width:0;font-size:16px}
+  #storage{padding:8px 0}
+  #manage{padding:8px 13px}
+  #featured{padding-top:18px}
+  #featured .sleeve{width:min(51vw,26svh,245px);margin:auto;transform:translateX(-14%)}
+  #description{margin-top:20px}
+  #album{font-size:clamp(32px,8vw,42px)}
+  .actions{margin:12px 0}
+  #tracks{max-height:190px;text-align:left}
+  .track,.track button:first-child{gap:10px}
+  .track span{flex-shrink:0}
+  .track button:last-child{font-size:24px}
+  .section{gap:10px}
+  .layouts{gap:0}
+  #player{padding:0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+  .bar{height:104px;padding:37px 0 7px;gap:4px}
+  #now{flex:1;gap:9px}
+  #thumb{width:42px}
+  #now strong{font-size:14px}
+  #now small{font-size:12px}
+  .timeline{height:40px;gap:9px}
+  .timeline time{display:block;font-size:11px}
+  #seek{height:40px;touch-action:pan-y}
+  #toggle{width:46px;height:46px}
+  #prev{display:inline-flex}
+  .transport,.right{gap:0}
+  #count:not(:empty){position:absolute;top:-4px;right:0;padding:2px 5px;border-radius:14px;background:#f4bc95;color:#26241d;font-size:10px}
+  #notice{bottom:calc(116px + env(safe-area-inset-bottom))}
+  dialog{padding:18px;width:94vw;max-width:480px}
+  dialog button[aria-label=Close]{margin:-6px -6px 0 0}
+  #body li{gap:0}
+}
+@media(max-width:370px){
+  #thumb,.brand svg{display:none}
+  #pickers button{padding:9px 12px;font-size:13px}
+  nav #pickers button{padding:7px}
+  .intro h1{font-size:43px}
+  #body li button{min-width:38px}
+}
+@media(max-height:480px) and (orientation:landscape){
+  #welcome{display:grid;gap:0;min-height:0;padding:15px 0}
+  #welcome .sleeve{width:65%;margin-left:5%}
+  .intro h1{font-size:36px}
+  .intro p{margin:6px auto}
+  .intro small{margin-top:8px}
+}
+"""
+
+
 def render():
     page = (UI / "index.html").read_text(encoding="utf-8")
+    page = replace(page, 'width=device-width, initial-scale=1', 'width=device-width, initial-scale=1, viewport-fit=cover')
     # The file-only player has its own navigation, catalog and transport.
     page = re.sub(r"<!-- library-only -->.*?<!-- /library-only -->", "", page, flags=re.S)
     page = replace(page, r'<button id="artist".*?</button>', '<div id="artist"></div>')
-    css = (UI / "style.css").read_text(encoding="utf-8").split("/* Library player */")[0] + EXTRA
+    css = (UI / "style.css").read_text(encoding="utf-8").split("/* Library player */")[0] + EXTRA + MOBILE
     js = (ROOT / "web/portable.js").read_text(encoding="utf-8")
     if re.search(r"</script", js, re.I) or re.search(r"</style|@import|url\s*\(", css, re.I):
         raise ValueError("Expected self-contained script and styles")

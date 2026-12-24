@@ -12,6 +12,7 @@ mod json;
 #[cfg(target_os = "macos")]
 mod mac;
 mod organize;
+mod playlists;
 #[cfg(target_os = "macos")]
 mod output;
 mod probe;

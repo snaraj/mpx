@@ -46,6 +46,7 @@ function measure() {
 }
 
 async function run() {
+  let shortStarts=0;
   let generation = 1, total = large, pages = 0, blocked = 0, errors = 0, resume;
   const hold = new Promise(resolve=>{resume=resolve;});
   const ok = result => ({ok:true,result});
@@ -61,7 +62,9 @@ async function run() {
           if (req.after===200 && total===large) await hold;
           const end = Math.min(total,req.after+req.limit);
           pages++;
-          return ok({items:Array.from({length:end-req.after},(_,i)=>row(req.after+i+1,total)),
+          if(total===small&&!req.after)shortStarts++;
+          const display=total===small?{display_generation:version(shortStarts===1&&!req.after?2:3)}:{};
+          return ok({...display,items:Array.from({length:end-req.after},(_,i)=>row(req.after+i+1,total)),
             next:end===total?null:end});
         }
       }
@@ -168,6 +171,7 @@ async function run() {
     await p.click('#grid');
     await p.click('#library');
     await ready();
+    assert.equal(shortStarts,2,'Retry the first page on an intervening metadata edit');
     assert.equal(await grid.count(),176);
     assert(await pager.isHidden());
     await p.click('#list');

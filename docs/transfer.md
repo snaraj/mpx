@@ -137,3 +137,11 @@ deferred. Status 1 means errors or conflicts. Status 2 means invalid usage.
 A changed source or unsafe parent can stop a run. Retry after the tree settles.
 
 Run the isolated local tests with `python3 -B -m unittest -v tests.test_transfer`.
+
+## Incremental import
+
+On a trusted Mac, a scheduler can call `tools.watch.cycle(root, state, verify, receiver, publish)` every five minutes. Supply a canonical read-only source directory, a separate private state directory, a function that checks mount identity and restrictions on every call, a fixed argument array for the existing authenticated transfer receiver, and a blocking publication function. Raise on any failure. Never build commands from share contents. Use the same lock as manual imports.
+
+The watcher examines stable tracks and their local artwork, cue sheets and matching lyrics. It skips links and nested mounts, defers recent writes, compares recorded file signatures and transfers new items in bounded batches. It cannot detect a content change that preserves every signature field. The receiver compares bytes before accepting an existing name. A conflicting file stays untouched. A successful publish must refresh the index before the watcher records the batch. Lost acknowledgments cause safe retries. Removals on Windows never delete hosted music.
+
+Retain the private checkpoint and review aggregate conflict and rejection counts. A missing share or expired transport delays work until the next successful run. This is a copy-only importer. Correcting an existing recording requires a separate decision about which copy to preserve.

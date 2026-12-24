@@ -1,4 +1,5 @@
-// Standalone MPX. Files live only in this tab and are never written or uploaded.
+// Standalone MPX. Only explicit offline copies leave tab memory for IndexedDB.
+// Originals are read-only. All audio and images are served from local blobs.
 (() => {
 'use strict';
 const $=id=>document.getElementById(id);
@@ -151,7 +152,7 @@ function wave(t,v){
     p+=n+(n&1);
   }
 }
-async function inspect(file,images){
+async function inspect(file,images,dir=folder(file)){
   const t={file,tags:Object.create(null),format:ext(file).toUpperCase()};
   try{
     const v=new DataView(await file.slice(0,65536).arrayBuffer());
@@ -160,7 +161,8 @@ async function inspect(file,images){
     else if(text(v,0,4)==='RIFF'&&text(v,8,4)==='WAVE')wave(t,v);
   }catch{/* Incomplete metadata must not prevent trying the native decoder. */}
   const get=key=>t.tags[key]?.[0]||'';
-  const dir=folder(file),base=stem(file.name),number=base.match(/^(\d{1,3})[ ._-]+/);
+  t.dir=dir;
+  const base=stem(file.name),number=base.match(/^(\d{1,3})[ ._-]+/);
   const parts=base.slice(number?.[0].length||0).split(' - ');
   const artist=parts.length>1?parts.shift():'';
   t.title=get('title')||parts.join(' - ')||base;
@@ -180,7 +182,7 @@ async function inspect(file,images){
       if(!image)continue;
       if(!image.blob)image.blob=sidecar(image.file);
       t.art=await image.blob;
-      if(t.art)break;
+      if(t.art){t.side=t.art;break;}
     }
   }
   return t;
@@ -240,7 +242,7 @@ function trackRow(t,list=false){
   const label=list?join([t.title,t.artist,t.album,t.edition]):t.title;
   b.title=label;
   b.append(el('span',String(t.track||'–').padStart(2,'0')),el('b',label));
-  const add=button('+',()=>{queue.push(t);controls();notify('Added to queue');});
+  const add=button('+',()=>{queue.push(t);controls();checkpoint();notify('Added to queue');});
   add.className='';
   attr(add,'label','Queue '+t.title);
   add.title='Add to queue';
@@ -291,9 +293,38 @@ function browse(keep=false){
   select(keep&&results.includes(selected)?selected:results[0]);
 }
 
+// Session controls run against the same queue as the on-screen buttons.
+// Register each action separately because mobile browser support varies.
+const media=navigator.mediaSession;
+function mediaState(){
+  if(!media)return;
+  try{
+    media.playbackState=current?(audio.paused?'paused':'playing'):'none';
+    if(!current||!Number.isFinite(audio.duration)||audio.duration<=0)media.setPositionState?.();
+    else media.setPositionState?.({duration:audio.duration,playbackRate:audio.playbackRate,
+      position:Math.min(audio.currentTime,audio.duration)});
+  }catch{/* Some browsers only expose playback state. */}
+}
+function mediaTrack(t){
+  if(!media)return;
+  try{
+    const art=t&&(t.art||t.release.art);
+    media.metadata=t?new MediaMetadata({title:t.title,artist:t.artist,album:t.album,
+      artwork:art?[{src:artURLs.get(art),type:art.type}]:[]}):null;
+  }catch{/* Playback also works without system metadata. */}
+  mediaState();
+}
+// Restoring a paused player is read-only, including its asynchronous seek
+// and page lifecycle events. Queue edits still checkpoint independently.
+let resumeAt=0,passive=true;
+function checkpointPlayback(){
+  if(!passive)checkpoint();
+}
 function unload(){
+  resumeAt=0;
   audio.pause();
   audio.removeAttribute('src');
+  audio.preload='none';
   audio.load();
   if(mediaURL)URL.revokeObjectURL(mediaURL);
   mediaURL=null;
@@ -301,25 +332,35 @@ function unload(){
   $('seek').value=0;
 }
 function play(){
+  passive=false;
   const url=mediaURL;
   audio.play().catch(error=>{
     if(url===mediaURL&&error.name!=='AbortError')
       notify(error.name==='NotAllowedError'?'Press Play to begin.':'This browser could not play the file. Check the format or reopen your music.');
   });
 }
-function start(t,sequence=t.release.tracks){
+function start(t,sequence=t.release.tracks,restoreAt=null){
   unload();
   current=t;
   order=sequence;
   mediaURL=URL.createObjectURL(t.file);
   audio.src=mediaURL;
   now(t);
-  play();
+  if(restoreAt===null){
+    mediaTrack(t);
+    play();
+    checkpoint();
+  }else{
+    // Restore paused. No lock-screen metadata until the listener presses Play.
+    resumeAt=restoreAt;
+    audio.preload='metadata';
+    audio.load();
+  }
   controls();
 }
 function toggle(){
   if(!current){if(selected)start(selected);return;}
-  if(audio.paused)play();else audio.pause();
+  if(audio.paused){mediaTrack(current);play();}else audio.pause();
 }
 function advance(){
   const queued=queue.shift();
@@ -333,16 +374,38 @@ function advance(){
 $('play').onclick=()=>current===selected?toggle():start(selected);
 $('toggle').onclick=toggle;
 $('next').onclick=advance;
-$('prev').onclick=()=>{
+function previous(){
+  if(!current)return;
   const prior=order[order.indexOf(current)-1];
-  if(!prior||audio.currentTime>3){audio.currentTime=0;return;}
+  if(!prior||resumeAt>3||audio.currentTime>3){passive=false;resumeAt=0;audio.currentTime=0;return;}
   select(prior);start(prior,order);
-};
-$('seek').oninput=()=>{
-  if(Number.isFinite(audio.duration))audio.currentTime=audio.duration*Number($('seek').value)/100;
-};
+}
+$('prev').onclick=previous;
+function seek(seconds,restoring=false){
+  if(!current||!Number.isFinite(audio.duration)||!Number.isFinite(seconds))return;
+  if(!restoring)passive=false;
+  resumeAt=0;
+  audio.currentTime=Math.max(0,Math.min(seconds,audio.duration));
+}
+$('seek').oninput=()=>seek(audio.duration*Number($('seek').value)/100);
+if(media){
+  const actions={
+    play:()=>{if(audio.paused)toggle();},
+    pause:()=>audio.pause(),
+    stop:()=>{audio.pause();seek(0);},
+    previoustrack:previous,
+    nexttrack:()=>{if(!$('next').disabled)advance();},
+    seekto:e=>seek(e.seekTime),
+    seekbackward:e=>seek(audio.currentTime-(e.seekOffset||10)),
+    seekforward:e=>seek(audio.currentTime+(e.seekOffset||10))
+  };
+  for(const [action,run] of Object.entries(actions)){
+    try{media.setActionHandler(action,run);}catch{/* Unsupported action. */}
+  }
+}
 audio.ontimeupdate=()=>{
   if(Number.isFinite(audio.duration)&&audio.duration){
+    if(current&&!audio.paused&&Date.now()-lastCheckpoint>=10000)checkpoint();
     $('elapsed').textContent=time(audio.currentTime);
     $('seek').value=audio.currentTime*100/audio.duration;
   }
@@ -350,19 +413,23 @@ audio.ontimeupdate=()=>{
 audio.onloadedmetadata=()=>{
   if(!current||!Number.isFinite(audio.duration))return;
   current.duration=audio.duration;
+  if(resumeAt>0)seek(resumeAt<audio.duration?resumeAt:0,true);
+  mediaState();
   $('duration').textContent=time(current.duration);
   for(const row of document.querySelectorAll('.track')){
     if(rowTracks.get(row)===current)row.querySelector('time').textContent=time(current.duration);
   }
   controls();
 };
-audio.onpause=audio.onplay=controls;
+audio.onpause=audio.onplay=()=>{controls();mediaState();checkpointPlayback();};
+audio.onseeked=()=>{mediaState();checkpointPlayback();};
 audio.onended=()=>{if(current&&audio.ended)advance();};
 audio.onerror=()=>{if(current)notify('Cannot play this file. Try another format or reopen your music.');};
 
 function panel(title){
   const body=$('body');
   body.replaceChildren(el('h2',title));
+  attr($('panel'),'label',title);
   if(!$('panel').open)$('panel').showModal();
   return body;
 }
@@ -380,15 +447,28 @@ function showQueue(){
   const list=el('ol');
   queue.forEach((t,i)=>{
     const row=el('li');
-    const choose=button(join([t.title,t.artist,t.edition]),()=>{
+    const choose=button(t.title,()=>{
       queue.splice(i,1);$('panel').close();select(t);start(t);
     });
-    const remove=button('×',()=>{queue.splice(i,1);controls();showQueue();});
-    choose.className=remove.className='';
-    attr(remove,'label','Remove '+t.title);
-    row.append(choose,remove);list.append(row);
+    choose.append(el('small',join([t.artist,t.album,t.edition])));
+    const change=(label,symbol,to)=>{
+      const action=button(symbol,()=>{
+        queue.splice(i,1);
+        if(to!=null)queue.splice(to,0,t);
+        controls();checkpoint();showQueue();
+        body.querySelectorAll('li')[to??Math.min(i,queue.length-1)]?.firstChild.focus();
+      });
+      action.className='';
+      attr(action,'label',label+' '+t.title);
+      action.title=label;
+      action.disabled=to!=null&&(to<0||to>=queue.length);
+      return action;
+    };
+    choose.className='';
+    row.append(choose,change('Move up','↑',i-1),change('Move down','↓',i+1),change('Remove','×'));
+    list.append(row);
   });
-  body.append(list,button('Clear queue',()=>{queue=[];controls();showQueue();}));
+  body.append(list,button('Clear queue',()=>{queue=[];controls();checkpoint();showQueue();}));
 }
 $('queue').onclick=showQueue;
 for(const name of ['grid','list'])$(name).onclick=()=>{
@@ -400,7 +480,23 @@ let debounce;
 $('query').oninput=()=>{clearTimeout(debounce);debounce=setTimeout(()=>{limit=48;browse();},90);};
 $('more').onclick=()=>{limit+=48;browse(true);};
 
-function install(tracks){
+function releaseCollection(){
+  clearTimeout(debounce);
+  if($('panel').open)$('panel').close();
+  $('body').replaceChildren();
+  current=selected=null;
+  queue=[];order=[];library=[];results=[];limit=48;
+  unload();
+  mediaTrack(null);
+  for(const url of artURLs.values())URL.revokeObjectURL(url);
+  artURLs.clear();
+  for(const id of ['collection','tracks','hero','thumb','album','artist','edition','by','song','format'])
+    $(id).replaceChildren();
+  $('query').value='';
+  $('duration').textContent=time(NaN);
+  controls();
+}
+function install(tracks,state=null){
   const albums=new Map();
   for(const t of tracks){
     if(!albums.has(t.key))albums.set(t.key,{id:String(albums.size),tracks:[]});
@@ -412,22 +508,42 @@ function install(tracks){
     a.disc-b.disc||a.track-b.track||collator.compare(a.file.name,b.file.name));
   // A listener may have opened a dialog while this selection was loading.
   // Retire its callbacks together with the old files, only after a successful read.
-  if($('panel').open)$('panel').close();
-  $('body').replaceChildren();
-  unload();
-  for(const url of artURLs.values())URL.revokeObjectURL(url);
-  artURLs.clear();
-  current=selected=null;
-  queue=[];order=[];limit=48;
+  releaseCollection();
   library=Array.from(albums.values()).flatMap(a=>a.tracks);
+  (state?tracks:library).forEach((t,i)=>{t.index=i;});
   $('status').textContent=albums.size+' '+(albums.size===1?'release':'releases')+' · '+library.length+' '+(library.length===1?'track':'tracks');
   $('sources').append($('pickers'));
   $('openFolder').title=$('openFiles').title='Replace this collection and queue';
   $('welcome').hidden=true;
   for(const id of ['sources','search','shelf','player'])$(id).hidden=false;
-  $('query').value='';
   browse();
+  if(state){
+    const valid=i=>Number.isSafeInteger(i)&&i>=0&&i<library.length;
+    if(Array.isArray(state.queue)&&state.queue.every(valid))queue=state.queue.map(i=>tracks[i]);
+    if(valid(state.current)){
+      const t=tracks[state.current];
+      const sequence=Array.isArray(state.order)&&state.order.every(valid)&&state.order.includes(t.index)
+        ?state.order.map(i=>tracks[i]):t.release.tracks;
+      select(t);
+      start(t,sequence,Number.isFinite(state.position)&&state.position>0?state.position:0);
+    }
+    controls();
+  }
   window.scrollTo(0,0);
+}
+// Limit concurrent metadata reads on both import and restore.
+async function inspectAll(files,read){
+  let index=0,done=0;
+  const rows=new Array(files.length);
+  async function worker(){
+    while(index<files.length){
+      const i=index++;
+      rows[i]=await read(files[i]);
+      if(++done%100===0)$('status').textContent=done+' / '+files.length;
+    }
+  }
+  await Promise.all(Array.from({length:Math.min(6,files.length)},worker));
+  return rows;
 }
 async function openFiles(input){
   const files=Array.from(input.files);
@@ -440,32 +556,307 @@ async function openFiles(input){
       images.set(folder(file)+'/'+stem(file.name).toLowerCase(),{file});
   }
   tracks.sort((a,b)=>collator.compare(a.webkitRelativePath||a.name,b.webkitRelativePath||b.name));
+  if(busy)return;
   const previous=$('status').textContent;
-  $('openFiles').disabled=$('openFolder').disabled=true;
-  $('status').classList.add('busy');
+  setBusy(true);
   $('status').textContent='Reading '+tracks.length+'…';
   $('notice').hidden=true;
   try{
-    // Bound concurrent reads while keeping the picker order deterministic.
-    let index=0,done=0;
-    const rows=new Array(tracks.length);
-    async function worker(){
-      while(index<tracks.length){
-        const i=index++;
-        rows[i]=await inspect(tracks[i],images);
-        if(++done%100===0)$('status').textContent=done+' / '+tracks.length;
-      }
-    }
-    await Promise.all(Array.from({length:Math.min(6,tracks.length)},worker));
+    const rows=await inspectAll(tracks,file=>inspect(file,images));
+    checkpointPlayback();
+    linked=false;
     install(rows);
   }catch{
     $('status').textContent=previous;
     notify('Could not open this selection. Try another folder or a smaller batch.');
   }finally{
-    $('status').classList.remove('busy');
-    $('openFiles').disabled=$('openFolder').disabled=false;
+    setBusy(false);
   }
 }
+// One private offline selection per document. Store only audio and artwork
+// actually used by the selection. Never store a handle or write to a source.
+let busy=false,savedId=null,linked=false,lastCheckpoint=0,problem='';
+// Some local-file origins span multiple documents. Scope automatic reopen
+// to this path without writing the path itself to the database name.
+let db,dbName,writeFailed=false,revision=0;
+function setBusy(value){
+  busy=value;
+  $('openFiles').disabled=$('openFolder').disabled=$('manage').disabled=value;
+  $('status').classList.toggle('busy',value);
+  $('storage').hidden=!library.length&&!savedId;
+  $('localState').textContent=problem||(linked?'Saved in this browser':
+    savedId?'Session only · Another copy is saved':'Session only');
+  $('manage').textContent=linked?'Manage offline':savedId?'Saved copy':'Keep offline';
+}
+async function connect(create){
+  if(db)return db;
+  if(!dbName){
+    const path=new TextEncoder().encode(location.pathname);
+    const key=await crypto.subtle.digest('SHA-256',path);
+    dbName='mpx-portable-v1-'+Array.from(new Uint8Array(key),n=>n.toString(16).padStart(2,'0')).join('');
+  }
+  return new Promise((resolve,reject)=>{
+    const request=indexedDB.open(dbName,1);
+    let blocked=false,empty=false;
+    request.onblocked=()=>{blocked=true;reject();};
+    request.onupgradeneeded=()=>{
+      // A first visit must leave no database or consent marker behind.
+      if(!create||blocked){empty=true;request.transaction.abort();return;}
+      request.result.createObjectStore('player');
+    };
+    request.onerror=()=>empty?resolve(null):reject();
+    request.onsuccess=()=>{
+      const conn=request.result;
+      if(blocked){conn.close();return;}
+      conn.onversionchange=()=>{conn.close();db=null;};
+      conn.onclose=()=>{db=null;};
+      db=conn;
+      resolve(conn);
+    };
+  });
+}
+// State and audio share an atomic commit. Compare the saved generation inside
+// each write transaction so an older tab cannot undo deletion or replacement.
+function transaction(conn,mode,run){
+  return new Promise((resolve,reject)=>{
+    const tx=conn.transaction('player',mode),store=tx.objectStore('player');
+    const request=store.get('state');
+    let result,failure;
+    tx.oncomplete=()=>resolve(result);
+    tx.onabort=()=>reject(failure||tx.error);
+    request.onsuccess=()=>{
+      try{result=run(store,request.result);}
+      catch(error){failure=error;tx.abort();}
+    };
+  });
+}
+function update(expected,write){
+  return transaction(db,'readwrite',(store,state)=>{
+    if((state?.id??null)!==expected)throw Error();
+    write(store,state);
+  });
+}
+function progress(id){
+  return {id,queue:queue.map(t=>t.index),order:order.map(t=>t.index),
+    current:current?.index,position:resumeAt||audio.currentTime||0};
+}
+// Reload can tear down the page between the IndexedDB generation check
+// and its put. Keep just the latest uncommitted indices and time in this
+// tab. A record is usable only with its matching, still-saved collection.
+function discardPending(){
+  try{sessionStorage.removeItem(dbName);}catch{/* IndexedDB still works. */}
+}
+// Coalesce edits while a write is open. Only a completed transaction advances
+// revision. If it fails, none of its dependent edits can be submitted.
+let writing=null,queued=null;
+function persist(state){
+  const {id}=state;
+  // A reload can race the completion callback. In that case only our own
+  // in-flight commit, never another tab's next revision, can be the parent.
+  try{sessionStorage.setItem(dbName,JSON.stringify({base:revision,parent:writing?.token,state}));}
+  catch{discardPending();}
+  if(writing){queued=state;return;}
+  const next=revision+1;
+  const token=Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+  const snapshot={...state,revision:next,token};
+  writing=snapshot;
+  update(id,(store,previous)=>{
+    if(!Number.isSafeInteger(next)||(previous.revision??0)!==next-1)throw Error();
+    store.put(snapshot,'state');
+  }).then(()=>{
+    if(id!==savedId)return;
+    revision=next;
+    writing=null;
+    const latest=queued;
+    queued=null;
+    if(latest)persist(latest);
+    else discardPending();
+  },()=>{
+    if(id!==savedId)return;
+    writing=queued=null;
+    discardPending();
+    if(!linked)return;
+    writeFailed=true;
+    problem='Changes not saved. Reload to check the offline copy.';
+    setBusy(busy);
+  });
+}
+function checkpoint(){
+  if(!linked||writeFailed)return;
+  lastCheckpoint=Date.now();
+  persist(progress(savedId));
+}
+function recover(state){
+  let pending;
+  try{pending=JSON.parse(sessionStorage.getItem(dbName));}catch{/* Use committed state. */}
+  if(pending?.state?.id===state.id&&Number.isSafeInteger(pending.base)&&
+      (pending.base===revision||(pending.base+1===revision&&pending.parent&&pending.parent===state.token)))
+    return pending.state;
+  discardPending();
+}
+window.addEventListener('pagehide',checkpointPlayback);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)checkpointPlayback();});
+
+async function restore(){
+  setBusy(true);
+  try{
+    const conn=await connect(false);
+    if(!conn)return;
+    const entry=await transaction(conn,'readonly',(store,state)=>({state,files:store.get('files')}));
+    const data=entry.files.result;
+    let state=entry.state;
+    if(!data&&!state){discardPending();return;}
+    savedId=state?.id??null;
+    if(typeof savedId!=='string'||!savedId||data?.id!==savedId||
+        !Array.isArray(data.tracks)||!data.tracks.length)throw Error();
+    revision=state.revision??0;
+    const pending=recover(state);
+    if(pending)state=pending;
+    $('status').textContent='Opening saved music…';
+    const images=new Map(),empty=new Map();
+    const tracks=await inspectAll(data.tracks,async row=>{
+      const file=row.blob;
+      const size=file instanceof Blob?file.size:file instanceof ArrayBuffer&&file.byteLength;
+      if(!size||typeof row.name!=='string'||typeof row.dir!=='string')throw Error();
+      const t=await inspect(new File([file],row.name,{type:row.type}),empty,row.dir);
+      if(!t.art&&row.side!=null){
+        const image=data.art[row.side];
+        if(!images.has(image)){
+          const blob=image instanceof ArrayBuffer?new Blob([image]):image;
+          if(blob instanceof Blob&&blob.size<=16*1024*1024)images.set(image,sidecar(blob));
+        }
+        t.art=t.side=await images.get(image);
+      }
+      return t;
+    });
+    install(tracks,state);
+    linked=true;
+    if(state===pending)checkpoint();
+  }catch{
+    $('status').textContent='Local only';
+    problem=savedId?'Saved copy unreadable. Delete it or choose files.':'Browser storage unavailable';
+    notify(problem);
+  }finally{setBusy(false);}
+}
+async function snapshot(){
+  // A cloned File or a slice can still depend on the picker path in Chromium.
+  // Materialize every byte before opening the atomic replacement transaction.
+  // Small copies use buffers directly for WebKit stores without Blob support.
+  const buffers=storageSize()<=32*1024*1024;
+  async function copy(source){
+    if(buffers){
+      const bytes=await source.arrayBuffer();
+      if(bytes.byteLength!==source.size)throw Error();
+      return bytes;
+    }
+    const parts=[],chunk=2*1024*1024;
+    for(let offset=0;offset<source.size;offset+=chunk){
+      const bytes=await source.slice(offset,offset+chunk).arrayBuffer();
+      if(bytes.byteLength!==Math.min(chunk,source.size-offset))throw Error();
+      parts.push(new Blob([bytes]));
+    }
+    return new Blob(parts,{type:source.type});
+  }
+  const art=[],ids=new Map(),tracks=[];
+  for(const t of library){
+    $('localState').textContent='Copying '+(tracks.length+1)+' / '+library.length+'…';
+    if(t.side&&!ids.has(t.side)){
+      ids.set(t.side,art.length);
+      art.push(await copy(t.side));
+    }
+    tracks.push({name:t.file.name,dir:t.dir,type:t.file.type,blob:await copy(t.file),side:ids.get(t.side)});
+  }
+  return {tracks,art};
+}
+function storageSize(){
+  const covers=new Set(library.map(t=>t.side).filter(Boolean));
+  return library.reduce((n,t)=>n+t.file.size,0)+Array.from(covers).reduce((n,b)=>n+b.size,0);
+}
+async function saveOffline(){
+  if(busy||linked||!library.length)return;
+  $('panel').close();
+  setBusy(true);
+  $('localState').textContent='Saving offline copy…';
+  try{
+    await connect(true);
+    const id=Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+    const data=await snapshot();
+    data.id=id;
+    $('localState').textContent='Saving offline copy…';
+    await update(savedId,store=>{
+      store.put(data,'files');
+      store.put(progress(id),'state');
+    });
+    savedId=id;
+    discardPending();
+    revision=0;
+    writing=queued=null;
+    problem='';
+    writeFailed=false;
+    linked=true;
+    checkpoint();
+    notify('Saved in this browser. Reopen this file to listen.');
+  }catch{
+    problem='Copy not saved. Check storage or reload.';
+    notify('Could not save. Your original files are unchanged.');
+  }finally{setBusy(false);}
+}
+async function removeOffline(){
+  if(busy||!savedId)return;
+  $('panel').close();
+  setBusy(true);
+  try{
+    await update(savedId,store=>store.clear());
+    savedId=null;
+    writing=queued=null;
+    discardPending();
+    problem='';
+    if(linked){
+      linked=false;
+      releaseCollection();
+      for(const id of ['sources','search','shelf','player'])$(id).hidden=true;
+      $('welcome').hidden=false;
+      $('welcome').querySelector('small').before($('pickers'));
+      $('openFolder').title=$('openFiles').title='';
+      $('status').textContent='Local only';
+      window.scrollTo(0,0);
+    }
+    notify('Offline copy and queue deleted.');
+  }catch{
+    problem='Deletion failed. Reload to check the offline copy.';
+    notify(problem);
+  }finally{setBusy(false);}
+}
+$('manage').onclick=()=>{
+  const body=panel('Offline music'),actions=el('div',null,'options');
+  if(!linked&&library.length){
+    const size=storageSize();
+    const tracks=library.length===1?'1 track':library.length+' tracks';
+    body.append(el('p',tracks+' · '+Math.ceil(size/1048576)+' MiB of audio and artwork'));
+    body.append(el('p','Copy this selection, file and folder names, queue and listening position into this browser? Anyone with this profile may be able to access them. Use a private device.'));
+    body.append(el('p','Reopens paused. Clearing browser data or running low on space can remove this copy. Keep your originals.'));
+    if(savedId)body.append(el('p','Saving replaces the previous offline selection and its queue.'));
+    const save=button(savedId?'Replace saved copy':'Save on this device',saveOffline);
+    save.classList.add('primary');
+    actions.append(save);
+  }else body.append(el('p','Your music, queue and position are saved in this browser. Open a new selection to listen for one session or replace this copy.'));
+  if(savedId){
+    const remove=button('Delete offline copy',()=>{
+      const confirm=panel('Delete offline copy?');
+      confirm.append(el('p','Remove all saved music, artwork, queue and progress from this browser. Your original files stay untouched.'+
+        (linked?' Playback will stop.':'')));
+      const yes=button('Delete now',removeOffline);
+      yes.classList.add('danger');
+      const options=el('div',null,'options');
+      options.append(button('Cancel',()=>$('panel').close()),yes);
+      confirm.append(options);
+    });
+    remove.classList.add('danger');
+    actions.append(remove);
+  }
+  body.append(actions);
+};
+void restore();
 $('files').accept=[...formats,...pictures].map(name=>'.'+name).join(',');
 $('openFolder').hidden=!('webkitdirectory' in $('folder'));
 for(const name of ['folder','files']){

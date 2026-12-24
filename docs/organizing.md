@@ -29,14 +29,43 @@ Values are trimmed. Comparisons use Unicode lowercase and preserve accents. Repe
 
 Field names are lowercased. Spaces, hyphens, underscores and dots become a single underscore between words. For example, `My Group` and `my-group` both become `my_group`. Common aliases include `ALBUMARTIST` for `album_artist` and `Record Label` for `label`. MPX collects usable values from tag arrays first and fills missing standard fields from the catalog. Blank strings, nulls and absent fields contribute no value. Track and disc numbers of zero in catalog summaries are treated as missing.
 
-Replaced recordings require refreshing an older collection window before editing. The overlay affects Organize and the tags in track details. Catalog summaries, regular search, artist pages and audio properties continue to use the source catalog. Technical fields such as codec, sample rate, size and duration are read-only. Identifiers, paths, artwork and lyrics are excluded from edits.
+Refresh an older collection window before editing replaced recordings. Edits change what MPX displays and searches. Copy IDs, release membership, track order, audio bytes, recording versions and artwork stay the same. Two editions keep their original groups even if you give them the same name. Technical fields such as codec, sample rate, size and duration are read-only. Identifiers, paths, artwork and lyrics are excluded from edits.
 
 MPX saves changes by copy ID in `organize.mpx` in the state directory. Edits survive row reordering and temporary absence if a copy returns with the same ID. A different ID will not inherit them. A writer rechecks the preview revision and count under a lock and publishes the checksummed overlay by atomic replacement. Keep this file with the state backup.
+
+## Where changes appear
+
+Choose **Collection** again to refresh a previously loaded view. Open **Recording details** to see which fields have MPX edits. Saved offline copies keep their own metadata.
+
+- Collection summaries use the first value of title, artist, album artist, album, year and edition. To replace a caption, choose **Replace**. **Add** keeps the original first value.
+- Normal library search matches word prefixes across those six fields, genre and composer. All edited values in those fields can match. Replacing a value removes its old search terms unless another field still supplies them. Use Organize to search arbitrary fields.
+- An artist edit also changes the album artist caption when the recording inherited it from the artist. An explicit album artist credit stays independent. A year override takes precedence over an edited date. A catalogue number can supply the edition when no edition or version tag was present.
+- Artist pages use edited credits, dates, genres, labels and local biographical text. Release counts still use the original release IDs. The gallery and release list use the first matching copy for captions. Edit the entire release for a consistent album name.
+
+If an edit file cannot be verified, MPX shows source data and flags the fallback in details. It leaves the damaged file untouched and refuses organizer writes. Preparing a recording for playback still uses its original bytes.
+
+## Local notes and lyrics
+
+Enter short text through **Other field…** or use existing tags. To change a source entry, select the field listed in its tags. The following fields have dedicated places in the recording and artist views.
+
+| Field | Where it appears |
+| --- | --- |
+| `track_notes`, `description`, `comment` | Recording notes for that copy |
+| `album_notes`, `liner_notes`, `album_description` | Album notes in recording details |
+| `artist_notes`, `artist_bio` | Artist and recording details |
+| `artist_alias`, `artist_origin`, `artist_country` | Artist information |
+| `work`, `movement`, `recording_location`, `language` | Recording facts, alongside credits and dates |
+
+The connected recording view also looks for album notes on up to 32 other tracks in the same release, reading at most 2 MiB of catalog records and showing up to four distinct entries of at most 8 KiB each. A comment on a different track stays with that track. MPX uses local tags and supplied notes. It never looks up a biography or fetches lyrics.
+
+**Lyrics** shows a device import for this recording version first. Otherwise the connected view prefers timed embedded text, then a timed sibling file with the same base name and a `.lrc` or `.LRC` extension, then embedded plain text or the sibling text. Sibling files are limited to 256 KiB and support UTF-8 or UTF-16 with a byte order mark. Saved copies can use their embedded text and device imports.
+
+LRC line timestamps support offsets, repeated times and simultaneous lines. Enhanced LRC markers such as `<00:12.50>` can highlight individual words where the file supplies their times. Select a line to seek when the same recording is playing on this device. Plain text remains readable without timing.
 
 ## Limits
 
 - The interface shows 40 tracks per page and accepts up to 24 filters, 32 saved views per source and 32 values per edit. The service returns up to 200 facet entries. Use the column's Find box to surface less frequent values.
-- The service allows 16 query words and 32 filters. Search uses substrings without a query language. Numeric thresholds compare finite numbers. Other thresholds compare lowercase text in lexical order.
+- Organize allows 16 query words and 32 filters. Its search uses substrings without a query language. Numeric thresholds compare finite numbers. Other thresholds compare lowercase text in lexical order.
 - Normalized field names are limited to 64 UTF-8 bytes. The index accepts up to 64 distinct original strings per track and field, each up to 1,024 bytes. Oversized source values stay in the original tags. Add and Remove refuse to overwrite an incompletely indexed field. Keep long notes outside the organizer.
 - The overlay is limited to 64 MiB, 128 edited fields, one million track-field overrides and eight million value assignments. An empty override still occupies a track-field entry. Absent copies still count toward the limits.
 

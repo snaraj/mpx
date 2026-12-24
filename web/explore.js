@@ -12,6 +12,9 @@ const byYear = (a,b) => byName.compare(yearOf(a), yearOf(b)) ||
   byName.compare(a.album || '', b.album || '') || byName.compare(a.edition || '', b.edition || '');
 const hasArt = t => typeof t?.cover === 'string' && /^[a-f0-9]{64}$/.test(t.cover);
 const duration = t => Number.isFinite(t.audio?.duration) && t.audio.duration > 0 ? stamp(t.audio.duration) : '';
+const namesOf = t => clean([t.artist, t.album_artist, t.artist_names || []]);
+const artistNotes = /^(artistnotes|artistdescription|artistcomment)$/;
+const albumNotes = /^(albumdescription|albumnotes|linernotes|albumreview|albumcomment|releasenotes)$/;
 const biography = /^(artistbio|artistbiography|bio|biography)$/;
 const importLimit = 512 * 1024;
 
@@ -81,8 +84,8 @@ function collectionStory(name, releases, scope) {
 }
 
 function embedded(t) {
-  const values = tags([t], /^(?:(?:un)?sync(?:ed|hroni[sz]ed)?lyrics|lyrics?|uslt|sylt|lrc|©lyr)(?:[a-z]{3})?$/);
-  return values.find(text => /\[\d{1,5}:[0-5]\d/.test(text)) || values[0] || '';
+  const values = tags([t], /^(?:(?:un)?sync(?:ed|hroni[sz]ed)?lyrics|lyrics?(?:(?!url)[a-z]{3})?|uslt|lrc|©lyr)$/);
+  return values.find(value => parseLrc(value).length) || values[0] || '';
 }
 
 // Preparation fills in sha256, but the catalog generation stays the same.
@@ -126,7 +129,9 @@ function parseLrc(text) {
   const rows = [];
   const offset = Number(text.match(/^\s*\[offset:\s*([+-]?\d{1,9})\s*\]\s*$/im)?.[1] || 0);
   const marker = /\[(\d{1,5}):([0-5]\d)(?:[.:](\d{1,3}))?\]\s*/y;
-  let length = 0, previous;
+  const seconds = m => Math.max(0, (+m[1] * 60 + +m[2]) * 1000 +
+    Number((m[3] || '').padEnd(3,'0')) - offset) / 1000;
+  let length = 0, segments = 0, previous;
   for (const raw of text.split(/\r\n?|\n/)) {
     const line = raw.trim();
     if (!line || /^\[(ar|al|ti|au|by|re|ve|length|offset|la):.*\]$/i.test(line)) continue;
@@ -136,21 +141,40 @@ function parseLrc(text) {
       marker.lastIndex = position;
       const m = marker.exec(line);
       if (!m) break;
-      const ms = (+m[1] * 60 + +m[2]) * 1000 + Number((m[3] || '').padEnd(3,'0'));
-      times.push(Math.max(0, ms - offset) / 1000);
+      times.push(seconds(m));
       position = marker.lastIndex;
     }
     if (!times.length) {
-      if (previous) previous.text += '\n' + line;
+      if (previous) {
+        previous.text += '\n' + line;
+        previous.parts = null;
+      }
       else return []; // Preserve mixed text without inventing a start time.
       continue;
     }
-    const words = line.slice(position).replace(/<\d{1,5}:[0-5]\d(?:\.\d{1,3})?>/g, '');
+    // Enhanced LRC marks the starts of individual words or syllables.
+    // Never synthesize timings for repeats or non-monotonic markers.
+    const content = line.slice(position);
+    const inline = /<(\d{1,5}):([0-5]\d)(?:[.:](\d{1,3}))?>/g;
+    const words = content.replace(inline, '');
+    let parts;
+    if (times.length === 1 && words !== content && segments < 12000) {
+      let start = 0, time = times[0];
+      parts = [];
+      for (const m of content.matchAll(inline)) {
+        const next = seconds(m);
+        if (next < time || ++segments > 12000) { parts = null; break; }
+        if (m.index > start) parts.push({time, text:content.slice(start, m.index)});
+        start = m.index + m[0].length;
+        time = next;
+      }
+      if (parts) parts.push({time, text:content.slice(start)});
+    }
     length += times.length * words.length;
     // A short input can repeat a large line many times. Fall back to plain text.
     if (rows.length + times.length > 6000 || length > 2 * 1024 * 1024) return [];
     for (const time of times) {
-      previous = {time, text:words};
+      previous = {time, text:words, parts};
       rows.push(previous);
     }
   }
@@ -217,11 +241,12 @@ export function explore({panel, el, button, call, audio, select, items, current,
     const matches = () => {
       const playing = current();
       return !remote() && playing?.id === t.id &&
+        (!playing.version || !t.version || t.version === playing.version) &&
         (!playing.sha256 || !t.sha256 || t.sha256 === playing.sha256);
     };
     const groups = [];
     for (const row of rows) {
-      if (groups.at(-1)?.time !== row.time) groups.push({time:row.time, nodes:[]});
+      if (groups.at(-1)?.time !== row.time) groups.push({time:row.time, nodes:[], phrases:[]});
       if (!row.text) continue; // A blank cue ends the previous highlight.
       const b = action('', 'lyric-line', () => {
         if (!matches()) return sync();
@@ -231,8 +256,16 @@ export function explore({panel, el, button, call, audio, select, items, current,
         } catch { hint.textContent = 'Seeking is unavailable for this recording.'; }
       });
       b.dataset.time = String(row.time);
-      const words = el('span', row.text);
+      const words = el('span', row.parts ? null : row.text);
       words.dir = 'auto';
+      if (row.parts) {
+        const cues = row.parts.map(part => {
+          const node = el('span', part.text, 'lyric-part');
+          words.append(node);
+          return {time:part.time, node};
+        });
+        groups.at(-1).phrases.push({cues, active:-1});
+      }
       b.append(el('time', stamp(row.time)), words);
       groups.at(-1).nodes.push(b);
       lines.append(b);
@@ -247,6 +280,21 @@ export function explore({panel, el, button, call, audio, select, items, current,
       following = value;
       follow.setAttribute('aria-pressed', String(value));
       if (value) center();
+    }
+    function highlight(group, now) {
+      for (const phrase of group?.phrases || []) {
+        const {cues, active} = phrase;
+        let low = 0, high = cues.length;
+        while (low < high) {
+          const mid = (low + high) >> 1;
+          if (cues[mid].time <= now) low = mid + 1;
+          else high = mid;
+        }
+        if (active === low - 1) continue;
+        cues[active]?.node.classList.remove('sounding');
+        phrase.active = low - 1;
+        cues[phrase.active]?.node.classList.add('sounding');
+      }
     }
     function sync() {
       if (signal.aborted) return;
@@ -265,7 +313,9 @@ export function explore({panel, el, button, call, audio, select, items, current,
         if (groups[mid].time <= now) low = mid + 1;
         else high = mid;
       }
+      highlight(groups[low - 1], now);
       if (index === low - 1) return;
+      highlight(groups[index], -1);
       for (const node of groups[index]?.nodes || []) {
         node.classList.remove('active');
         node.removeAttribute('aria-current');
@@ -287,7 +337,7 @@ export function explore({panel, el, button, call, audio, select, items, current,
       audio.addEventListener(event, sync, {signal});
     }
     // A paused device can lose ownership without a media element event.
-    const ownership = setInterval(sync, 500);
+    const ownership = setInterval(sync, groups.some(group => group.phrases.length) ? 80 : 500);
     signal.addEventListener('abort', () => clearInterval(ownership), {once:true});
     setFollowing(true);
     sync();
@@ -328,7 +378,7 @@ export function explore({panel, el, button, call, audio, select, items, current,
     async function loadOriginal() {
       const text = embedded(t);
       if (offline) return {text, source:text ? 'embedded' : 'none'};
-      try { return await call('lyrics', {track:t.id}, signal); }
+      try { return await call('lyrics', {track:t.id, version:t.version || undefined, prefer_timed:true}, signal); }
       catch { return {text, source:text ? 'embedded' : 'none', unavailable:true}; }
     }
     async function display(custom) {
@@ -411,11 +461,14 @@ export function explore({panel, el, button, call, audio, select, items, current,
       for (const t of items()) accept(t);
       return true;
     }
-    let after = 0, loaded = 0;
+    let after = 0, loaded = 0, generation;
     try {
       do {
         const result = await call('search', {query, after, limit:200}, page.signal);
         if (!page.alive()) return false;
+        const nextGeneration = result.display_generation || result.items[0]?.catalog_generation;
+        if (after && result.items.length && generation !== nextGeneration) return false;
+        generation = nextGeneration;
         for (const t of result.items) {
           // Some page boundaries repeat the preceding cursor row.
           if (after && Number.isSafeInteger(t.seq) && t.seq <= after) continue;
@@ -611,12 +664,23 @@ export function explore({panel, el, button, call, audio, select, items, current,
     if (recording) {
       const [t] = tracks;
       field('Artist', [t.artist]);
+      field('Additional artists', [t.artist_names || []]);
       if (key(t.album_artist) !== key(t.artist)) field('Album artist', [t.album_artist]);
       field('Date', tags(tracks, /^(date|releasedate)$/));
       field('Original date', tags(tracks, /^(originaldate|originalyear)$/));
       field('Catalogue', tags(tracks, /^(catalognumber|cataloguenumber|catalognr|catalogno)$/));
-    } else field('Years', years);
+      field('Work', tags(tracks, /^(work|worktitle|grouping)$/));
+      field('Movement', tags(tracks, /^(movement|movementname|movementnumber)$/));
+      field('Recorded at', tags(tracks, /^(recordinglocation|recordingvenue|recordingstudio|venue)$/));
+      field('Language', tags(tracks, /^language$/));
+    } else {
+      field('Years', years);
+      field('Also credited as', [info.aliases || [], tags(tracks, /^(artistalias|artistaliases|artistaka)$/)]);
+      field('Artist location', [info.origins || [], tags(tracks, /^(artistcountry|artistorigin|artistlocation)$/)]);
+    }
     field('Genres', [info.genres || [], tags(tracks, /^genre$/)]);
+    field('Style', tags(tracks, /^(style|subgenre)$/));
+    field('Mood', tags(tracks, /^mood$/));
     field('Labels', [info.labels || [], tags(tracks, /^(recordlabel|label|publisher|organization)$/)]);
     field('Composers', [composers, info.composers || []]);
     if (recording || !info.credits) {
@@ -659,7 +723,7 @@ export function explore({panel, el, button, call, audio, select, items, current,
 
   function technical(t, offline) {
     const box = el('details', null, 'folio-technical');
-    box.append(el('summary', 'Technical details & raw tags'));
+    box.append(el('summary', t.edited_fields?.length ? 'Technical details & edited tags' : 'Technical details & raw tags'));
     const audio = t.audio || {};
     const codec = t.mime && t.audio && format ? format(t) : t.mime;
     const file = join([codec, audio.channels && audio.channels + ' ch']);
@@ -725,12 +789,19 @@ export function explore({panel, el, button, call, audio, select, items, current,
       const waiting = message('Reading recording details…');
       root.append(waiting);
       try {
-        const detail = await call('detail', {track:selected.id}, page.signal);
+        const detail = await call('detail', {track:selected.id, context:true}, page.signal);
         if (!alive()) return;
         if (detail?.id !== selected.id || (selected.version && selected.version !== detail.version) ||
             (selected.sha256 && selected.sha256 !== detail.sha256)) {
           status = 'This recording has changed. Refresh the collection to see its new details.';
-        } else t = {...selected, ...detail};
+        } else {
+          // A reset can legitimately remove optional fields from a fresh
+          // detail. Do not resurrect old edits from a cached selection.
+          t = {...selected, ...detail};
+          for (const field of ['artist_names', 'edited_fields', 'release_notes', 'source_tags_only']) {
+            if (!Object.hasOwn(detail, field)) delete t[field];
+          }
+        }
       } catch {
         status = 'Recording details are unavailable. Showing the collection entry.';
       }
@@ -746,7 +817,7 @@ export function explore({panel, el, button, call, audio, select, items, current,
     const body = hero(page, hasArt(t) ? t : tracks.find(hasArt), offline, heading, t.album, pairs);
     const tools = el('div', null, 'folio-actions');
     const back = () => recording(selected, offline);
-    const names = clean([t.artist, t.album_artist]);
+    const names = namesOf(t);
     for (const name of names) {
       const about = action('', 'folio-artist', () => artist(t, offline, back, name));
       about.setAttribute('aria-label', 'About the artist · ' + name);
@@ -756,16 +827,25 @@ export function explore({panel, el, button, call, audio, select, items, current,
     tools.append(action('Lyrics', 'explore-chip', () => lyrics(t, offline, back)));
     body.append(tools);
     if (status) root.append(message(status));
+    else if (Array.isArray(t.edited_fields) && t.edited_fields.length) {
+      root.append(words('p', 'Edited in MPX · ' + t.edited_fields.map(name => name.replaceAll('_', ' ')).join(', '),
+        'folio-edited'));
+    }
     const incomplete = !offline && partial();
     if (incomplete) root.append(message('Connections reflect the recordings loaded so far.'));
     const {column, rail} = columns(root);
     const seen = editorial(page, column, t.notes, tracks, t, offline);
     for (const [label, pattern] of [
-      ['Recording notes', /^(description|trackdescription|synopsis|notes|comment|comments|comm)$/],
-      ['Album notes', /^(albumdescription|albumnotes|linernotes|albumreview)$/],
-      ['Artist biography', biography]
+      ['Recording notes', /^(description|trackdescription|tracknotes|recordingnotes|synopsis|notes|comment|comments|comm)$/],
+      ['Album notes', albumNotes],
+      ['Artist biography', biography],
+      ['Artist notes', artistNotes]
     ]) {
       for (const copy of tags([t], pattern)) passage(column, seen, label, copy);
+    }
+    const siblings = tracks.filter(row => row.id !== t.id);
+    for (const copy of clean([t.release_notes || [], tags(siblings, albumNotes)])) {
+      passage(column, seen, 'Album notes from this release', copy);
     }
     if (!seen.size) {
       const scope = offline ? 'your saved selection' : incomplete ? 'the loaded selection' : 'your collection';
@@ -848,14 +928,14 @@ export function explore({panel, el, button, call, audio, select, items, current,
     const tracks = new Map();
     const target = key(name);
     const accept = item => {
-      if (key(item.album_artist) === target || key(item.artist) === target) tracks.set(item.id, item);
+      if (namesOf(item).some(name => key(name) === target)) tracks.set(item.id, item);
     };
     const [info, complete] = await Promise.all([
       offline ? null : Promise.resolve().then(() => call('artist', {name}, page.signal)).catch(() => null),
       browse(Array.from(name).slice(0,256).join(''), offline, page, accept, summary)
     ]);
     if (!alive()) return;
-    if (t.id && (offline || !complete || tracks.has(t.id))) accept(t);
+    if (t.id && (offline || !complete) && !tracks.has(t.id)) accept(t);
     const all = [...tracks.values()];
     const releases = new Map();
     for (const track of all) {
@@ -881,6 +961,7 @@ export function explore({panel, el, button, call, audio, select, items, current,
     }
     if (!complete) root.append(message('Could not load the complete discography. Showing available tracks.'));
     if (!offline && !info) root.append(message('Artist details are unavailable. Showing loaded tags.'));
+    if (info?.source_tags_only) root.append(message('Showing source tags. MPX edits are unavailable.'));
     const {column, rail} = columns(root);
     const notes = new Map();
     if (!info?.notes?.length) {
@@ -897,6 +978,9 @@ export function explore({panel, el, button, call, audio, select, items, current,
     const seen = editorial(page, column, entries, [...album.values()], t, offline);
     const bio = text(info?.bio) || tags(all, biography)[0];
     passage(column, seen, 'Biography', bio, 'artist-bio');
+    for (const copy of clean([info?.artist_notes || [], tags(all, artistNotes)])) {
+      passage(column, seen, 'Artist notes', copy);
+    }
     if (!seen.size) {
       const scope = offline ? 'your saved selection' : complete ? 'your collection' : 'the loaded selection';
       passage(column, seen, 'From the collection', collectionStory(name, [...releases.values()].map(rows => rows[0]), scope));
@@ -919,7 +1003,7 @@ export function explore({panel, el, button, call, audio, select, items, current,
     const groups = new Map();
     const complete = await browse('', offline, page, t => {
       const names = new Map();
-      for (const name of clean([t.album_artist, t.artist])) names.set(key(name), name);
+      for (const name of namesOf(t)) names.set(key(name), name);
       for (const [id, name] of names) {
         if (!groups.has(id)) groups.set(id, {name, releases:new Set(), tracks:0});
         const group = groups.get(id);

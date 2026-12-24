@@ -4,6 +4,7 @@ use crate::{
     codec::{base64, digest, sha256},
     extra,
     json::{self, object, Value as V},
+    organize::{Cache, Inheritance, Overlay},
     probe, room,
     storage::*,
     Result,
@@ -94,7 +95,11 @@ fn art(dir: &Path, bytes: &[u8]) -> Result<String> {
 }
 fn fold(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for c in s.chars().flat_map(char::to_lowercase) {
+    fold_chars(s.chars(), &mut out);
+    out
+}
+fn fold_chars(chars: impl Iterator<Item = char>, out: &mut String) {
+    for c in chars.flat_map(char::to_lowercase) {
         let c = match c {
             'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
             'ç' | 'ć' | 'č' => 'c',
@@ -112,7 +117,6 @@ fn fold(s: &str) -> String {
         };
         out.push(c)
     }
-    out
 }
 fn label(t: &BTreeMap<String, Vec<String>>, keys: &[&str], fallback: &str) -> String {
     keys.iter()
@@ -330,26 +334,56 @@ impl Vocabulary {
         self.labels.insert(value.clone());
         value
     }
-    fn tokenize(&mut self, text: &str) -> Result<Box<[u32]>> {
+    fn tokenize(&mut self, data: &V, tags: &V) -> Result<Box<[u32]>> {
         let mut tokens = Vec::new();
-        for word in text.split_whitespace() {
-            let idx = match self.terms.get(word) {
-                Some(i) => *i,
-                None => {
-                    let idx = u32::try_from(self.words.len()).map_err(|_| BAD)?;
-                    let label: Arc<str> = word.into();
-                    self.words.push(label.clone());
-                    self.terms.insert(label, idx);
-                    idx
-                }
+        let mut folded = String::new();
+        // Keep the field in the low bits of each posting. A replacement
+        // shadows only that field, even when two fields share the same word.
+        for (field, name) in SEARCH.iter().enumerate() {
+            let value = if matches!(*name, "genre" | "composer") {
+                tags.get(name)
+                    .and_then(V::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(V::as_str)
+                    .map(str::trim)
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("")
+            } else {
+                string(data, name)?
             };
-            tokens.push(idx);
+            folded.clear();
+            fold_chars(value.chars().take(1024), &mut folded);
+            for word in folded.split_whitespace() {
+                let idx = match self.terms.get(word) {
+                    Some(i) => *i,
+                    None => {
+                        let idx = u32::try_from(self.words.len()).map_err(|_| BAD)?;
+                        let label: Arc<str> = word.into();
+                        self.words.push(label.clone());
+                        self.terms.insert(label, idx);
+                        idx
+                    }
+                };
+                tokens.push(idx.checked_mul(SEARCH.len() as u32).ok_or(BAD)? + field as u32);
+            }
         }
         tokens.sort_unstable();
         tokens.dedup();
         Ok(tokens.into_boxed_slice())
     }
 }
+const SEARCH: [&str; 8] = [
+    "title",
+    "artist",
+    "album_artist",
+    "album",
+    "year",
+    "edition",
+    "genre",
+    "composer",
+];
+
 struct Row {
     seq: usize,
     offset: u64,
@@ -360,8 +394,65 @@ struct Row {
     artist: Arc<str>,
     album_artist: Arc<str>,
     release: Arc<str>,
+    inheritance: Inheritance,
 }
+// Never derive identity, ordering or transport fields from editable text.
+impl Row {
+    fn edits<'a>(&self, overlay: &'a Overlay, pos: usize, name: &str) -> Option<&'a [Arc<str>]> {
+        overlay
+            .values(pos, name)
+            .or_else(|| self.inheritance.values(overlay, pos, name))
+    }
+
+    fn summary(&self, overlay: &Overlay, pos: usize, data: &mut V) {
+        if overlay.is_empty() {
+            return;
+        }
+        let V::Object(fields) = data else { return };
+        let mut credits = Vec::new();
+        let mut budget = 4096;
+        for name in &SEARCH[..6] {
+            if let Some(values) = self.edits(overlay, pos, name) {
+                let label = values.first().map_or("", AsRef::as_ref);
+                let value = if *name == "year" && overlay.values(pos, "year").is_none() {
+                    V::from(label.chars().take(4).collect::<String>())
+                } else {
+                    V::from(label)
+                };
+                fields.insert((*name).into(), value);
+                if matches!(*name, "artist" | "album_artist") {
+                    for other in values.iter().skip(1) {
+                        if other.len() <= budget && !credits.contains(other) {
+                            budget -= other.len();
+                            credits.push(other.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if !credits.is_empty() {
+            fields.insert(
+                "artist_names".into(),
+                V::Array(credits.iter().map(|c| V::from(c.as_ref())).collect()),
+            );
+        }
+    }
+
+    fn by_artist(&self, overlay: &Overlay, pos: usize, target: &str) -> bool {
+        [
+            ("artist", &self.artist),
+            ("album_artist", &self.album_artist),
+        ]
+        .into_iter()
+        .any(|(field, base)| match self.edits(overlay, pos, field) {
+            Some(values) => values.iter().any(|v| v.to_lowercase() == target),
+            None => base.as_ref() == target,
+        })
+    }
+}
+
 struct Index {
+    edits: Arc<Mutex<Cache>>,
     facets: std::sync::OnceLock<Result<crate::organize::Organizer>>,
     rows: Vec<Row>,
     vocabulary: Vec<Arc<str>>,
@@ -417,17 +508,14 @@ impl Index {
     // Return at most the first window, even for a library of millions.
     // Project just one row per release, and stop early on unusually large
     // compilations. No cached label is ever a playable track.
-    fn shelf(&self, dir: &Path, previous: &str) -> Result<V> {
-        if previous == self.generation {
-            return Ok(V::Null);
-        }
+    fn shelf(&self, dir: &Path, edits: &Overlay) -> Result<V> {
         let mut cards = Vec::new();
         let mut seen = HashSet::new();
         let mut pictures = BTreeMap::new();
         let mut budget = 768 * 1024;
         let mut captions = 256 * 1024;
         let mut remaining = 4usize << 20;
-        for row in self.rows.iter().take(8192) {
+        for (pos, row) in self.rows.iter().take(8192).enumerate() {
             if !seen.insert(row.release.as_ref()) {
                 continue;
             }
@@ -440,8 +528,11 @@ impl Index {
                 break;
             }
             remaining -= length;
-            let item = self.raw(row)?;
-            let data = item.get("data").ok_or(IO)?;
+            let V::Object(mut entry) = self.raw(row)? else {
+                return Err(IO);
+            };
+            let mut data = entry.remove("data").ok_or(IO)?;
+            row.summary(edits, pos, &mut data);
             let mut card = BTreeMap::new();
             for field in [
                 "release",
@@ -459,7 +550,7 @@ impl Index {
                 captions -= size;
                 card.insert(field.to_owned(), value.clone());
             }
-            if let Ok(hash) = string(data, "cover") {
+            if let Ok(hash) = string(&data, "cover") {
                 if budget >= 8192 && self.covers.contains(hash) && !pictures.contains_key(hash) {
                     if let Ok(bytes) = derivative(dir, hash, "tiny") {
                         budget -= bytes.len();
@@ -610,13 +701,16 @@ impl Index {
             } else {
                 vocab.label(&album_artist.to_lowercase())
             };
+            string(item, "words")?;
+            let tags = item.get("tags").ok_or(IO)?;
             rows.push(Row {
                 offset,
                 seq,
                 id,
                 rel: Path::new(string(item, "path")?).into(),
                 sig: string(item, "sig")?.into(),
-                words: vocab.tokenize(string(item, "words")?)?,
+                words: vocab.tokenize(data, tags)?,
+                inheritance: Inheritance::new(tags),
                 artist: artist_key,
                 album_artist: album_key,
                 release: vocab.label(string(data, "release")?),
@@ -630,6 +724,7 @@ impl Index {
             }
         }
         Ok(Self {
+            edits: Arc::default(),
             facets: std::sync::OnceLock::new(),
             file: snapshot.file,
             stamp: snapshot.stamp,
@@ -654,6 +749,7 @@ impl Index {
                         value.get("tags").ok_or(IO)?,
                     )?;
                 }
+                facets.share_cache(&self.edits);
                 Ok(facets)
             })
             .as_ref()
@@ -668,13 +764,58 @@ impl Index {
     fn raw(&self, row: &Row) -> Result<V> {
         parse(&frame_at(&self.file, row.offset)?.bytes)
     }
-    fn detail(&self, row: &Row) -> Result<V> {
-        let entry = self.raw(row)?;
-        let mut data = entry.get("data").ok_or(IO)?.clone();
+    fn overlay(&self, dir: &Path) -> Result<Arc<Overlay>> {
+        Overlay::load(&self.edits, dir, |id| {
+            u32::try_from(*self.ids.get(id)?).ok()
+        })
+    }
+
+    fn detail(&self, row: &Row, pos: usize, edits: &Overlay) -> Result<V> {
+        let V::Object(mut entry) = self.raw(row)? else {
+            return Err(IO);
+        };
+        let mut data = entry.remove("data").ok_or(IO)?;
+        row.summary(edits, pos, &mut data);
         if let V::Object(d) = &mut data {
-            d.insert("tags".into(), entry.get("tags").ok_or(IO)?.clone());
+            let mut tags = entry.remove("tags").ok_or(IO)?;
+            if tags == V::Null && !edits.is_empty() {
+                tags = V::Object(BTreeMap::new());
+            }
+            if let V::Object(fields) = &mut tags {
+                let edited = edits.merge(pos, fields);
+                if !edited.is_empty() {
+                    d.insert("edited_fields".into(), V::Array(edited));
+                }
+            }
+            d.insert("tags".into(), tags);
         }
         Ok(data)
+    }
+    // Only an explicit folio request visits sibling frames. Limit work even
+    // when a release contains a very large set or unusually large tag blocks.
+    fn release_notes(&self, row: &Row, edits: &Overlay) -> Result<Vec<V>> {
+        let mut notes = Vec::new();
+        let mut remaining = 2usize << 20;
+        for (pos, other) in self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.release == row.release && r.id != row.id)
+            .take(32)
+        {
+            let mut header = [0u8; 4];
+            self.file
+                .read_exact_at(&mut header, other.offset)
+                .map_err(|_| IO)?;
+            let size = u32::from_le_bytes(header) as usize;
+            if size > remaining || notes.len() == 4 {
+                break;
+            }
+            remaining -= size;
+            let detail = self.detail(other, pos, edits)?;
+            extra::album_notes(detail.get("tags").ok_or(IO)?, &mut notes);
+        }
+        Ok(notes)
     }
     fn search(&self, dir: &Path, req: &V) -> Result<V> {
         let query = match req.get("query") {
@@ -690,26 +831,68 @@ impl Index {
             None | Some(V::Null) => None,
             Some(x) => Some(x.as_str().ok_or(BAD)?),
         };
-        let generation = &self.generation;
+        let result = self.overlay(dir);
+        let source_only = result.is_err();
+        let edits = result.unwrap_or_default();
         let q = fold(query);
+        let words: Vec<_> = q.split_whitespace().collect();
+        // Bulk edits often repeat one label on thousands of rows. Bound
+        // scratch space independently of the collection and overlay sizes.
+        let mut folded = HashMap::new();
         let mut items = Vec::new();
         let mut next = V::Null;
         let mut last = 0;
-        for r in &self.rows[self.rows.partition_point(|r| r.seq <= after as usize)..] {
-            if filter.is_some_and(|f| f != r.release.as_ref())
-                || !q.split_whitespace().all(|word| {
-                    r.words
-                        .iter()
-                        .any(|t| self.vocabulary[*t as usize].starts_with(word))
-                })
-            {
+        let start = self.rows.partition_point(|r| r.seq <= after as usize);
+        for (pos, r) in self.rows.iter().enumerate().skip(start) {
+            if filter.is_some_and(|f| f != r.release.as_ref()) {
                 continue;
+            }
+            if !words.is_empty() {
+                let changed = if edits.is_empty() {
+                    [None; SEARCH.len()]
+                } else {
+                    SEARCH.map(|name| r.edits(&edits, pos, name))
+                };
+                if !words.iter().all(|word| {
+                    r.words.iter().any(|&token| {
+                        let token = token as usize;
+                        changed[token % SEARCH.len()].is_none()
+                            && self.vocabulary[token / SEARCH.len()].starts_with(word)
+                    }) || changed.iter().enumerate().any(|(index, values)| {
+                        let Some(values) = values else { return false };
+                        let inherited_year =
+                            SEARCH[index] == "year" && edits.values(pos, "year").is_none();
+                        values.iter().any(|v| {
+                            let label = if inherited_year {
+                                v.char_indices()
+                                    .nth(4)
+                                    .map_or(v.as_ref(), |(end, _)| &v[..end])
+                            } else {
+                                v.as_ref()
+                            };
+                            if folded.len() >= 1024 {
+                                folded.clear();
+                            }
+                            folded
+                                .entry(label)
+                                .or_insert_with(|| fold(label))
+                                .split_whitespace()
+                                .any(|s| s.starts_with(word))
+                        })
+                    })
+                }) {
+                    continue;
+                }
             }
             if items.len() == limit {
                 next = V::from(last);
                 break;
             }
-            let mut item = self.raw(r)?.get("data").ok_or(IO)?.clone();
+            let V::Object(mut entry) = self.raw(r)? else {
+                return Err(IO);
+            };
+            let mut item = entry.remove("data").ok_or(IO)?;
+            r.summary(&edits, pos, &mut item);
             if string(&item, "sha256")?.is_empty() {
                 let hash = cached(dir, string(&item, "version")?)?;
                 if let (Some(sha), V::Object(ref mut fields)) = (hash, &mut item) {
@@ -717,17 +900,34 @@ impl Index {
                 }
             }
             if let V::Object(ref mut fields) = item {
-                fields.insert("catalog_generation".into(), generation.as_str().into());
+                fields.insert("catalog_generation".into(), self.generation.as_str().into());
+                if source_only {
+                    fields.insert("source_tags_only".into(), true.into());
+                }
             }
             items.push(item);
             last = r.seq;
         }
         let mut page = object([("items", V::Array(items)), ("next", next)]);
+        // Keep empty search/proxy replies byte-compatible with the health check.
+        let display = if last == 0 {
+            None
+        } else {
+            edits.generation(&self.generation)
+        };
+        if let (Some(generation), V::Object(fields)) = (&display, &mut page) {
+            fields.insert("display_generation".into(), generation.as_str().into());
+        }
         if after == 0 && query.is_empty() && filter.is_none() {
             if let (Some(previous), V::Object(fields)) =
                 (req.get("shelf").and_then(V::as_str), &mut page)
             {
-                fields.insert("shelf".into(), self.shelf(dir, previous).unwrap_or(V::Null));
+                let shelf = if previous == display.as_deref().unwrap_or(&self.generation) {
+                    V::Null
+                } else {
+                    self.shelf(dir, &edits).unwrap_or(V::Null)
+                };
+                fields.insert("shelf".into(), shelf);
                 fields.insert("previews".into(), dir.join("sleeves-v1").is_dir().into());
             }
         }
@@ -1171,9 +1371,10 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
     let old = match Snapshot::read(dir, |offset, seq, id, item, data| {
         // Require the same projection fields as the reader, even on a no-op.
         string(item, "words")?;
-        for field in ["artist", "album_artist", "release"] {
+        for field in SEARCH[..6].iter().copied().chain(["release"]) {
             string(data, field)?;
         }
+        item.get("tags").ok_or(IO)?;
         let hash = string(data, "sha256")?;
         if !hash.is_empty() && !hex(hash, 64) {
             return Err(BAD);
@@ -1436,6 +1637,9 @@ impl Engine {
         let index = self.active(matches!(op, "control" | "state" | "read"))?;
         let row = || index.entry(string(req, "track")?);
         match op {
+            "playlists" => {
+                crate::playlists::request(&self.dir, req, |id| index.ids.contains_key(id))
+            }
             "state" | "control" => room::request(&self.dir, req, |id| index.ids.contains_key(id)),
             "previews" => index.previews(&self.dir, req),
             "search" => index.search(&self.dir, req),
@@ -1475,26 +1679,19 @@ impl Engine {
             }
             "detail" => {
                 let r = row()?;
-                let mut data = index.detail(r)?;
+                // Damaged edits must never prevent preparing the original.
+                let result = index.overlay(&self.dir);
+                let source_only = result.is_err();
+                let edits = result.unwrap_or_default();
+                let mut data = index.detail(r, index.ids[&r.id], &edits)?;
                 if let V::Object(ref mut d) = data {
-                    // A failed overlay or a collection beyond the facet
-                    // budget must never prevent an original from playing.
-                    match self.dir.join("organize.mpx").try_exists() {
-                        Ok(false) => {}
-                        present => {
-                            let tags = d.get("tags").ok_or(IO)?;
-                            let merged = present
-                                .map_err(|_| IO)
-                                .and_then(|_| index.organizer())
-                                .and_then(|org| org.tags(&self.dir, &r.id, tags));
-                            match merged {
-                                Ok(tags) => {
-                                    d.insert("tags".into(), tags);
-                                }
-                                Err(_) => {
-                                    d.insert("source_tags_only".into(), true.into());
-                                }
-                            }
+                    if source_only {
+                        d.insert("source_tags_only".into(), true.into());
+                    }
+                    if req.get("context").and_then(V::as_bool) == Some(true) {
+                        let notes = index.release_notes(r, &edits)?;
+                        if !notes.is_empty() {
+                            d.insert("release_notes".into(), V::Array(notes));
                         }
                     }
                     let prepare = req.get("prepare").and_then(V::as_bool) == Some(true);
@@ -1505,27 +1702,43 @@ impl Engine {
             "artist" => {
                 let name = string(req, "name")?;
                 let target = name.trim().to_lowercase();
+                let overlay = index.overlay(&self.dir);
+                let source_only = overlay.is_err();
+                let edits = overlay.unwrap_or_default();
                 let mut error = None;
                 let tracks = index
                     .rows
                     .iter()
-                    .filter(|r| r.artist.as_ref() == target || r.album_artist.as_ref() == target)
-                    .filter_map(|r| match index.detail(r) {
+                    .enumerate()
+                    .filter(|(pos, r)| r.by_artist(&edits, *pos, &target))
+                    .filter_map(|(pos, r)| match index.detail(r, pos, &edits) {
                         Ok(v) => Some(v),
                         Err(e) => {
                             error = Some(e);
                             None
                         }
                     });
-                let info = extra::artist(name, tracks)?;
+                let mut info = extra::artist(name, tracks)?;
                 if let Some(e) = error {
                     return Err(e);
+                }
+                if let V::Object(fields) = &mut info {
+                    if source_only {
+                        fields.insert("source_tags_only".into(), true.into());
+                    }
                 }
                 Ok(info)
             }
             "lyrics" => {
                 let r = row()?;
-                extra::lyrics(index.raw(r)?.get("tags").ok_or(IO)?, || {
+                let entry = index.raw(r)?;
+                if let Some(version) = req.get("version") {
+                    if entry.get("data").and_then(|data| data.get("version")) != Some(version) {
+                        return Err(CHANGED);
+                    }
+                }
+                let prefer_timed = req.get("prefer_timed").and_then(V::as_bool) == Some(true);
+                extra::lyrics(entry.get("tags").ok_or(IO)?, prefer_timed, || {
                     let media = index.media()?;
                     media.snapshot(r.rel.as_ref(), &r.sig, |_| {
                         for ext in ["lrc", "LRC"] {

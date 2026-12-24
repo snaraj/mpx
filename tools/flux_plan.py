@@ -10,7 +10,7 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "deploy/flux/library.yaml.in"
-TEMPLATE_SHA = "ac383597f4919c2a952f76938ed66e65d44822c74b9ef0aa3d166e5d01d31af2"
+TEMPLATE_SHA = "71909d9a06e4d699def27d9c113c885c5651184d1dd8e3eac3186f1cf7fa3968"
 
 
 def local_module(name, path):
@@ -23,6 +23,7 @@ def local_module(name, path):
 
 image = local_module("mpx_image", "packaging/verify.py")
 deploy = local_module("mpx_deploy", "deploy/reconcile.py")
+recovery = local_module("mpx_recovery", "tools/recovery.py")
 require = deploy.require
 read = image.read_archive
 sha = image.sha
@@ -47,9 +48,17 @@ def revision(value):
     return value
 
 
-def workload(pin):
+def workload(pin, version=None):
     template = read(TEMPLATE, 16384)
     require(sha(template) == TEMPLATE_SHA, "Review static workload changes")
+    if version is not None:
+        # Reproduce older pins only across the same reviewed workload contract.
+        # The target version comes from the verified stage. For the suspended
+        # release the independently approved decision authenticates the inputs.
+        require(recovery.VERSION.fullmatch(version), "Invalid staged version")
+        template, count = re.subn(rb'mpx\.local/version: "[0-9.]+"',
+                                  f'mpx.local/version: "{version}"'.encode("ascii"), template)
+        require(count == 2, "Unexpected version annotations")
     raw = template.replace(b"@IMAGE@", pin["image"].encode("ascii"))
     require(sha(raw) == pin["manifest"], "Static workload differs from signed render")
     return raw
@@ -65,6 +74,7 @@ def verify_stage(stage, pin, source_hash):
     digest, layer = image.image_layer(archive, pin["source"], {k: sha(v) for k, v in source.items()})
     require("localhost/mpx@" + digest == pin["image"], "Staged image mismatch")
     image.verify_layer(layer)
+    return image.release(source)
 
 
 def preflight(evidence, pin):
@@ -124,7 +134,7 @@ def encode(obj):
     return (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode()
 
 
-def plan(approval_file, approved_sha256, pin_file, stage):
+def reviewed_plan(approval_file, approved_sha256, pin_file, stage):
     raw = read(approval_file, 256 << 10)
     require(sha(raw) == approved_sha256, "Unapproved review record")
     approved = record(raw)
@@ -137,11 +147,11 @@ def plan(approval_file, approved_sha256, pin_file, stage):
         require(re.fullmatch("[a-z]([a-z0-9-]{0,61}[a-z0-9])?", approved[key]),
                 "Invalid controller or source name")
     require(approved["serviceAccountName"] != "default", "Dedicated reconciler required")
-    raw = workload(pin)
+    version = verify_stage(stage, pin, approved["sourceSha256"])
+    raw = workload(pin, version)
     preflight(approved["evidence"], pin)
-    verify_stage(stage, pin, approved["sourceSha256"])
     versions = re.findall(rb' +mpx\.local/version: "([0-9.]+)"', raw)
-    require(len(versions) == 2 and versions[0] == versions[1], "Workload version mismatch")
+    require(versions == [version.encode("ascii")] * 2, "Workload version mismatch")
 
     # Keep controller configuration outside the static, content-addressed path.
     path = Path("mpx") / pin["manifest"]
@@ -166,7 +176,11 @@ def plan(approval_file, approved_sha256, pin_file, stage):
              "resources": ["library.yaml"]}
     files = {Path("controller.json"): encode(controller), path / "library.yaml": raw,
              path / "kustomization.yaml": encode(index)}
-    # Keep the approved node private and tied to the same verified record.
+    return files, approved
+
+
+def plan(approval_file, approved_sha256, pin_file, stage):
+    files, approved = reviewed_plan(approval_file, approved_sha256, pin_file, stage)
     return files, approved["evidence"]["storage"]["node"]
 
 
@@ -273,6 +287,61 @@ def check_rollout(snapshot, files, commit, approved_node):
             "Resident health or proxy failed")
 
 
+def check_rollback(args, files, approved):
+    """Bind the existing target checks to a separately reviewed rollback decision."""
+    raw = read(args.rollback, 128 << 10)
+    require(sha(raw) == args.rollback_sha256, "Unapproved rollback record")
+    decision = record(raw)
+    exact(decision, "format approvalSha256 knownGood storage suspended drained compatible backupSha256")
+    evidence = approved["evidence"]
+    require(decision["format"] == "MPXROLLBACK1" and decision["approvalSha256"] == args.approved_sha256
+            and decision["compatible"] is True and decision["drained"] is True
+            and decision["storage"] == evidence["storage"]
+            and evidence["owners"] == dict.fromkeys(deploy.KINDS, ["kustomize-controller"]),
+            "Rollback needs compatible state, unchanged bindings and exclusive Flux ownership")
+
+    target = bundle_controller(files, args.revision)
+    meta = target["metadata"]
+    desired = meta["annotations"]
+    require(decision["knownGood"] == dict(revision=args.revision, pinCommit=approved["pinCommit"],
+            image=desired["mpx.local/image"], version=desired["mpx.local/version"],
+            manifest=target["spec"]["path"].split("/")[-1]), "Target differs from known good release")
+
+    # A failed rollout may never have become Ready. Require the actual suspended
+    # controller, its last attempted revision and a separately attested drain.
+    old = decision["suspended"]
+    prior = old["metadata"]
+    status = old["status"]
+    path = old["spec"]["path"]
+    require(old["apiVersion"] == target["apiVersion"] and old["kind"] == target["kind"]
+            and prior["name"] == meta["name"] and prior["namespace"] == meta["namespace"]
+            and prior.get("deletionTimestamp") is None
+            and re.fullmatch(r"\./mpx/[0-9a-f]{64}", path) and path != target["spec"]["path"]
+            and deploy.matches(dict(target["spec"], path=path), old["spec"])
+            and old["spec"] == dict(target["spec"], path=path)
+            and isinstance(status["conditions"], list)
+            and all(isinstance(c, dict) and isinstance(c.get("type"), str) and c["type"]
+                    and c.get("status") in ("True", "False", "Unknown")
+                    and (c["type"] != "Reconciling" or c["status"] == "False")
+                    for c in status["conditions"]),
+            "Rollback requires the same suspended, idle controller")
+    current = prior["annotations"]
+    prior_revision = status["lastAttemptedRevision"]
+    require(re.fullmatch("sha1:[0-9a-f]{40}", prior_revision)
+            and prior_revision != "sha1:" + args.revision
+            and len({prior_revision[5:], revision(current["mpx.local/pin-commit"]),
+                     revision(current["mpx.local/source-commit"])}) == 3
+            and current["mpx.local/pin-commit"] != approved["pinCommit"]
+            and re.fullmatch("localhost/mpx@sha256:[0-9a-f]{64}", current["mpx.local/image"])
+            and current["mpx.local/image"] != desired["mpx.local/image"], "Expected a different installed release")
+    # The approved decision covers the suspended path and annotations.
+    # Reproduce that release's reviewed render, independently of the target,
+    # and require its exact digest at the controller's content-addressed path.
+    workload({"image": current["mpx.local/image"], "manifest": path.removeprefix("./mpx/")},
+             current["mpx.local/version"])
+    recovery.check(args.backup, decision["backupSha256"], current["mpx.local/version"], args.restored)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--approval", required=True, type=Path)
@@ -285,17 +354,28 @@ def main(argv=None):
     parser.add_argument("--source-status", type=Path)
     parser.add_argument("--rollout", type=Path, help="also check a post-resume snapshot with --check")
     parser.add_argument("--revision", help="approved bundle repository commit")
+    parser.add_argument("--rollback", type=Path, help="independent rollback decision for --check")
+    parser.add_argument("--rollback-sha256", help="independently approved rollback decision digest")
+    parser.add_argument("--backup", type=Path, help="retained recovery directory")
+    parser.add_argument("--restored", type=Path, help="isolated restore rehearsal")
     args = parser.parse_args(argv)
     if (args.check is not None) != (args.source_status is not None) or (
             args.check is not None) != (args.revision is not None):
         parser.error("--check, --source-status and --revision must be supplied together")
     if args.rollout and not args.check:
         parser.error("--rollout requires --check")
-    files, approved_node = plan(args.approval, args.approved_sha256, args.pin, args.stage)
+    rollback = [v is not None for v in (args.rollback, args.rollback_sha256, args.backup, args.restored)]
+    if any(rollback) and not (all(rollback) and args.check):
+        parser.error("Use --rollback, --rollback-sha256, --backup and --restored together with --check")
+    files, approved = reviewed_plan(args.approval, args.approved_sha256, args.pin, args.stage)
+    approved_node = approved["evidence"]["storage"]["node"]
     if args.write:
         write_plan(args.write, files)
     if args.check:
         check_source(args.check, files, args.source_status, args.revision)
+    if args.rollback:
+        check_rollback(args, files, approved)
+        print("Offline rollback evidence matches the approved target and isolated restore.")
     if args.rollout:
         check_rollout(record(read(args.rollout, 128 << 10)), files, args.revision, approved_node)
         print("Offline rollout evidence matches. No live checks performed.")
@@ -306,6 +386,6 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError,
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, RecursionError,
             tarfile.TarError, tarfile.HeaderError):
         sys.exit("Flux plan rejected. Check approval, stage, bindings, source and output.")

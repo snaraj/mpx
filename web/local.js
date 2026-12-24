@@ -1,65 +1,341 @@
-// Device-only storage. A copy is published by one transaction after verification.
-const db = new Promise((resolve,reject)=>{
-  const req = indexedDB.open('mpx-copies',1);
-  req.onupgradeneeded=()=>{
-    req.result.createObjectStore('catalog',{keyPath:'id'});
-    req.result.createObjectStore('audio');
-    req.result.createObjectStore('covers');
+// Incremental SHA-256, matching src/codec.rs. The managed scheme can lack
+// WebCrypto, and digest() requires the entire recording in one ArrayBuffer.
+const K=new Uint32Array([
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ]);
+const rotate=(n,b)=>(n>>>b)|(n<<(32-b));
+class Sha256 {
+  state=new Uint32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+    0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]);
+  words=new Uint32Array(64);
+  bytes=0;
+  block(data,offset){
+    const w=this.words,h=this.state;
+    for(let i=0;i<16;i++)w[i]=data.getUint32(offset+i*4);
+    for(let i=16;i<64;i++){
+      const x=w[i-15],y=w[i-2];
+      w[i]=w[i-16]+(rotate(x,7)^rotate(x,18)^x>>>3)+w[i-7]+(rotate(y,17)^rotate(y,19)^y>>>10);
+    }
+    let a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],v=h[7];
+    for(let i=0;i<64;i++){
+      const t=v+(rotate(e,6)^rotate(e,11)^rotate(e,25))+((e&f)^(~e&g))+K[i]+w[i];
+      const u=(rotate(a,2)^rotate(a,13)^rotate(a,22))+((a&b)^(a&c)^(b&c));
+      v=g;g=f;f=e;e=(d+t)|0;d=c;c=b;b=a;a=(t+u)|0;
+    }
+    h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=v;
+  }
+  // All non-final chunks are multiples of the 64-byte compression block.
+  update(buffer,final){
+    const data=new DataView(buffer),length=buffer.byteLength,tail=length%64;
+    this.bytes+=length;
+    for(let i=0;i<length-tail;i+=64)this.block(data,i);
+    if(!final){
+      if(tail)throw Error('Invalid verification block');
+      return;
+    }
+    const pad=new Uint8Array(tail>=56?128:64),end=new DataView(pad.buffer);
+    pad.set(new Uint8Array(buffer,length-tail));
+    pad[tail]=128;
+    end.setUint32(pad.length-8,Math.floor(this.bytes/0x20000000));
+    end.setUint32(pad.length-4,this.bytes*8);
+    for(let i=0;i<pad.length;i+=64)this.block(end,i);
+    return Array.from(this.state,n=>n.toString(16).padStart(8,'0')).join('');
+  }
+}
+
+// Version 1 audio and covers were single Blobs. Keep them readable in place.
+const CHUNK=524288,ART=8*1024*1024;
+const db=new Promise((resolve,reject)=>{
+  const req=indexedDB.open('mpx-copies',2);
+  req.onupgradeneeded=event=>{
+    const conn=req.result;
+    if(!event.oldVersion){
+      conn.createObjectStore('catalog',{keyPath:'id'});
+      conn.createObjectStore('audio');
+      conn.createObjectStore('covers');
+    }
+    req.transaction.objectStore('catalog').createIndex('cover','cover');
+    conn.createObjectStore('pending',{keyPath:'id'});
+    conn.createObjectStore('chunks');
   };
-  req.onsuccess=()=>resolve(req.result);
+  req.onsuccess=()=>{
+    const conn=req.result;
+    conn.onversionchange=()=>conn.close();
+    resolve(conn);
+  };
   req.onerror=()=>reject(req.error);
+  req.onblocked=()=>reject(Error('Close other MPX windows and reload to upgrade offline storage.'));
 });
-async function read(store,id) {
-  const tx=(await db).transaction(store);
-  const req=id===undefined?tx.objectStore(store).getAll():tx.objectStore(store).get(id);
+db.catch(()=>{}); // Browsing and streaming still work without device storage.
+function check(signal){
+  if(signal?.aborted)throw new DOMException('Download cancelled','AbortError');
+}
+async function read(store,key){
+  const conn=await db;
+  const table=conn.transaction(store).objectStore(store);
+  const req=key===undefined?table.getAll():table.get(key);
   return new Promise((resolve,reject)=>{
     req.onsuccess=()=>resolve(req.result);
     req.onerror=()=>reject(req.error);
   });
 }
-export const savedItems=()=>read('catalog');
-export const localAudio=id=>read('audio',id);
-export const localCover=hash=>read('covers',hash);
-export const audioUrl=item=>'/audio/'+item.id+'/'+item.sha256+'/'+item.size;
-async function sha256(blob) {
-  const digest=await crypto.subtle.digest('SHA-256',await blob.arrayBuffer());
-  return Array.from(new Uint8Array(digest),n=>n.toString(16).padStart(2,'0')).join('');
-}
-export async function save(item,progress) {
-  const chunks=[];
-  for(let start=0;start<item.size;) {
-    const end=Math.min(start+524287,item.size-1);
-    const res=await fetch(audioUrl(item),{headers:{Range:'bytes='+start+'-'+end}});
-    if(res.status!==206) throw Error('Source unavailable. Try again when connected.');
-    const data=await res.arrayBuffer();
-    if(data.byteLength!==end-start+1) throw Error('Incomplete download');
-    chunks.push(data);
-    start+=data.byteLength;
-    progress(Math.floor(start/item.size*100));
-  }
-  const audio=new Blob(chunks,{type:item.mime});
-  if(await sha256(audio)!==item.sha256) throw Error('File changed. Download cancelled.');
-  let cover;
-  if(item.cover) {
-    const res=await fetch('/art/'+item.cover);
-    if(!res.ok) throw Error('Artwork unavailable. Try again.');
-    cover=await res.blob();
-    if(await sha256(cover)!==item.cover) throw Error('Artwork changed. Download cancelled.');
-  }
-  const tx=(await db).transaction(['audio','covers','catalog'],'readwrite');
-  // A replaced file at the same path is a new version. Retain every prior device edit.
-  const id=item.id+':'+item.sha256;
-  tx.objectStore('audio').add(audio,id);
-  if(cover) tx.objectStore('covers').put(cover,item.cover);
-  tx.objectStore('catalog').add({...item,sourceId:item.id,id,originalTitle:item.title,editRevision:0});
-  await complete(tx);
-}
-function complete(tx) {
+// Perform conditional writes inside IDB callbacks. No transaction spans a fetch,
+// Blob read or digest. Abort also rolls back any writes queued before a throw.
+async function change(names,signal,work){
+  const conn=await db;
+  check(signal);
   return new Promise((resolve,reject)=>{
-    tx.oncomplete=resolve;
-    tx.onabort=()=>reject(tx.error);
+    const tx=conn.transaction(names,'readwrite');
+    let error;
+    const stop=()=>{try{tx.abort();}catch{/* already committed */}};
+    const done=()=>signal?.removeEventListener('abort',stop);
+    signal?.addEventListener('abort',stop,{once:true});
+    tx.oncomplete=()=>{done();resolve();};
+    tx.onabort=()=>{done();reject(error||tx.error||new DOMException('Cancelled','AbortError'));};
+    function run(fn){
+      try{check(signal);fn();}
+      catch(e){error=e;stop();}
+    }
+    const then=(req,fn)=>{req.onsuccess=()=>run(()=>fn(req.result));};
+    run(()=>work(name=>tx.objectStore(name),then));
   });
 }
+const asBlob=data=>data instanceof Blob?data:new Blob([data.bytes],{type:data.mime});
+let blobSupport;
+function supportsBlobs(){
+  // Some ephemeral WebKit stores accept ArrayBuffers but reject Blob writes.
+  return blobSupport??=change(['chunks'],null,store=>{
+    store('chunks').put(new Blob(['x']),'probe');
+    store('chunks').delete('probe');
+  }).then(()=>true,()=>false);
+}
+const blocks=id=>IDBKeyRange.bound([id,0],[id,Number.MAX_SAFE_INTEGER]);
+export const savedItems=()=>read('catalog');
+export const pendingItems=()=>read('pending');
+export const localCover=async hash=>{
+  const value=await read('covers',hash);
+  return value&&asBlob(value);
+};
+export const audioUrl=item=>'/audio/'+item.id+'/'+item.sha256+'/'+item.size;
+const copyKey=item=>item.id+':'+item.sha256;
+function validate(item){
+  if(typeof item.id!=='string'||!/^[a-f0-9]{32}$/.test(item.id)||
+     typeof item.sha256!=='string'||!/^[a-f0-9]{64}$/.test(item.sha256)||
+     !Number.isSafeInteger(item.size)||item.size<1||!/^audio\/[a-z0-9-]+$/.test(item.mime)||
+     (item.cover!=null&&!/^[a-f0-9]{64}$/.test(item.cover)))
+    throw Error('Recording changed. Refresh the library and try again.');
+}
+const conflict=()=>Error('This copy changed in another window. Reopen Offline to check it.');
+// A fresh token takes over the exact source+digest checkpoint. A superseded
+// fetch cannot append, discard or publish under the new owner's token.
+async function claim(item,signal){
+  const job={id:copyKey(item),size:item.size,mime:item.mime,title:item.title,
+    token:crypto.randomUUID(),offset:0};
+  await change(['pending','catalog'],signal,(store,then)=>{
+    then(store('catalog').getKey(job.id),saved=>{
+      if(saved!==undefined)throw new DOMException('Already saved','ConstraintError');
+      const pending=store('pending');
+      then(pending.get(job.id),prior=>{
+        if(prior){
+          if(prior.size!==job.size||prior.mime!==job.mime||!Number.isSafeInteger(prior.offset)||
+             prior.offset<0||prior.offset>job.size||(prior.offset!==job.size&&prior.offset%CHUNK))
+            throw Error('Discard the incomplete copy and try again.');
+          job.offset=prior.offset;
+        }
+        pending.put(job);
+      });
+    });
+  });
+  return job;
+}
+function owned(job,extra,signal,fn){
+  return change(['pending',...extra],signal,(store,then)=>{
+    then(store('pending').get(job.id),current=>{
+      if(current?.token!==job.token||current.offset!==job.offset)throw conflict();
+      fn(store);
+    });
+  });
+}
+export function discard(job){
+  return owned(job,['chunks'],null,store=>{
+    store('pending').delete(job.id);
+    store('chunks').delete(blocks(job.id));
+  });
+}
+async function bytes(res,limit,signal){
+  if(!res.body)throw Error('Missing download data.');
+  const reader=res.body.getReader(),out=new Uint8Array(limit);
+  let length=0;
+  try{
+    for(;;){
+      check(signal);
+      const {done,value}=await reader.read();
+      if(done)return length===limit?out.buffer:out.buffer.slice(0,length);
+      if(value.byteLength>limit-length)throw Error('Oversized download response.');
+      out.set(value,length);
+      length+=value.byteLength;
+    }
+  }catch(error){reader.cancel().catch(()=>{});throw error;}
+}
+async function fetchBlock(item,start,end,signal){
+  const range=start+'-'+(end-1);
+  // The managed scheme schedules these ranges independently of playback.
+  const url=audioUrl(item)+(location.protocol==='mpx:'?'/download':'');
+  const res=await fetch(url,{headers:{Range:'bytes='+range},signal});
+  if(res.status!==206||res.headers.get('Content-Range')!=='bytes '+range+'/'+item.size||
+     res.headers.get('Content-Type')!==item.mime){
+    res.body?.cancel().catch(()=>{});
+    throw Error('Source unavailable. Try again when connected.');
+  }
+  const data=await bytes(res,end-start,signal);
+  if(data.byteLength!==end-start)throw Error('Incomplete download');
+  return data;
+}
+async function artwork(hash,blobs,signal){
+  if(!hash)return;
+  check(signal);
+  const res=await fetch('/art/'+hash,{signal});
+  const mime=res.headers.get('Content-Type');
+  if(!res.ok||!['image/jpeg','image/png'].includes(mime)){
+    res.body?.cancel().catch(()=>{});
+    throw Error('Artwork unavailable. Try again.');
+  }
+  const data=await bytes(res,ART,signal);
+  if(!data.byteLength||new Sha256().update(data,true)!==hash)
+    throw Error('Artwork changed. Download cancelled.');
+  return blobs?new Blob([data],{type:mime}):{bytes:data,mime};
+}
+async function verify(job,signal){
+  // Never trust a stored hash state. Re-read the persisted bytes on every
+  // finalization, including any prefix written by an earlier app session.
+  const sha=new Sha256();
+  for(let start=0;start<job.size;start+=CHUNK){
+    check(signal);
+    const block=await read('chunks',[job.id,start]);
+    const expected=Math.min(CHUNK,job.size-start);
+    if(block instanceof Blob&&block.size!==expected)return false;
+    const data=block instanceof Blob?await block.arrayBuffer():block;
+    const final=start+CHUNK>=job.size;
+    if(!(data instanceof ArrayBuffer)||data.byteLength!==expected)
+      return false;
+    const digest=sha.update(data,final);
+    if(final)return digest===job.id.slice(-64);
+  }
+}
+export async function save(item,progress=()=>{},signal){
+  item={...item};
+  validate(item);
+  check(signal);
+  const blobs=await supportsBlobs(),job=await claim(item,signal);
+  const report=()=>progress(Math.floor(job.offset/job.size*99));
+  report();
+  while(job.offset<job.size){
+    check(signal);
+    const end=job.offset+Math.min(CHUNK,job.size-job.offset);
+    const data=await fetchBlock(item,job.offset,end,signal);
+    await owned(job,['chunks'],signal,store=>{
+      store('chunks').put(blobs?new Blob([data]):data,[job.id,job.offset]);
+      store('pending').put({...job,offset:end});
+    });
+    job.offset=end;
+    report();
+  }
+  if(!await verify(job,signal)){
+    await discard(job);
+    throw Error('File changed. Download cancelled.');
+  }
+  const cover=await artwork(item.cover,blobs,signal);
+  // The audio descriptor is the publication point. No second full-size copy.
+  await owned(job,['audio','covers','catalog'],signal,store=>{
+    store('audio').add({size:item.size,mime:item.mime},job.id);
+    if(cover)store('covers').put(cover,item.cover);
+    store('catalog').add({...item,sourceId:item.id,id:job.id,copyToken:job.token,
+      originalTitle:item.title,editRevision:0});
+    store('pending').delete(job.id);
+  });
+  progress(100);
+}
+
+// IDB supplies file-backed Blob handles where available. Only a playback
+// request composes the complete Blob. Metadata edits read a bounded slice.
+async function audioSlice(id,first=0,last=Infinity,original=false){
+  const conn=await db;
+  const tx=conn.transaction(['audio','chunks']);
+  const req=tx.objectStore('audio').get(id);
+  return new Promise((resolve,reject)=>{
+    let result,error;
+    tx.onabort=()=>reject(error||tx.error);
+    tx.oncomplete=()=>resolve(result);
+    const guard=fn=>()=>{
+      try{fn();}catch(e){error=e;tx.abort();}
+    };
+    req.onsuccess=guard(()=>{
+      const entry=req.result;
+      if(!entry)return;
+      if(entry instanceof Blob){
+        result=original?entry.slice(first,last):entry;
+        return;
+      }
+      const {size,mime,edit}=entry;
+      const end=Math.min(last,size);
+      if(first>=end){result=new Blob();return;}
+      let pos=first-first%CHUNK;
+      const start=pos,parts=[];
+      const range=IDBKeyRange.bound([id,start],[id,end],false,true);
+      const it=tx.objectStore('chunks').openCursor(range);
+      it.onsuccess=guard(()=>{
+        const cursor=it.result;
+        if(cursor){
+          if(!(cursor.value instanceof Blob||cursor.value instanceof ArrayBuffer))
+            throw Error('Invalid offline copy.');
+          const part=cursor.value instanceof Blob?cursor.value:new Blob([cursor.value]);
+          if(cursor.key[1]!==pos||part.size!==Math.min(CHUNK,size-pos))
+            throw Error('Incomplete offline copy.');
+          parts.push(part);
+          pos+=part.size;
+          cursor.continue();
+          return;
+        }
+        if(pos<end)throw Error('Incomplete offline copy.');
+        const data=new Blob(parts,{type:mime});
+        if(original)result=data.slice(first-start,end-start);
+        else result=edit?new Blob([data.slice(0,edit.start),edit.bytes,data.slice(edit.end)],{type:mime}):data;
+      });
+    });
+  });
+}
+export const localAudio=id=>audioSlice(id);
+
+function mutate(item,stores,apply){
+  return change(['catalog','audio',...stores],null,(store,then)=>{
+    then(store('catalog').get(item.id),stored=>{
+      if(!stored||stored.copyToken!==item.copyToken||
+          (stored.editRevision??0)!==(item.editRevision??0))throw conflict();
+      apply(stored,store,then);
+    });
+  });
+}
+export function remove(item){
+  return mutate(item,['covers','chunks'],(stored,store,then)=>{
+    const catalog=store('catalog');
+    catalog.delete(stored.id);
+    store('audio').delete(stored.id);
+    store('chunks').delete(blocks(stored.id));
+    if(stored.cover)then(catalog.index('cover').count(stored.cover),count=>{
+      if(!count)store('covers').delete(stored.cover);
+    });
+  });
+}
+
 // Change only TITLE in an existing native FLAC comment block. Preserve all
 // other fields as bytes, including unknown and repeated values and pictures.
 export function titleBlob(input,title) {
@@ -96,27 +372,175 @@ export function titleBlob(input,title) {
   }
   throw Error('No editable FLAC comment block');
 }
-export async function rename(item,title) {
-  title=title.trim();
-  if(!title||title.length>256) throw Error('Enter a title of 1–256 characters.');
-  const copy=await localAudio(item.id);
-  if(!copy) throw Error('Save a copy on this device first.');
-  const edited=item.mime==='audio/flac'?titleBlob(await copy.arrayBuffer(),title):copy;
-  // Blob conversion is async. Compare the editor snapshot only after acquiring
-  // the write transaction, so another tab cannot commit between check and put.
-  const tx=(await db).transaction(['audio','catalog'],'readwrite');
-  const catalog=tx.objectStore('catalog'), request=catalog.get(item.id);
-  let conflict=false;
-  request.onsuccess=()=>{
-    const stored=request.result;
-    // Copies saved before revision tracking start at zero.
-    if(!stored||(stored.editRevision??0)!==(item.editRevision??0)){
-      conflict=true;
-      return;
+
+// Save just the replacement Vorbis block. Repeat edits use offsets in the
+// original recording. Pictures and audio frames never enter a tag buffer.
+async function titlePatch(id,title){
+  async function slice(first,end){
+    const blob=await audioSlice(id,first,end,true);
+    if(blob?.size!==end-first)throw Error('Incomplete offline copy.');
+    return blob;
+  }
+  const magic=await slice(0,4);
+  if(await magic.text()!=='fLaC')throw Error('Unknown FLAC container');
+  let start=4;
+  for(let n=0;n<4096;n++){
+    const header=new DataView(await (await slice(start,start+4)).arrayBuffer()).getUint32(0);
+    const end=start+4+(header&0xffffff);
+    if((header>>>24&127)===4){
+      const block=new Blob([magic,await slice(start,end)]);
+      const changed=titleBlob(await block.arrayBuffer(),title);
+      return {start,end,bytes:await changed.slice(4).arrayBuffer()};
     }
-    tx.objectStore('audio').put(edited,item.id);
-    catalog.put({...stored,title,tags:{...stored.tags,title:[title]},editRevision:(stored.editRevision??0)+1});
-  };
-  await complete(tx);
-  if(conflict)throw Error('This copy changed in another window. Reopen Saved to review the latest title.');
+    if(header>>>31)break;
+    start=end;
+  }
+  throw Error('No editable FLAC comment block');
+}
+export async function rename(item,title){
+  title=title.trim();
+  if(!title||title.length>256)throw Error('Enter a title of 1–256 characters.');
+  const patch=item.mime==='audio/flac'?await titlePatch(item.id,title):null;
+  await mutate(item,[],(stored,store,then)=>{
+    if(patch)then(store('audio').get(item.id),entry=>{
+      const value=entry instanceof Blob?
+        new Blob([entry.slice(0,patch.start),patch.bytes,entry.slice(patch.end)],{type:item.mime}):
+        {...entry,edit:patch};
+      store('audio').put(value,item.id);
+    });
+    store('catalog').put({...stored,title,tags:{...stored.tags,title:[title]},
+      editRevision:(stored.editRevision??0)+1});
+  });
+}
+
+// One foreground transfer per window. Each track commits independently, so
+// re-running an interrupted selection skips completed (including edited) copies.
+export function offlineControls({button,el,panel,notify,selected,offline,album,detail,busy,refresh}){
+  const get=id=>document.getElementById(id);
+  let active,revision=0;
+  const saveAlbum=button('Save album',()=>{
+    const tracks=album();
+    if(!tracks)return notify('Finish loading the collection before saving an album.');
+    void batch(tracks);
+  });
+  saveAlbum.id='saveAlbum';
+  const removeCopy=button('Remove copy',()=>{
+    const item=selected();
+    if(!offline()||!item||active)return;
+    const body=panel('Remove offline copy?');
+    const note=el('p','Remove “'+item.title+'” and its device edits? The source will stay unchanged.');
+    const confirm=button('Remove from device',async()=>{
+      confirm.disabled=true;
+      try{
+        await remove(item);
+        if(body.contains(confirm))get('panel').close();
+        await refresh(item);
+        notify('Removed from this device');
+      }catch(e){note.textContent=e.message;confirm.disabled=false;}
+    });
+    confirm.id='confirmRemove';
+    body.append(note,confirm,button('Keep copy',()=>get('panel').close()));
+  });
+  removeCopy.id='removeOffline';
+  get('download').after(saveAlbum,removeCopy);
+
+  // Keep cancellation reachable even when navigation hides the album.
+  const row=el('div',null,'actions'),status=el('span'),cancel=button('Cancel download',()=>{
+    active?.abort();
+    cancel.disabled=true;
+  });
+  status.setAttribute('role','status');
+  cancel.id='cancelDownload';
+  row.append(status,cancel);
+  row.hidden=true;
+  const unfinished=button('',()=>void manage());
+  unfinished.id='incompleteDownloads';
+  unfinished.hidden=true;
+  get('featured').before(row,unfinished);
+
+  function update(){
+    saveAlbum.hidden=offline();
+    removeCopy.hidden=!offline();
+    saveAlbum.disabled=removeCopy.disabled=!!active;
+  }
+  async function list(){
+    const tick=++revision;
+    const entries=await pendingItems().catch(()=>[]);
+    if(tick===revision){
+      unfinished.textContent='Incomplete downloads ('+entries.length+')';
+      unfinished.hidden=!!active||!entries.length;
+    }
+    return entries;
+  }
+  async function manage(){
+    const body=panel('Incomplete downloads');
+    const box=el('div');
+    body.append(box);
+    const entries=await list();
+    if(!box.isConnected)return;
+    if(!entries.length)box.append(el('p','No incomplete downloads.'));
+    for(const job of entries){
+      const [id,sha256]=job.id.split(':');
+      const note=el('p',job.title+' · '+Math.floor(100*job.offset/job.size)+'% received');
+      box.append(note,button('Resume',()=>{
+        get('panel').close();
+        void batch([{id,sha256}]);
+      }),button('Discard',async()=>{
+        try{
+          await discard(job);
+          if(box.isConnected)void manage();
+          else void list();
+        }catch(e){note.textContent=e.message;}
+      }));
+    }
+  }
+  async function batch(items){
+    if(active)return notify('A download is already running.');
+    if(!items.length)return;
+    const unique=new Map(items.map(t=>[typeof t==='string'?t:t.id,t]));
+    const job=active=new AbortController();
+    let done=0,added=0,message;
+    busy(true);
+    update();
+    ++revision;
+    unfinished.hidden=true;
+    cancel.disabled=false;
+    row.hidden=false;
+    try{
+      for(const item of unique.values()){
+        check(job.signal);
+        const label='Download '+(done+1)+' of '+unique.size;
+        status.textContent=label+' · Preparing…';
+        const record=await detail(item,job.signal);
+        check(job.signal);
+        try{
+          await save(record,percent=>{
+            status.textContent=label+' · '+(percent===99?'Verifying…':percent+'%');
+          },job.signal);
+          added++;
+        }catch(e){
+          if(e.name!=='ConstraintError'||e.message!=='Already saved')throw e;
+        }
+        done++;
+      }
+      message=done===1?(added?'Saved and verified on this device':'Already saved on this device'):
+        done+' tracks offline · '+added+' newly saved';
+    }catch(e){
+      message=job.signal.aborted?'Download cancelled. Save again to resume.':
+        e.name==='QuotaExceededError'?'Device storage is full. Free space and retry.':
+        e.message||'Could not save this copy.';
+      if(done)message=done+' tracks offline. '+message;
+    }finally{
+      try{await refresh();}catch{message='Reopen Offline to check device storage.';}
+      active=null;
+      row.hidden=true;
+      busy(false);
+      update();
+      void list();
+    }
+    notify(message);
+  }
+  update();
+  void list();
+  return {batch,update};
 }

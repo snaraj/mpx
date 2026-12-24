@@ -255,6 +255,12 @@ async function run(){
     await click('#addlist');await action('create');
     await p.fill('[name=playlist]','Saved set');
     await action('save');await p.waitForSelector('#panel',{state:'hidden'});
+    await click('#addlist');await p.waitForSelector('#panel [data-action="add"]');
+    await action('create');
+    await p.fill('[name=playlist]','Saved set');
+    await action('save');
+    await p.getByText('That name is already in use. Choose another.',{exact:true}).waitFor();
+    await close();
     await p.locator('.tile').last().click();
     await click('#addlist');await action('add');
     await p.waitForSelector('#panel',{state:'hidden'});
@@ -265,9 +271,29 @@ async function run(){
     const before=await titles();
     assert.equal(before.length,2);
     assert.notEqual(before[0],before[1]);
+    // A separate storage partition has no access to this profile's IndexedDB.
+    const peerContext=await browser.newContext({serviceWorkers:'block',viewport:{width:390,height:844}});
+    await attach(peerContext,hosted,folder);
+    const peer=await peerContext.newPage();
+    peer.setDefaultTimeout(8000);
+    const peerAction=key=>peer.locator('#panel [data-action="'+key+'"]').first().click();
+    await peer.goto(folderOrigin);
+    await peer.waitForSelector('#collection[aria-busy=false] .tile');
+    await peer.click('#playlists');await peerAction('open');
+    await peer.waitForSelector('.ml-row:nth-child(2) strong');
+    assert.deepEqual(await peer.locator('#panel .ml-row strong').allTextContents(),before);
+
     await action('down');
     await p.waitForFunction(first=>document.querySelector('.ml-row strong')?.textContent===first,before[1]);
     assert.deepEqual(await titles(),before.slice().reverse());
+    await peerAction('remove');
+    await peer.getByText(/Playlist changed on another player/).waitFor();
+    await peerAction('open');
+    await peer.waitForSelector('.ml-row:nth-child(2) strong');
+    assert.deepEqual(await peer.locator('#panel .ml-row strong').allTextContents(),before.slice().reverse());
+    await peerContext.close();
+    console.log('Independent profile playlist sync, ordering and stale mutation refusal passed');
+
     await action('play');
     await p.waitForFunction(()=>document.querySelector('audio').currentTime>0);
     await click('#toggle');await p.waitForFunction(()=>document.querySelector('audio').paused);

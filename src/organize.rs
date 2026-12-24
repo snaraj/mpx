@@ -52,6 +52,10 @@ const PRESETS: &[&str] = &[
     "edition",
     "catalog_number",
     "comment",
+    "track_notes",
+    "album_notes",
+    "artist_notes",
+    "artist_bio",
     "codec",
     "sample_rate",
     "channels",
@@ -434,30 +438,104 @@ impl Patch {
     }
 }
 #[derive(Clone, Default)]
-struct Overlay {
+pub(crate) struct Overlay {
     revision: String,
     fields: BTreeMap<String, Arc<Patch>>,
 }
 
 #[derive(Default)]
-struct Cache {
+pub(crate) struct Cache {
     stamp: String,
     state: Arc<Overlay>,
+}
+
+fn tagged(tags: &Value, names: &[&str]) -> bool {
+    names.iter().any(|name| {
+        tags.get(name)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|s| !s.trim().is_empty())
+    })
+}
+
+// The catalog and organizer must agree about which source labels were
+// inferred. An empty inherited override also shadows the original label.
+#[derive(Clone, Copy)]
+pub(crate) struct Inheritance {
+    album_artist: bool,
+    artist: bool,
+    edition: bool,
+}
+
+impl Inheritance {
+    pub(crate) fn new(tags: &Value) -> Self {
+        Self {
+            album_artist: !tagged(tags, &["albumartist", "album_artist", "album artist"]),
+            artist: !tagged(tags, &["artist", "performer"])
+                && tagged(tags, &["albumartist", "album_artist"]),
+            edition: !tagged(tags, &["edition", "version"]),
+        }
+    }
+
+    fn parent(self, field: &str) -> Option<&'static str> {
+        match field {
+            "album_artist" if self.album_artist => Some("artist"),
+            "artist" if self.artist => Some("album_artist"),
+            "edition" if self.edition => Some("catalog_number"),
+            "year" => Some("date"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn values<'a>(
+        self,
+        state: &'a Overlay,
+        row: usize,
+        field: &str,
+    ) -> Option<&'a [Text]> {
+        state.values(row, self.parent(field)?)
+    }
+
+    fn labels<'a>(
+        self,
+        state: &'a Overlay,
+        row: usize,
+        field: &str,
+    ) -> Option<impl Iterator<Item = &'a str>> {
+        let year = field == "year";
+        Some(self.values(state, row, field)?.iter().map(move |v| {
+            if year {
+                v.char_indices()
+                    .nth(4)
+                    .map_or(v.as_ref(), |(end, _)| &v[..end])
+            } else {
+                v.as_ref()
+            }
+        }))
+    }
 }
 
 #[derive(Default)]
 pub struct Organizer {
     ids: Pool,
+    inheritance: Vec<Inheritance>,
     fields: BTreeMap<String, Column>,
     postings: usize,
     dictionary_bytes: usize,
     fingerprint: Vec<u8>,
-    cache: Mutex<Cache>,
+    cache: Arc<Mutex<Cache>>,
 }
 
 impl Organizer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    // Attach only after the catalog and facet rows are in the same ID order.
+    pub(crate) fn share_cache(&mut self, cache: &Arc<Mutex<Cache>>) {
+        self.cache = Arc::clone(cache);
     }
 
     // A bounded hash chain ties previews to this catalog even in standalone
@@ -478,6 +556,7 @@ impl Organizer {
         if self.ids.len() >= MAX_ROWS {
             return Err("range");
         }
+        let inheritance = Inheritance::new(tags);
         let tags = match tags {
             Value::Object(tags) => Some(tags),
             Value::Null => None,
@@ -567,12 +646,16 @@ impl Organizer {
         }
         // If rows are appended after a read, previously absent copy IDs
         // must be rebound before any subsequent preview or edit.
-        let cache = self.cache.get_mut().map_err(|_| IO)?;
+        let cache = Arc::get_mut(&mut self.cache)
+            .ok_or(IO)?
+            .get_mut()
+            .map_err(|_| IO)?;
         if !cache.stamp.is_empty() {
             *cache = Cache::default();
         }
         self.dictionary_bytes = bytes;
         let row = self.ids.intern(id);
+        self.inheritance.push(inheritance);
         self.postings += count;
         self.fingerprint(id);
         self.fingerprint(data.get("version").and_then(Value::as_str).unwrap_or(""));
@@ -607,7 +690,27 @@ impl Organizer {
         mut emit: impl FnMut(usize, T),
     ) {
         let patch = state.fields.get(field);
-        let skip = patch.map_or(&[][..], |p| p.mask.as_slice());
+        let mut skip = patch.map_or(&[][..], |p| p.mask.as_slice());
+        let mut mask;
+        // Match filters and previews against the same labels used by edits.
+        if !state.is_empty() && matches!(field, "artist" | "album_artist" | "edition" | "year") {
+            mask = skip.to_vec();
+            for (row, rule) in self.inheritance.iter().enumerate() {
+                if let Some(labels) = rule.labels(state, row, field) {
+                    if state.values(row, field).is_some() {
+                        continue;
+                    }
+                    if mask.len() <= row / 64 {
+                        mask.resize(row / 64 + 1, 0);
+                    }
+                    mask[row / 64] |= 1 << (row % 64);
+                    for label in labels {
+                        emit(row, prepare(label));
+                    }
+                }
+            }
+            skip = &mask;
+        }
         if let Some(base) = self.fields.get(field) {
             base.visit(skip, &mut prepare, &mut emit);
         }
@@ -668,11 +771,11 @@ fn snapshot(path: &Path) -> Result<(String, Option<File>)> {
     }
 }
 
-impl Organizer {
+impl Overlay {
     // One line per distinct (field, value list), followed by a space-delimited
     // list of validated opaque IDs. Repeating one edit over 100k copies need
     // not repeat the metadata 100k times. Keep absent copies across rescans.
-    fn decode(&self, bytes: &str) -> Result<Overlay> {
+    fn decode(bytes: &str, lookup: impl Fn(&str) -> Option<u32>) -> Result<Overlay> {
         let (revision, body) = bytes.split_once('\n').ok_or(IO)?;
         if revision.len() != 64 || sha256(body.as_bytes()) != revision {
             return Err(IO);
@@ -711,7 +814,7 @@ impl Organizer {
                 if !valid_id(id) || cells > MAX_CELLS || postings > MAX_POSTINGS / 4 {
                     return Err(IO);
                 }
-                if let Some(row) = self.ids.get(id) {
+                if let Some(row) = lookup(id) {
                     patch.add(row, group);
                 } else {
                     let stored = patch.absent.entry(group).or_default();
@@ -739,9 +842,16 @@ impl Organizer {
             fields: fields.into_iter().map(|(k, v)| (k, Arc::new(v))).collect(),
         })
     }
-    fn load(&self, dir: &Path) -> Result<Arc<Overlay>> {
+
+    // Reading labels should not build the full facet index. Bind the same
+    // validated patches directly to the catalog's sequence-ordered ID map.
+    pub(crate) fn load(
+        cache: &Mutex<Cache>,
+        dir: &Path,
+        lookup: impl Fn(&str) -> Option<u32>,
+    ) -> Result<Arc<Self>> {
         check_dir(dir)?;
-        let mut cache = self.cache.lock().map_err(|_| IO)?;
+        let mut cache = cache.lock().map_err(|_| IO)?;
         let (stamp, file) = snapshot(&dir.join(OVERLAY))?;
         if cache.stamp != stamp {
             let state = if let Some(f) = file {
@@ -752,7 +862,7 @@ impl Organizer {
                 if bytes.len() > MAX_FILE {
                     return Err(IO);
                 }
-                self.decode(&bytes).map_err(|_| IO)?
+                Self::decode(&bytes, lookup).map_err(|_| IO)?
             } else {
                 Overlay::default()
             };
@@ -762,6 +872,52 @@ impl Organizer {
             };
         }
         Ok(cache.state.clone())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+
+    pub(crate) fn generation(&self, source: &str) -> Option<String> {
+        (!self.fields.is_empty()).then(|| sha256(format!("{source}{}", self.revision).as_bytes()))
+    }
+
+    pub(crate) fn values(&self, row: usize, field: &str) -> Option<&[Arc<str>]> {
+        let patch = self.fields.get(field)?;
+        if patch.mask.get(row / 64).copied().unwrap_or(0) & (1 << (row % 64)) == 0 {
+            return None;
+        }
+        patch.group(row as u32).map(AsRef::as_ref)
+    }
+
+    pub(crate) fn merge(&self, row: usize, out: &mut BTreeMap<String, Value>) -> Vec<Value> {
+        let mut edited = Vec::new();
+        for field in self.fields.keys() {
+            if let Some(values) = self.values(row, field) {
+                if edited.is_empty() {
+                    // Strip source aliases together, before adding any projected values.
+                    out.retain(|k, _| {
+                        key(k)
+                            .ok()
+                            .is_none_or(|name| self.values(row, &name).is_none())
+                    });
+                }
+                if !values.is_empty() {
+                    out.insert(
+                        field.clone(),
+                        Value::Array(values.iter().map(|s| Value::from(s.as_ref())).collect()),
+                    );
+                }
+                edited.push(Value::from(field.as_str()));
+            }
+        }
+        edited
+    }
+}
+
+impl Organizer {
+    fn load(&self, dir: &Path) -> Result<Arc<Overlay>> {
+        Overlay::load(&self.cache, dir, |id| self.ids.get(id))
     }
 
     fn save(&self, dir: &Path, mut state: Overlay) -> Result<Arc<Overlay>> {
@@ -827,25 +983,15 @@ impl Organizer {
         Ok(state)
     }
 
-    pub fn tags(&self, dir: &Path, id: &str, base: &Value) -> Result<Value> {
+    #[cfg(test)]
+    fn tags(&self, dir: &Path, id: &str, base: &Value) -> Result<Value> {
         let row = self.ids.get(id).ok_or("missing")?;
         let mut out = match base {
             Value::Object(tags) => tags.clone(),
             Value::Null => BTreeMap::new(),
             _ => return Err(BAD),
         };
-        let state = self.load(dir)?;
-        for (field, patch) in &state.fields {
-            if let Some(values) = patch.group(row) {
-                out.retain(|k, _| key(k).as_ref().ok() != Some(field));
-                if !values.is_empty() {
-                    out.insert(
-                        field.clone(),
-                        Value::Array(values.iter().map(|s| Value::from(s.as_ref())).collect()),
-                    );
-                }
-            }
-        }
+        self.load(dir)?.merge(row as usize, &mut out);
         Ok(Value::Object(out))
     }
 }
@@ -1177,7 +1323,14 @@ impl Organizer {
             let row = i as u32;
             let existing = prior.and_then(|p| p.group(row));
             let current = || existing.map(|v| v.iter().map(AsRef::as_ref).collect::<Vec<&str>>());
-            let source = || base.into_iter().flat_map(|c| c.row(row));
+            let source = || {
+                let inherited = self.inheritance[i].labels(state, i, &field);
+                let original = base.filter(|_| inherited.is_none());
+                inherited
+                    .into_iter()
+                    .flatten()
+                    .chain(original.into_iter().flat_map(|c| c.row(row)))
+            };
             let result = if !keep {
                 current()
             } else if mode == "reset" {

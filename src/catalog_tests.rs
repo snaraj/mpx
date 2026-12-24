@@ -1128,6 +1128,14 @@ fn organizer_failure_does_not_prevent_preparing_or_reading_source_audio() {
         ]))
         .unwrap();
     assert_eq!(detail.get("source_tags_only"), Some(&true.into()));
+    assert_eq!(
+        items(&search(&db, "available"))[0].get("source_tags_only"),
+        Some(&true.into())
+    );
+    assert_eq!(
+        artist_info(&db, "Unknown artist").get("source_tags_only"),
+        Some(&true.into())
+    );
     assert_eq!(text(&detail, "sha256"), sha256(&bytes));
     let res = db.request(&read(id, &sha256(&bytes), 0, 4)).unwrap();
     assert_eq!(unbase64(text(&res, "data")).unwrap(), b"fLaC");
@@ -1349,4 +1357,513 @@ fn unchanged_folder_art_is_checked_and_missing_private_copy_repaired() {
         db.request(&object([("op", "cover".into()), ("hash", hash.into())])),
         Err("missing")
     );
+}
+
+// Exercise the same preview/revision path used by the organizer. Filtering
+// on a stable custom tag keeps the selection independent of the labels edited.
+fn edit_copy(db: &Engine, field: &str, mode: &str, values: &[&str]) -> V {
+    let mut request = object([
+        ("op", "organize".into()),
+        ("field", field.into()),
+        (
+            "filters",
+            json::parse(r#"[{"field":"test_group","op":"is","value":"chosen"}]"#).unwrap(),
+        ),
+    ]);
+    let preview = db.request(&request).unwrap();
+    assert_eq!(preview.get("total"), Some(&1usize.into()));
+    if let V::Object(ref mut fields) = request {
+        fields.insert(
+            "edit".into(),
+            object([
+                ("field", field.into()),
+                ("mode", mode.into()),
+                (
+                    "values",
+                    V::Array(values.iter().copied().map(V::from).collect()),
+                ),
+                ("revision", preview.get("revision").unwrap().clone()),
+                ("total", 1usize.into()),
+            ]),
+        );
+    }
+    db.request(&request).unwrap()
+}
+
+fn artist_info(db: &Engine, name: &str) -> V {
+    db.request(&object([("op", "artist".into()), ("name", name.into())]))
+        .unwrap()
+}
+
+#[test]
+fn projected_edits_follow_copy_ids_across_search_shelf_detail_artists_and_reload() {
+    let f = Fixture::new();
+    let bytes = flac(
+        &[
+            "TEST_GROUP=chosen",
+            "TITLE=Source",
+            "ARTIST=Former",
+            "ALBUM=Initial",
+            "EDITION=Early",
+            "DATE=2001-01-03",
+            "GENRE=Oldgenre",
+            "COMPOSER=Oldcredit",
+            "ARTISTBIO=Local biography",
+            "TRACKNUMBER=2",
+        ],
+        true,
+    );
+    f.put("set/one.flac", &bytes);
+    f.put(
+        "set/two.flac",
+        &flac(&["TITLE=Second", "ARTIST=Other", "ALBUM=Another"], false),
+    );
+    let db = f.index(false, 2);
+    let reader = f.open();
+    let first = search(&reader, "source");
+    let original = &items(&first)[0];
+    let id = text(original, "id");
+    let generation = text(original, "catalog_generation");
+    let shelf = |hint: &str| {
+        reader
+            .request(&object([("op", "search".into()), ("shelf", hint.into())]))
+            .unwrap()
+    };
+    assert_eq!(shelf(generation).get("shelf"), Some(&V::Null));
+    for (field, value) in [
+        ("title", "Café New"),
+        ("artist", "Soloist"),
+        ("album", "Collection"),
+        ("edition", "Reissue"),
+        ("year", "2024"),
+        ("genre", "Modern"),
+        ("composer", "Newcredit"),
+        ("label", "Local label"),
+        ("artistbio", "Updated biography"),
+    ] {
+        let reply = edit_copy(&db, field, "set", &[value]);
+        assert_eq!(reply.get("changed_count"), Some(&1usize.into()));
+        assert_eq!(text(&reply, "catalog_generation"), generation);
+    }
+    let updated = search(&reader, "caf sol coll rei 2024 mod newc");
+    let row = &items(&updated)[0];
+    for field in [
+        "id",
+        "seq",
+        "version",
+        "sha256",
+        "release",
+        "disc_no",
+        "track_no",
+        "audio",
+        "size",
+        "cover",
+        "catalog_generation",
+    ] {
+        assert_eq!(row.get(field), original.get(field), "{field}");
+    }
+    for word in [
+        "source",
+        "former",
+        "initial",
+        "early",
+        "2001",
+        "oldgenre",
+        "oldcredit",
+    ] {
+        assert!(items(&search(&reader, word)).is_empty(), "{word}");
+    }
+    assert_eq!(text(row, "artist"), "Soloist");
+    assert_eq!(text(row, "album_artist"), "Soloist");
+    assert!(row.get("tags").is_none());
+    let detail = track(&reader, "detail", id).unwrap();
+    assert_eq!(text(&detail, "title"), "Café New");
+    assert_eq!(
+        detail.get("tags").unwrap().get("artist"),
+        Some(&json::parse(r#"["Soloist"]"#).unwrap())
+    );
+    assert_eq!(
+        detail
+            .get("edited_fields")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        9
+    );
+    assert_eq!(
+        artist_info(&reader, "Former").get("tracks"),
+        Some(&0usize.into())
+    );
+    let artist = artist_info(&reader, "soloist");
+    assert_eq!(text(&artist, "bio"), "Updated biography");
+    for (key, value) in [
+        ("genres", "Modern"),
+        ("years", "2024"),
+        ("labels", "Local label"),
+        ("credits", "Composer — Newcredit"),
+    ] {
+        assert_eq!(
+            artist.get(key),
+            Some(&V::Array(vec![value.into()])),
+            "{key}"
+        );
+    }
+    let cards = shelf(generation);
+    let display = text(&cards, "display_generation");
+    assert_ne!(display, generation);
+    let card = &cards
+        .get("shelf")
+        .unwrap()
+        .get("cards")
+        .unwrap()
+        .as_array()
+        .unwrap()[0];
+    for name in [
+        "album",
+        "album_artist",
+        "year",
+        "edition",
+        "release",
+        "cover",
+    ] {
+        assert_eq!(row.get(name), card.get(name));
+    }
+    assert_eq!(shelf(display).get("shelf"), Some(&V::Null));
+    assert_eq!(search(&f.open(), "caf sol coll rei 2024 mod newc"), updated);
+    assert_eq!(fs::read(f.media.join("set/one.flac")).unwrap(), bytes);
+    assert_eq!(
+        items(&search(&reader, "other"))[0].get("title"),
+        Some(&"Second".into())
+    );
+    f.put("new.flac", &flac(&["TITLE=Brand new"], false));
+    f.scan(false).unwrap();
+    assert_eq!(text(&items(&search(&reader, "caf sol"))[0], "id"), id);
+    edit_copy(&db, "title", "reset", &[]);
+    assert_eq!(text(&items(&search(&reader, "source"))[0], "id"), id);
+    assert!(items(&search(&reader, "cafe")).is_empty());
+}
+
+#[test]
+fn projection_distinguishes_inherited_and_explicit_credits_and_empty_overrides() {
+    let f = Fixture::new();
+    f.put(
+        "a.flac",
+        &flac(
+            &[
+                "TITLE=Shared",
+                "ARTIST=Shared",
+                "ALBUMARTIST=Ensemble",
+                "GENRE=Blue",
+                "TEST_GROUP=chosen",
+                "DATE=1990",
+            ],
+            false,
+        ),
+    );
+    let db = f.index(true, 1);
+    edit_copy(&db, "artist", "set", &["First", "Second"]);
+    edit_copy(&db, "genre", "remove", &["Blue"]);
+    edit_copy(&db, "date", "set", &["2025-01-01"]);
+    assert!(items(&search(&db, "shared ensemble second 01")).is_empty());
+    let result = search(&db, "shared ensemble second 2025");
+    let row = &items(&result)[0];
+    assert_eq!(text(row, "year"), "2025");
+    assert_eq!(text(row, "artist"), "First");
+    assert_eq!(
+        row.get("artist_names"),
+        Some(&V::Array(vec!["Second".into()]))
+    );
+    assert_eq!(text(row, "album_artist"), "Ensemble");
+    assert!(items(&search(&db, "Blue")).is_empty());
+    assert_eq!(
+        artist_info(&db, "Shared").get("tracks"),
+        Some(&0usize.into())
+    );
+    for name in ["First", "Second", "Ensemble"] {
+        assert_eq!(artist_info(&db, name).get("tracks"), Some(&1usize.into()));
+    }
+    edit_copy(&db, "album artist", "set", &["Unit"]);
+    assert!(items(&search(&db, "ensemble")).is_empty());
+    let detail = prepare(&db, text(row, "id"), true.into()).unwrap();
+    assert_eq!(text(&detail, "album_artist"), "Unit");
+    assert_eq!(text(&detail, "sha256").len(), 64);
+    assert!(detail.get("tags").unwrap().get("genre").is_none());
+    assert!(detail.get("tags").unwrap().get("albumartist").is_none());
+    edit_copy(&db, "artist", "remove", &["First", "Second"]);
+    assert_eq!(text(&items(&search(&db, "unit"))[0], "artist"), "");
+    assert_eq!(
+        artist_info(&db, "First").get("tracks"),
+        Some(&0usize.into())
+    );
+}
+
+#[test]
+fn contextual_text_is_scoped_to_the_release_and_uses_current_notes() {
+    let f = Fixture::new();
+    f.put(
+        "set/a.flac",
+        &flac(&["TITLE=Selected", "ARTIST=Unit", "ALBUM=Batch"], false),
+    );
+    f.put(
+        "set/b.flac",
+        &flac(
+            &[
+                "TITLE=Sibling",
+                "ARTIST=Unit",
+                "ALBUM=Batch",
+                "LINER_NOTES=Release marker",
+                "COMMENT=Private to sibling",
+                "TEST_GROUP=chosen",
+                "ARTIST_NOTES=Local marker",
+                "ARTIST_ALIAS=Alias",
+                "ARTIST_COUNTRY=Region",
+                "COUNTRY=Pressing country",
+            ],
+            false,
+        ),
+    );
+    f.put(
+        "else/b.flac",
+        &flac(
+            &[
+                "TITLE=Elsewhere",
+                "ARTIST=Unit",
+                "ALBUM=Batch",
+                "ALBUM_DESCRIPTION=Different edition",
+            ],
+            false,
+        ),
+    );
+    let db = f.index(false, 3);
+    let rows = search(&db, "selected");
+    let id = text(&items(&rows)[0], "id");
+    let detail = || {
+        db.request(&object([
+            ("op", "detail".into()),
+            ("track", id.into()),
+            ("context", true.into()),
+        ]))
+        .unwrap()
+    };
+    assert!(track(&db, "detail", id)
+        .unwrap()
+        .get("release_notes")
+        .is_none());
+    assert_eq!(
+        detail().get("release_notes"),
+        Some(&V::Array(vec!["Release marker".into()]))
+    );
+    assert!(detail().get("tags").unwrap().get("comment").is_none());
+    edit_copy(&db, "liner notes", "set", &["Revised marker"]);
+    edit_copy(&db, "artist notes", "set", &["Updated marker"]);
+    assert_eq!(
+        detail().get("release_notes"),
+        Some(&V::Array(vec!["Revised marker".into()]))
+    );
+    let info = artist_info(&db, "Unit");
+    for (field, value) in [
+        ("artist_notes", "Updated marker"),
+        ("aliases", "Alias"),
+        ("origins", "Region"),
+    ] {
+        assert_eq!(
+            info.get(field),
+            Some(&V::Array(vec![value.into()])),
+            "{field}"
+        );
+    }
+    assert!(info.get("bio").unwrap().as_str().unwrap().is_empty());
+}
+
+#[test]
+fn timed_text_prefers_embedded_cues_then_safe_sidecar_and_rejects_reused_id() {
+    let f = Fixture::new();
+    let timed = "[offset:+100]\n[00:01.20]<00:01.20>A <00:01.60>B";
+    f.put(
+        "both.flac",
+        &flac(
+            &[
+                "TITLE=Both",
+                "LYRICS=plain marker",
+                &format!("SYNCEDLYRICS={timed}"),
+            ],
+            false,
+        ),
+    );
+    f.put(
+        "other.flac",
+        &flac(&["TITLE=Other", "LYRICS=plain marker"], false),
+    );
+    f.put("both.lrc", b"[00:02]side marker");
+    f.put("other.lrc", b"[00:02]side marker");
+    let db = f.index(true, 2);
+    let request = |row: &V| {
+        object([
+            ("op", "lyrics".into()),
+            ("track", row.get("id").unwrap().clone()),
+            ("version", row.get("version").unwrap().clone()),
+            ("prefer_timed", true.into()),
+        ])
+    };
+    let both = search(&db, "both");
+    let row = &items(&both)[0];
+    assert_eq!(
+        text(&track(&db, "lyrics", text(row, "id")).unwrap(), "text"),
+        "plain marker"
+    );
+    let reply = db.request(&request(row)).unwrap();
+    assert_eq!(text(&reply, "text"), timed);
+    assert_eq!(text(&reply, "source"), "embedded");
+    let other = search(&db, "other");
+    let req = request(&items(&other)[0]);
+    let reply = db.request(&req).unwrap();
+    assert_eq!(text(&reply, "text"), "[00:02]side marker");
+    assert_eq!(text(&reply, "source"), "sidecar");
+    f.put("other.lrc", b"[00:99]invalid");
+    assert_eq!(text(&db.request(&req).unwrap(), "text"), "plain marker");
+    fs::remove_file(f.media.join("other.lrc")).unwrap();
+    symlink("both.lrc", f.media.join("other.lrc")).unwrap();
+    assert_eq!(text(&db.request(&req).unwrap(), "text"), "plain marker");
+    f.put(
+        "other.flac",
+        &flac(&["TITLE=Replacement", "LYRICS=[00:00]different"], false),
+    );
+    f.scan(true).unwrap();
+    assert_eq!(db.request(&req), Err("changed"));
+}
+
+#[test]
+fn display_revision_tracks_edits_but_cursors_and_absent_copies_keep_their_identity() {
+    let f = Fixture::new();
+    let bytes = flac(
+        &[
+            "TEST_GROUP=chosen",
+            "TITLE=Earlier",
+            "ALBUMARTIST=Previous",
+            "CATALOGNUMBER=Oldref",
+        ],
+        false,
+    );
+    f.put("a.flac", &flac(&["TITLE=Common first"], false));
+    f.put("b.flac", &bytes);
+    let db = f.index(false, 2);
+    let before = search(&db, "");
+    let original = &items(&before)[1];
+    let id = text(original, "id");
+    edit_copy(&db, "title", "set", &["Common last"]);
+    let changed = search(&db, "common");
+    let first = text(&changed, "display_generation");
+    edit_copy(&db, "album_artist", "set", &["Renamed"]);
+    edit_copy(&db, "catalog number", "set", &["Newref"]);
+    let request = |after: V| {
+        db.request(&object([
+            ("op", "search".into()),
+            ("query", "common".into()),
+            ("after", after),
+            ("limit", 1usize.into()),
+        ]))
+        .unwrap()
+    };
+    let page = request(0usize.into());
+    let next = request(page.get("next").unwrap().clone());
+    assert_ne!(text(&page, "display_generation"), first);
+    assert_eq!(
+        next.get("display_generation"),
+        page.get("display_generation")
+    );
+    let row = &items(&next)[0];
+    assert_eq!(text(row, "id"), id);
+    assert_eq!(text(row, "artist"), "Renamed");
+    assert_eq!(text(row, "edition"), "Newref");
+    assert_eq!(row.get("release"), original.get("release"));
+    for word in ["previous", "oldref", "earlier"] {
+        assert_eq!(
+            search(&db, word),
+            object([("items", V::Array(Vec::new())), ("next", V::Null)])
+        );
+    }
+    fs::remove_file(f.media.join("b.flac")).unwrap();
+    f.put("c.flac", &flac(&["TITLE=Unrelated"], false));
+    f.scan(false).unwrap();
+    assert!(items(&search(&db, "renamed")).is_empty());
+    assert_eq!(items(&search(&db, "unrelated")).len(), 1);
+    f.put("b.flac", &bytes);
+    f.scan(false).unwrap();
+    assert_eq!(
+        text(&items(&search(&db, "renamed last newref"))[0], "id"),
+        id
+    );
+    for name in ["title", "album_artist", "catalog number"] {
+        edit_copy(&db, name, "reset", &[]);
+    }
+    let restored = search(&db, "earlier previous oldref");
+    assert_eq!(text(&items(&restored)[0], "id"), id);
+    assert!(restored.get("display_generation").is_none());
+}
+
+#[test]
+fn replace_matching_source_overrides_a_changed_inherited_caption() {
+    let f = Fixture::new();
+    f.put(
+        "item.flac",
+        &flac(
+            &[
+                "TEST_GROUP=chosen",
+                "ARTIST=Original",
+                "DATE=1998",
+                "CATALOGNUMBER=Early",
+            ],
+            false,
+        ),
+    );
+    let db = f.index(false, 1);
+    let before = search(&db, "");
+    let original = &items(&before)[0];
+    let id = text(original, "id");
+    let detail = || track(&db, "detail", id).unwrap();
+    for (from, to, source, update, inherited) in [
+        ("artist", "album_artist", "Original", "New", "New"),
+        ("date", "year", "1998", "2025-04-01", "2025"),
+        ("catalog_number", "edition", "Early", "Reissue", "Reissue"),
+    ] {
+        edit_copy(&db, from, "set", &[update]);
+        assert_eq!(text(&detail(), to), inherited);
+        let preview = db
+            .request(&object([("op", "organize".into()), ("field", to.into())]))
+            .unwrap();
+        let values = preview.get("values").unwrap().as_array().unwrap();
+        assert_eq!(values.len(), 1);
+        assert_eq!(text(&values[0], "value"), inherited);
+        let changed = edit_copy(&db, to, "set", &[source]);
+        assert_eq!(changed.get("changed_count"), Some(&1usize.into()), "{to}");
+        assert_eq!(text(&detail(), to), source);
+        assert_eq!(text(&items(&search(&f.open(), source))[0], to), source);
+        let unchanged = edit_copy(&db, to, "set", &[source]);
+        assert_eq!(unchanged.get("changed_count"), Some(&0usize.into()));
+        edit_copy(&db, to, "reset", &[]);
+        assert_eq!(text(&detail(), to), inherited);
+        assert_eq!(
+            edit_copy(&db, to, "set", &[inherited]).get("changed_count"),
+            Some(&0usize.into())
+        );
+    }
+    assert_eq!(detail().get("release"), original.get("release"));
+}
+
+#[test]
+fn timestamp_only_tags_do_not_mask_timed_sidecars() {
+    let f = Fixture::new();
+    f.put("entry.flac", &flac(&["LYRICS=[00:01][00:02]"], false));
+    f.put("entry.lrc", b"[00:03][00:04]marker");
+    let db = f.index(false, 1);
+    let rows = search(&db, "");
+    let req = object([
+        ("op", "lyrics".into()),
+        ("track", items(&rows)[0].get("id").unwrap().clone()),
+        ("prefer_timed", true.into()),
+    ]);
+    let result = db.request(&req).unwrap();
+    assert_eq!(text(&result, "source"), "sidecar");
+    assert_eq!(text(&result, "text"), "[00:03][00:04]marker");
 }
