@@ -241,13 +241,19 @@ const PROXY: &str = "kubectl -n mpx exec -i deployment/library-mpx -c mpx -- /ap
 static LOCAL: OnceLock<Engine> = OnceLock::new();
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 static HOST: OnceLock<Hosted<Channel>> = OnceLock::new();
+// The daemon retires idle clients after 60 seconds. Count from dispatch
+// instead of reply arrival, since the response itself can be slow.
+const MAX_REUSE_IDLE: Duration = Duration::from_secs(45);
 trait Connection {
+    fn alive(&mut self) -> bool {
+        true
+    }
     fn send(&mut self, data: &str, request: &Request) -> Result<V>;
 }
 
 struct Pipeline<C> {
     gate: Arc<Gate>,
-    channel: Mutex<Option<C>>,
+    channel: Mutex<Option<(C, Instant)>>,
 }
 
 impl<C> Pipeline<C> {
@@ -309,6 +315,9 @@ impl Channel {
     }
 }
 impl Connection for Channel {
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None)) && self.reader.buffer().is_empty()
+    }
     fn send(&mut self, data: &str, request: &Request) -> Result<V> {
         let pipe = self.child.stdin.as_mut().ok_or(IO)?;
         exchange(pipe, &mut self.reader, data, request)
@@ -398,12 +407,21 @@ impl<C: Connection> Hosted<C> {
         // the channel, including during shutdown.
         request.check()?;
         let mut channel = pipeline.channel.try_lock().map_err(|_| IO)?;
+        // Reap before writing anything. In particular, never replay an
+        // edit or transport command after a failed or ambiguous exchange.
+        if let Some((conn, last)) = channel.as_mut() {
+            if last.elapsed() >= MAX_REUSE_IDLE || !conn.alive() {
+                *channel = None;
+            }
+        }
         if channel.is_none() {
             request.check()?;
-            *channel = Some(connect(request)?)
+            *channel = Some((connect(request)?, Instant::now()))
         }
         request.check()?;
-        let response = channel.as_mut().ok_or(IO)?.send(&bytes, request);
+        let (conn, last) = channel.as_mut().ok_or(IO)?;
+        *last = Instant::now();
+        let response = conn.send(&bytes, request);
         let Ok(V::Object(mut fields)) = response else {
             // Failed exchanges may have partially sent a frame or left a
             // reply pending. Discard only this pipe. Never retry or fall back
@@ -650,6 +668,40 @@ mod tests {
     }
 
     const OK: &[u8] = b"{\"ok\":true,\"result\":true}\n";
+
+    #[test]
+    fn preparation_after_long_track_reconnects_before_dispatch() {
+        let host = Hosted::new();
+        let prep = json::parse(r#"{"op":"detail","prepare":true}"#).unwrap();
+        let (first, mut old, mut ack) = connection();
+        ack.write_all(OK).unwrap();
+        assert_eq!(
+            host.request(&prep, &timed(1000), |_| Ok(first)),
+            Ok(V::Bool(true))
+        );
+        received(&mut old, &prep);
+        drop(ack);
+        host.organizer.channel.lock().unwrap().as_mut().unwrap().1 =
+            Instant::now() - Duration::from_secs(61);
+        let (next, mut fresh, mut reply) = connection();
+        reply.write_all(OK).unwrap();
+        assert_eq!(
+            host.request(&prep, &timed(1000), |_| Ok(next)),
+            Ok(V::Bool(true))
+        );
+        received(&mut fresh, &prep);
+        assert_eq!(old.read(&mut [0u8; 1]).unwrap(), 0);
+        drop(reply);
+        // A fresh connection failing after a write is dropped. Never reconnect
+        // and repeat a command whose original outcome remains unknown.
+        let edit = json::parse(r#"{"op":"organize","edit":{"mode":"reset"}}"#).unwrap();
+        assert_eq!(
+            host.request(&edit, &timed(1000), |_| panic!("unsafe retry")),
+            Err(IO)
+        );
+        received(&mut fresh, &edit);
+        assert_eq!(fresh.read(&mut [0u8; 1]).unwrap(), 0);
+    }
 
     #[test]
     fn admitted_organizer_does_not_hold_the_playback_pipe_or_permit() {
