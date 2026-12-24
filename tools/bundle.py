@@ -187,7 +187,13 @@ def render():
     page = re.sub(r"<!-- library-only -->.*?<!-- /library-only -->", "", page, flags=re.S)
     page = replace(page, r'<button id="artist".*?</button>', '<div id="artist"></div>')
     css = (UI / "style.css").read_text(encoding="utf-8").split("/* Library player */")[0] + EXTRA + MOBILE
-    js = (ROOT / "web/portable.js").read_text(encoding="utf-8")
+    # Only the player sees continuous. Keep the decoder's other module bindings
+    # private, even when the whole file runs as a single classic script.
+    engine = (UI / "gapless.js").read_text(encoding="utf-8")
+    engine = re.sub(r"^export ", "", engine, flags=re.M)
+    player = (UI / "portable.js").read_text(encoding="utf-8")
+    js = ("(() => {\n'use strict';\nconst continuous=(() => {\n" + engine +
+          "\nreturn continuous;\n})();\n" + player + "\n})();")
     if re.search(r"</script", js, re.I) or re.search(r"</style|@import|url\s*\(", css, re.I):
         raise ValueError("Expected self-contained script and styles")
     policy = (f"default-src 'none'; script-src {integrity(js)}; style-src {integrity(css)}; "

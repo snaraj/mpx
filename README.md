@@ -30,7 +30,7 @@ This returns real catalog data. Keep output private. See [Mac application setup]
 
 ## Playback and operations
 
-- [Continuous FLAC](docs/continuous.md) describes the gapless PCM writer. [Core Audio](docs/device.md) covers the opt-in macOS commands and how to check the current output.
+- [Automatic playback](docs/gapless.md) covers album and queue transitions. [Continuous FLAC](docs/continuous.md) describes the gapless PCM writer. [Core Audio](docs/device.md) covers the opt-in macOS commands and how to check the current output.
 - [Gallery delivery](docs/gallery.md) explains optional host-generated sleeves, responsive loading and cache fallback.
 - [Playback validation](docs/playback-validation.md) covers load, interruption and physical-device checks. [Flux handoff](docs/flux.md) describes the gated alternative to local reconciliation.
 

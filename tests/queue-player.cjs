@@ -1,170 +1,192 @@
-// The real UI and IndexedDB, two existing fixtures, an in-process bridge and
-// a silent OfflineAudioContext. No listening socket or physical audio output.
+// Ordinary controls, real IndexedDB, existing fixtures and a silent offline
+// graph. All browser requests terminate at the in-process route handler.
 'use strict';
 const assert=require('node:assert/strict');
-const {createHash}=require('node:crypto');
-const {Bridge,attach,origin,childEnv}=require('../tools/client.cjs');
-const {fixtures}=require('./gapless.cjs');
+const {setTimeout:delay}=require('node:timers/promises');
+const {Bridge,origin,childEnv}=require('../tools/client.cjs');
+const {fixtures,fixtureBridge,withPlayer,command,playing,noCopies,prepareJoin,crossJoin}=require('./gapless.cjs');
 const {chromium}=require('playwright');
 
-// Occupy both real deferred-hash slots. The current selection must wait
-// for capacity while rapid skips abandon old waiters and leave polls live.
+// Occupy both real deferred-hash slots. Commands and polls must remain live
+// while the foreground request sees backpressure and the selection changes.
 async function saturated(browser,args){
-  const command=['/bin/sh','-c','sleep 2; exec "$@"','mpx-prepare',...args];
-  const bridge=new Bridge(args,{prepareCommand:command});
-  const ctx=await browser.newContext({serviceWorkers:'block'});
+  const delayed=['/bin/sh','-c','sleep 3; exec "$@"','mpx-prepare',...args];
+  const bridge=new Bridge(args,{prepareCommand:delayed});
   try{
-    await attach(ctx,bridge);
-    const p=await ctx.newPage();
-    p.setDefaultTimeout(12000);
-    await p.addInitScript(()=>{
-      window.AudioContext=class extends OfflineAudioContext{
-        constructor({sampleRate}){super(2,1,sampleRate);}
-        get state(){return 'running';}
-        async resume(){}
-        async close(){}
-      };
-    });
     const rows=(await bridge.call({op:'search'})).result.items;
     assert.equal(rows.length,8);
     assert(rows.every(t=>t.sha256===''));
-    await p.goto(origin);
-    await p.waitForSelector('#tracks .track');
-    await p.click('#gapless');
-    await p.waitForSelector('#gaplessSave:enabled');
-    const jobs=rows.slice(-2).map(t=>bridge.call({op:'detail',track:t.id,prepare:true}));
-    const done=Promise.all(jobs);
-    done.catch(()=>{});
-    const blocked=p.waitForResponse(r=>r.url()===origin+'/api'&&r.status()===429);
-    await p.click('#gaplessSave');
-    await blocked;
-    await p.click('#next');
-    await p.click('#prev');
-    assert.equal(bridge.preparing.size,2);
-    assert.equal((await bridge.call({op:'state'})).result.playing,false);
-    assert((await done).every(v=>v.ok));
-    await p.locator('#download:disabled').filter({hasText:'Saved'}).waitFor();
-    assert.equal(await p.textContent('#song'),rows[0].title);
-    assert.equal(await p.textContent('#gapless'),'Stop gapless');
-    await p.click('#gapless');
-    console.log('Deferred queue retried after two occupied workers and recovered the latest skip');
-  }finally{await ctx.close();bridge.close();}
+    await withPlayer(browser,bridge,async page=>{
+      const done=Promise.all(rows.slice(-2).map(t=>bridge.call({op:'detail',track:t.id,prepare:true})));
+      done.catch(()=>{});
+      bridge.prepareCommand=args;
+      const pipe=bridge.child;
+      async function blocked(button,item){
+        const busy=page.waitForResponse(r=>r.url()===origin+'/api'&&r.status()===429&&
+          r.request().postDataJSON().track===item.id);
+        const state=await command(page,'select',button);
+        assert.equal(state.track,item.id);
+        await busy;
+        assert.equal(bridge.preparing.size,2);
+        assert.equal(await page.evaluate(()=>outputs.some(g=>g.nodes.length)),false);
+        return state;
+      }
+      await blocked('#play',rows[0]);
+      await blocked('#next',rows[1]);
+      const latest=await blocked('#prev',rows[0]);
+      const state=(await bridge.call({op:'state'})).result;
+      assert(state.playing&&state.owner===latest.owner&&state.occurrence===latest.occurrence);
+      assert.equal(bridge.child,pipe);
+      assert((await done).every(v=>v.ok&&v.result.sha256.length===64));
+      await playing(page,rows[0].title);
+      const recovered=(await bridge.call({op:'state'})).result;
+      assert(recovered.playing&&recovered.track===latest.track&&recovered.occurrence===latest.occurrence);
+      assert.equal(await page.evaluate(()=>outputs.filter(g=>g.nodes.length).length),1);
+      await noCopies(page);
+      console.log('Two busy native hash workers, responsive room controls and latest skip recovery passed');
+    });
+  }finally{bridge.close();}
 }
 
-async function run(){
-  const {files,tracks,pcm}=fixtures();
-  const rows=tracks.map((t,i)=>({...t,seq:i+1,release:'1'.repeat(32),title:'Test '+i,
-    album:'Album',artist:'Test',album_artist:'Test',edition:'',year:'',disc_no:1,track_no:i+1,
-    version:'2'.repeat(64),cover:null,sha256:createHash('sha256').update(files[i]).digest('hex')}));
-  const room={playing:false,owner:null,rev:0,track:null,occurrence:0,queue:[rows[1].id,rows[0].id,rows[1].id]};
-  let fetched=0,unexpected=0;
-  const ok=result=>({ok:true,result});
-  const bridge={async call(r){
-    if(r.op==='state')return ok(room);
-    if(r.op==='search')return ok({items:rows,next:null});
-    const i=rows.findIndex(t=>t.id===r.track);
-    if(i>=0&&r.op==='detail')return ok(rows[i]);
-    if(i>=0&&r.op==='read'&&r.sha256===rows[i].sha256){
-      const chunk=files[i].subarray(r.offset,r.offset+r.count);
-      fetched+=chunk.length;
-      return ok({...rows[i],data:chunk.toString('base64')});
-    }
-    unexpected++;
-    throw Error('Unexpected request');
-  }};
-  const browser=await chromium.launch({headless:true,chromiumSandbox:true,env:childEnv(),
-    args:['--mute-audio','--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND']});
-  try{
-    const context=await browser.newContext({serviceWorkers:'block'});
-    await attach(context,bridge);
-    const page=await context.newPage();
-    const errors=[];
-    page.on('pageerror',e=>errors.push(e.name));
-    await page.addInitScript(()=>{
-      window.AudioContext=class {
-        constructor({sampleRate}){
-          window.graph=this;
-          this.ctx=new OfflineAudioContext(2,4*sampleRate,sampleRate);
-          this.destination=this.ctx.destination;
-          this.sampleRate=sampleRate;
-          this.currentTime=0;
-          this.nodes=[];
-        }
-        createGain(){return this.ctx.createGain();}
-        createBuffer(...args){return this.ctx.createBuffer(...args);}
-        createBufferSource(){
-          const source=this.ctx.createBufferSource(),start=source.start.bind(source);
-          source.start=(at,offset)=>{start(at,offset);this.nodes.push({at,count:source.buffer.length});};
-          return source;
-        }
-        async resume(){this.state='running';}
-        async close(){this.state='closed';}
-      };
-    });
-    await page.goto(origin);
-    await page.waitForSelector('#tracks .track');
-    async function begin(){
-      await page.click('#gapless');
-      await page.selectOption('#gaplessSource','queue');
-      await page.click('#gaplessSave');
-      await page.waitForFunction(()=>window.graph?.state==='running'&&graph.nodes.length>0);
-      assert.equal(await page.textContent('#song'),rows[1].title);
-    }
-    await begin();
-    await page.evaluate(async()=>{
-      const local=await import('/local.js');
-      const until=performance.now()+10000;
-      while((await local.savedItems()).length!==2){
-        if(performance.now()>until)throw Error('Missing saved copy');
-        await new Promise(resolve=>setTimeout(resolve,25));
-      }
-    });
-    await page.click('#next');
-    assert.equal(await page.textContent('#song'),rows[0].title);
-    await page.click('#next');
-    assert.equal(await page.textContent('#song'),rows[1].title);
-    await page.click('#gapless');
-    assert.equal(fetched,files[0].length+files[1].length);
-    await page.reload();
-    await page.waitForSelector('#tracks .track');
-    await begin();
-    // Last 5% of track 2 followed by the first two seconds of track 1.
-    const tail=Math.round(rows[1].audio.duration*44100);
-    const count=tail-Math.round(tail*0.95);
-    const reference=Buffer.concat([pcm.subarray(-4*count),pcm.subarray(0,4*88200)]);
+async function queuePlayback(browser,fixture){
+  const bridge=fixtureBridge(fixture),{rows:[a,b],room,controls,reads}=bridge;
+  room.queue=[b.id,b.id,a.id,b.id];
+  await withPlayer(browser,bridge,async page=>{
+    // Observe the last range before Play, even if warming wins the race
+    // with the first scheduled source. The bridge counts bytes before the
+    // response reaches the reader, so wait for both sides of the transfer.
+    const url=origin+'/audio/'+b.id+'/'+b.sha256+'/'+b.size;
+    const [last,selected]=await Promise.all([
+      page.waitForResponse(r=>r.url()===url&&r.status()===206&&
+        r.headers()['content-range']?.endsWith('-'+(b.size-1)+'/'+b.size)),
+      (async()=>{
+        const selected=await command(page,'select','#play');
+        await playing(page,a.title);
+        assert.deepEqual(selected.queue,[b.id,b.id,a.id,b.id]);
+        const deadline=Date.now()+8000;
+        while(reads[1]<b.size&&Date.now()<deadline)await delay(20);
+        assert.equal(reads[1],b.size,'Successor was not warmed exactly once');
+        return selected;
+      })()
+    ]);
+    await last.finished();
+    const skipped=await command(page,'next','#next');
+    assert.deepEqual(skipped.queue,[b.id,a.id,b.id]);
+    assert.equal(skipped.occurrence,selected.occurrence+1);
+    await playing(page,b.title);
+    await prepareJoin(page,b,93.3);
+    assert.equal(reads[1],b.size,'Warmed track was fetched again');
+    assert.equal(room.occurrence,skipped.occurrence);
+    await noCopies(page);
+
+    // An identical ID still represents a new occurrence. A normal Next and
+    // a natural join must each consume exactly one entry.
+    await crossJoin(page,bridge,'next',b);
+    assert.deepEqual(room.queue,[a.id,b.id]);
+    assert.equal(controls.filter(r=>r.action==='next').length,2);
+    await page.click('#repeat');
+    await page.click('#repeat');
+    await page.waitForSelector('#repeat[data-mode="one"]');
+    await prepareJoin(page,b,93.3);
+    await crossJoin(page,bridge,'select',b);
+    assert.deepEqual(room.queue,[a.id,b.id]);
+    assert.equal(controls.filter(r=>r.action==='select').length,2);
+    await page.click('#repeat');
+    await prepareJoin(page,b,93.3);
+
+    // Revoke ownership with both the playing tail and a future source live.
+    const moved=await bridge.call({op:'control',action:'take',client:'other',rev:room.rev,
+      track:room.track,occurrence:room.occurrence});
+    assert(moved.ok&&moved.result.playing);
+    await page.waitForSelector('#device.remote');
+    await page.waitForFunction(()=>outputs.every(g=>g.state==='closed'));
+    assert(await page.evaluate(()=>join.first.stopped&&join.next.stopped));
+    assert.equal(room.owner,'other');
+    assert.deepEqual(room.queue,[a.id,b.id]);
+    await noCopies(page);
+    console.log('Warmed Next, duplicate queue occurrence, Repeat one and handoff passed');
+  });
+}
+
+async function editedJoin(browser,fixture){
+  const bridge=fixtureBridge(fixture),{rows:[a,b],room}=bridge;
+  room.queue=[b.id,b.id,a.id];
+  await withPlayer(browser,bridge,async page=>{
+    await command(page,'select','#play');
+    await playing(page,a.title);
+    await command(page,'next','#next');
+    await playing(page,b.title);
+    const tail=await prepareJoin(page,b,93.3);
+    const occurrence=room.occurrence;
+    // Repeat album cannot override an explicit queue or disrupt its schedule.
+    await page.click('#repeat');
+    assert(await page.evaluate(()=>graph.live.includes(join.next)));
+    await page.click('#queue');
+    const moved=await command(page,'move','[data-view="queue"] [data-index="1"] [data-action="up"]');
+    assert.deepEqual(moved.queue,[a.id,b.id]);
+    assert.equal(moved.occurrence,occurrence);
+    await page.waitForFunction(tail=>join.next.stopped&&graph.frames>=tail+2*graph.sampleRate,tail);
+    assert(await page.evaluate(()=>graph.live[0]===join.first),'Queue edit restarted the current track');
+    await page.keyboard.press('Escape');
+    await noCopies(page);
+
+    // Render the actual scheduled sources through the engine gain, including
+    // the replacement successor. Compare every sample to independent FFmpeg
+    // output for the tail of B followed by the first two seconds of A.
+    const reference=Buffer.concat([fixture.pcm.subarray(-4*tail),fixture.pcm.subarray(0,4*88200)]);
     const rendered=await page.evaluate(async ref=>{
-      const seek=document.getElementById('seek');
-      graph.nodes.length=0;
-      seek.value='95';
-      seek.dispatchEvent(new Event('input'));
-      const until=performance.now()+4000;
-      while(graph.nodes.reduce((n,v)=>n+v.count,0)<ref.length/4){
-        if(performance.now()>until)throw Error('Missing scheduled samples');
-        await new Promise(resolve=>setTimeout(resolve,10));
-      }
-      const start=Math.round(graph.nodes[0].at*44100);
-      const output=await graph.ctx.startRendering(),expected=new DataView(ref.buffer);
+      const start=Math.round(graph.live[0].at*graph.sampleRate);
+      const output=await graph.ctx.startRendering(),expected=new DataView(ref.buffer,ref.byteOffset,ref.byteLength);
       for(let c=0;c<2;c++){
         const samples=output.getChannelData(c);
         for(let i=0;i<ref.length/4;i++){
-          // Times are in floating-point seconds. At some block boundaries
-          // the mixer interpolates at sub-sample offsets (~1e-11 of an LSB).
-          // Require exact PCM16 values plus a strict bound before rounding.
+          // Allow only sub-sample mixer interpolation, with exact PCM16 rounding.
           const value=samples[i+start]*32768,integer=expected.getInt16(4*i+2*c,true);
           if(Math.round(value)!==integer||Math.abs(value-integer)>1e-4)
-            throw Error('Discontinuous output at frame '+i);
+            throw Error('Discontinuous output at frame '+i+' channel '+c);
         }
       }
       return ref.length/4;
     },new Uint8Array(reference));
-    assert.equal(rendered,count+88200);
-    assert.equal(fetched,files[0].length+files[1].length);
-    assert.equal(unexpected,0);
-    assert.deepEqual(errors,[]);
-    room.rev++;
+    assert.equal(rendered,tail+88200);
+    console.log('Queue edit replaced scheduled audio and matched',rendered,'PCM16 stereo frames across the join');
+  });
+}
+
+async function explicitCopy(browser,fixture){
+  const bridge=fixtureBridge(fixture),{rows:[a],reads,controls}=bridge;
+  await withPlayer(browser,bridge,async page=>{
+    await noCopies(page);
+    await page.click('#download');
+    await page.locator('#download:disabled').filter({hasText:'Saved'}).waitFor();
+    assert.deepEqual(await page.evaluate(async()=>{
+      const {savedItems}=await import('/local.js');
+      return (await savedItems()).map(t=>t.sourceId);
+    }),[a.id]);
+    const fetched=reads.slice();
+    await page.click('#saved');
+    await page.waitForSelector('#removeOffline:visible');
+    await page.click('#play');
+    await playing(page,a.title);
+    assert.deepEqual(reads,fetched);
+    assert.deepEqual(controls,[]);
+    await page.click('#removeOffline');
+    await page.click('#confirmRemove');
+    await page.waitForSelector('#empty:visible');
     await page.waitForFunction(()=>graph.state==='closed');
-    console.log('Queue UI, saved replay, duplicate skips, handoff and',rendered,'matching PCM16 stereo frames spanning a join passed');
-    await context.close();
+    await noCopies(page);
+    console.log('Explicit save, single offline FLAC playback and removal of the playing copy passed');
+  });
+}
+
+async function run(){
+  const fixture=fixtures();
+  const browser=await chromium.launch({headless:true,chromiumSandbox:true,env:childEnv(),
+    args:['--mute-audio','--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND']});
+  try{
+    await queuePlayback(browser,fixture);
+    await editedJoin(browser,fixture);
+    await explicitCopy(browser,fixture);
     if(process.argv.length>2)await saturated(browser,process.argv.slice(2));
   }finally{await browser.close();}
 }

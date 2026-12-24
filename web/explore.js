@@ -728,7 +728,7 @@ export function explore({panel, el, button, call, audio, select, items, current,
     const codec = t.mime && t.audio && format ? format(t) : t.mime;
     const file = join([codec, audio.channels && audio.channels + ' ch']);
     if (file) box.append(el('p', file, 'folio-format'));
-    box.append(el('p', offline ? 'Offline copy' : 'Original file · Browser decoding', 'explore-subtitle'));
+    box.append(el('p', offline ? 'Offline copy' : 'Original file', 'explore-subtitle'));
     const fields = el('dl', null, 'folio-tags');
     for (const [field, values] of Object.entries(t.tags || {})) {
       fields.append(words('dt', field), words('dd', Array.isArray(values) ? values.join(' · ') : values));

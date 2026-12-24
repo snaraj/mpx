@@ -3,7 +3,7 @@
 const MiB=1024*1024, maxTracks=16;
 const incompatible='Choose matching 16- or 24-bit mono or stereo FLAC tracks with a known length.';
 const tooLarge='Choose a shorter range. This selection exceeds the gapless memory limit.';
-const damaged='Invalid or unsupported FLAC. Try ordinary playback.';
+const damaged='Invalid or unsupported FLAC.';
 const unavailable='Recording unavailable or changed. Refresh the collection and try again.';
 class Failure extends Error {}
 function check(ok,message=damaged){
@@ -413,310 +413,23 @@ export function timeline(context,program,target,ended){
   };
 }
 
-// On WebKit the existing /verified route checks the digest before EOF.
-// In the browser, read the same pinned ranges as Save and verify locally.
-async function receive(response,dst,offset,count,status){
-  check(response.status===status&&response.body,unavailable);
-  const reader=response.body.getReader(),end=offset+count;
-  try{
-    for(;;){
-      const {value,done}=await reader.read();
-      if(done)break;
-      check(value.length>0&&value.length<=end-offset,unavailable);
-      dst.set(value,offset);
-      offset+=value.length;
-    }
-    check(offset===end,unavailable);
-  }finally{reader.releaseLock();}
-}
-async function recording(item,api,signal){
-  const row=item.sha256===''?await api.call('detail',{track:item.id,prepare:true},signal):item;
-  signal.throwIfAborted();
-  check(row.id===item.id&&/^[a-f0-9]{32}$/.test(row.id)&&/^[a-f0-9]{64}$/.test(row.sha256)&&
-    row.size===item.size&&(row===item||(item.version&&row.version===item.version)),unavailable);
-  const url=api.audioUrl(row),data=new Uint8Array(row.size);
-  if(location.protocol==='mpx:'){
-    await receive(await fetch(url+'/verified',{signal}),data,0,row.size,200);
-  }else{
-    for(let i=0;i<data.length;){
-      const end=Math.min(i+524288,data.length);
-      const headers={Range:'bytes='+i+'-'+(end-1)};
-      await receive(await fetch(url,{headers,signal,redirect:'error'}),data,i,end-i,206);
-      i=end;
-    }
-    const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',data));
-    check(Array.from(digest,b=>b.toString(16).padStart(2,'0')).join('')===row.sha256,unavailable);
-  }
-  return data;
-}
-
-// This is a local audition while shared transport is paused. A new room
-// revision, even while preparing, invalidates the entire audition.
-export function installGapless(api){
-  const {audio,button,el,panel,notify,updateControls,now,time,attr,icon}=api;
-  const $=id=>document.getElementById(id);
-  let session=null,preparing=false;
-  const control=button('Gapless',()=>session?revoke():choose());
-  control.id='gapless';
-  control.title='Play consecutive FLAC tracks on this device';
-  $('info').after(control);
-  const status=el('p');
-  status.id='gaplessStatus';
-  status.hidden=true;
-  status.setAttribute('role','status');
-  $('tracks').before(status);
-  function controls(){
-    const s=session;
-    control.hidden=!s&&!api.libraryView();
-    control.textContent=s?'Stop gapless':'Gapless';
-    control.disabled=!s&&preparing;
-    control.title=s?'Stop gapless listening':'Play consecutive FLAC tracks on this device';
-    if(!s)return;
-    const playing=!s.clock?.paused;
-    const label=s.clock?playing?'Pause':'Play':'Cancel preparation';
-    icon($('toggle'),playing?'pause':'play');
-    attr($('toggle'),'label',label);
-    for(const name of ['repeat','shuffle','lyrics'])$(name).disabled=true;
-    $('seek').disabled=!s.clock;
-    if(api.selected()?.release===s.track?.release){
-      icon($('play'),playing?'pause':'play');
-      $('play').querySelector('span').textContent=label;
-    }
-  }
-  function revoke(reason){
-    const s=session;
-    if(!s)return;
-    session=null;
-    s.abort.abort();
-    s.downloads?.close();
-    if(s.downloads)void api.copiesChanged();
-    clearInterval(s.timer);
-    clearTimeout(s.deadline);
-    s.gain?.disconnect();
-    s.clock?.close();
-    s.clock=null;
-    void s.ctx.close().catch(()=>{});
-    status.hidden=true;
-    status.textContent='';
-    api.restore();
-    updateControls();
-    if(reason)notify(reason);
-  }
-  function volume(){
-    const s=session;
-    if(!s?.gain)return;
-    const t=s.ctx.currentTime,param=s.gain.gain;
-    param.cancelScheduledValues(t);
-    param.setValueAtTime(audio.muted?0:audio.volume,t);
-    // Silence even when JS is suspended and can't process a revoke.
-    param.setValueAtTime(0,Math.max(t,s.until));
-  }
-  function observe(state){
-    const s=session;
-    if(!s)return;
-    if(state.rev!==s.rev||state.playing||state.owner!==s.owner||!audio.paused)
-      return revoke('Gapless stopped because playback changed.');
-    if(s.clock){
-      if(s.ctx.currentTime>=s.until||performance.now()>=s.expires)return revoke('Gapless stopped. Reconnect to continue.');
-      s.until=s.ctx.currentTime+5;
-      s.expires=performance.now()+5000;
-      volume();
-    }
-  }
-  function paint(){
-    const s=session;
-    if(!s?.clock)return;
-    if(performance.now()>=s.expires||s.ctx.state!=='running')return revoke('Gapless playback interrupted.');
-    const {index,entry,offset}=s.clock.location();
-    if(s.track!==entry.item||s.index!==index){
-      s.index=index;
-      s.track=entry.item;
-      now(s.track);
-      $('format').textContent='Gapless · '+$('format').textContent;
-      $('duration').textContent=time(entry.count/s.rate);
-      s.title='Gapless · '+(index+1)+' of '+s.length+' · '+s.track.title;
-      updateControls();
-    }
-    const label=s.clock.paused?'Paused':s.waiting?'Preparing audio':'Gapless';
-    const caption=(s.title||'Gapless').replace(/^Gapless/,label)+(s.progress?' · '+s.progress:'');
-    if(status.textContent!==caption)status.textContent=caption;
-    $('elapsed').textContent=time(offset/s.rate);
-    $('seek').value=offset*100/entry.count;
-  }
-  function act(action){
-    if(!session)return;
-    if(!session.clock)return revoke();
-    try{
-      const s=session;
-      action(s.clock);
-      if(s.clock?.paused){
-        s.downloads?.warm(null);
-        s.progress='';
-      }
-      paint();
-      updateControls();
-    }
-    catch{revoke('Gapless playback interrupted.');}
-  }
-  async function start(tracks,download=false){
-    if(session||preparing)return;
-    let s;
-    try{
-      const layout=download?queuePlan(tracks):plan(tracks);
-      check(api.ready(),'Pause playback and wait for the collection to finish loading.');
-      const state=api.state();
-      const ctx=new AudioContext({sampleRate:layout.rate});
-      s=session={ctx,rev:state.rev,owner:state.owner,rate:layout.rate,
-        length:tracks.length,track:tracks[0],abort:new AbortController()};
-      preparing=true;
-      api.invalidate();
-      const {signal}=s.abort;
-      s.deadline=setTimeout(()=>{if(session===s)revoke('Preparation timed out. Try fewer tracks.');},180000);
-      status.hidden=false;
-      status.textContent='Preparing gapless playback…';
-      updateControls();
-      // Unlock in the original click gesture. There is no connected source yet.
-      await ctx.resume();
-      signal.throwIfAborted();
-      check(ctx.sampleRate===layout.rate,'This browser cannot open the selected sample rate.');
-      const program=download?layout:await prepare(ctx,tracks,(item,index)=>{
-        status.textContent='Checking track '+(index+1)+' of '+tracks.length+' · '+item.title;
-        return recording(item,api,signal);
-      },signal);
-      const fresh=await api.call('state',{client:null},signal);
-      signal.throwIfAborted();
-      observe(fresh);
-      signal.throwIfAborted();
-      check(api.ready()&&api.state().rev===s.rev&&ctx.state==='running','Playback changed. Try again.');
-      clearTimeout(s.deadline);
-      s.gain=ctx.createGain();
-      s.gain.connect(ctx.destination);
-      s.until=ctx.currentTime+5;
-      s.expires=performance.now()+5000;
-      volume();
-      const end=()=>{if(session===s)revoke();};
-      if(download){
-        const failed=error=>{
-          if(session!==s)return;
-          revoke(error instanceof Failure?error.message:error?.name==='QuotaExceededError'?
-            'Storage full. Remove an offline copy and retry.':
-            'Could not prepare the recording. Check Offline downloads and refresh the library.');
-        };
-        s.downloads=api.downloads((item,percent,published)=>{
-          if(session!==s)return;
-          s.progress=percent<100?'Saving '+item.title+' · '+percent+'%':'';
-          if(published)void api.copiesChanged();
-        });
-        async function* open(entry,index,offset,active){
-          active.throwIfAborted();
-          s.progress='';
-          const read=await s.downloads.get(entry.item,active);
-          active.throwIfAborted();
-          const next=program.entries[index+1]?.item;
-          if(next) s.downloads.warm(next);
-          yield* blocks(program,entry,read,offset,active);
-        }
-        s.clock=rolling(ctx,program,s.gain,end,open,failed,value=>{s.waiting=value;});
-      }else s.clock=timeline(ctx,program,s.gain,end);
-      s.track=null;
-      s.clock.play();
-      s.timer=setInterval(paint,150);
-      paint();
-    }catch(e){
-      const message=e instanceof Failure?e.message:'Gapless preparation failed. Try ordinary playback.';
-      if(s&&session===s)revoke(message);
-      else if(!s)notify(message);
-    }finally{
-      if(s)preparing=false;
-      updateControls();
-    }
-  }
-  function choose(){
-    const album=api.album(),queue=api.queue(),rev=api.state().rev;
-    const body=panel('Gapless listening');
-    body.append(el('p','Play matching FLAC tracks on this device. The shared player stays paused.'));
-    if(!api.ready()||Math.max(album.length,queue.length)<2){
-      body.append(el('p',!api.ready()?'Pause playback and wait for a connected, fully loaded collection.':'Choose an album or queue at least two tracks.'));
-      return;
-    }
-    const source=el('select');
-    source.id='gaplessSource';
-    source.setAttribute('aria-label','Play from');
-    if(album.length>=2)source.add(new Option('Selected album · '+album.length+' tracks','album'));
-    if(queue.length>=2)source.add(new Option((api.state().track?'Current track and Up next':'Up next')+' · '+queue.length+' tracks','queue'));
-    const group=el('div',null,'gapless-range');
-    const field=label=>{
-      const box=el('label',label),input=el('input');
-      input.type='number';input.min=1;input.oninput=refresh;
-      box.append(input);group.append(box);
-      return input;
-    };
-    const from=field('First track'),to=field('Last track');
-    const info=el('p');
-    info.setAttribute('role','status');
-    const hint=el('p','Save & play keeps verified copies in Offline. MPX prepares the following track while you listen. Removing a copy leaves the server unchanged.');
-    function submit(download){
-      if(source.value==='queue'&&rev!==api.state().rev)return notify('The queue changed. Reopen Gapless to refresh it.');
-      const rows=refresh();
-      if(!rows)return;
-      $('panel').close();
-      void start(rows,download);
-    }
-    const store=button('Save & play',()=>submit(true));
-    store.id='gaplessSave';
-    const quick=button('Play without saving',()=>submit(false));
-    quick.id='gaplessStart';
-    const actions=el('div',null,'actions');
-    actions.append(store,quick);
-    body.append(source,group,info,hint,actions);
-    let tracks;
-    function reset(){
-      tracks=source.value==='queue'?queue:album;
-      from.max=to.max=tracks.length;
-      from.value=1;to.value=Math.min(tracks.length,1000);
-      refresh();
-    }
-    function refresh(){
-      store.disabled=quick.disabled=true;
-      quick.hidden=true;
-      try{
-        const first=from.valueAsNumber,last=to.valueAsNumber;
-        check(from.validity.valid&&to.validity.valid&&last>first&&last-first<1000,'Choose 2 to 1,000 consecutive tracks.');
-        const rows=tracks.slice(first-1,last),layout=queuePlan(rows);
-        const unique=new Map(rows.map(row=>[row.id,row.size]));
-        const total=Array.from(unique.values()).reduce((a,b)=>a+b,0);
-        info.textContent=rows[0].title+' → '+rows.at(-1).title+' · '+time(layout.frames/layout.rate)+
-          ' · '+layout.rate/1000+' kHz · '+layout.bits+' bit · up to '+Math.ceil(total/MiB)+' MiB on device';
-        store.disabled=false;
-        try{plan(rows);quick.disabled=false;quick.hidden=false;}catch{}
-        return rows;
-      }catch(e){info.textContent=e instanceof Failure?e.message:incompatible;}
-    }
-    source.onchange=reset;
-    reset();
-  }
-  audio.addEventListener('volumechange',volume);
-  audio.addEventListener('play',()=>revoke());
-  window.addEventListener('pagehide',()=>revoke());
-  return {
-    get active(){return !!session;},
-    get track(){return session?.track;},
-    revoke,observe,controls,
-    toggle:()=>act(clock=>clock.paused?clock.play():clock.pause()),
-    seek:fraction=>act(clock=>clock.seek(fraction)),
-    skip:seconds=>act(clock=>clock.skip(seconds)),
-    step:direction=>act(clock=>clock.step(direction))
-  };
-}
-
 // Each play owns its reads and scheduled sources. The clock advances only
 // through frames already scheduled. Only an underrun needs a new anchor.
-export function rolling(context,layout,target,ended,open,failed,buffering){
+export function rolling(context,layout,target,ended,open,failed,buffering,link=null){
+  // Linked clocks own independent reads and sources but share a single six
+  // second budget. Only one fills at a time, in playback order.
+  const budget=link?.budget??{queued:0,wake:null};
   const {rate,channels,frames,entries}=layout;
   const limit=6*rate,headroom=0.005;
   // Align the very first start too. A 25 ms delay lands on a half sample
   // at 44.1 kHz and fractional starts can round differently at each join.
   const anchor=()=>Math.ceil((context.currentTime+0.025)*rate)/rate;
+  // Keep linked starts on integer frames across arbitrarily many joins.
+  // Standalone callers may supply their own fractional start time.
+  function tailTime(r){
+    const count=r.tail-r.origin;
+    return link?(Math.round(r.when*rate)+count)/rate:r.when+count/rate;
+  }
   let run=null,base=0,closed=false;
 
   function position(){
@@ -746,11 +459,12 @@ export function rolling(context,layout,target,ended,open,failed,buffering){
     base=position();
     run=null;
     old.abort.abort();
-    old.wake?.();
+    budget.queued-=old.queued;
+    budget.wake?.();
     for(const node of old.nodes){
       node.onended=null;
-      node.disconnect();
-      node.stop();
+      try{node.disconnect();}catch{}
+      try{node.stop();}catch{}
     }
     old.nodes.clear();
     waiting(old,false);
@@ -766,6 +480,8 @@ export function rolling(context,layout,target,ended,open,failed,buffering){
     }else if(r.done){
       run=null;
       closed=true;
+      base=frames-1;
+      r.abort.abort();
       ended();
     }else if(r.tail<frames)waiting(r,true);
   }
@@ -776,9 +492,10 @@ export function rolling(context,layout,target,ended,open,failed,buffering){
     node.buffer=buffer;
     node.onended=()=>{
       if(run!==r||!r.nodes.delete(node))return;
-      node.disconnect();
+      try{node.disconnect();}catch{}
       r.queued-=count;
-      r.wake?.();
+      budget.queued-=count;
+      budget.wake?.();
       finish(r);
     };
 
@@ -787,7 +504,7 @@ export function rolling(context,layout,target,ended,open,failed,buffering){
       if(run!==r){node.disconnect();return;}
       // Setup can consume the remaining lead. A late start plays immediately,
       // so move the whole following timeline together before submitting it.
-      let at=r.when+(r.tail-r.origin)/rate;
+      let at=tailTime(r);
       const now=context.currentTime;
       if(r.waiting||at<now+headroom){
         if(r.tail!==r.origin)waiting(r,true);
@@ -797,9 +514,11 @@ export function rolling(context,layout,target,ended,open,failed,buffering){
         at=r.when=anchor();
       }
       node.start(at,0);
+      if(link)link.at??=at;
     }catch(error){node.disconnect();throw error;}
     r.nodes.add(node);
     r.queued+=count;
+    budget.queued+=count;
     r.tail+=count;
     waiting(r,false);
   }
@@ -816,10 +535,10 @@ export function rolling(context,layout,target,ended,open,failed,buffering){
           planes.every(p=>p instanceof Float32Array&&p.length>=count));
         // Hold at most one decoded block beyond the scheduled window.
         // Completion frees space; it never selects or starts a track.
-        while(r.queued+count>limit){
-          await new Promise(resolve=>{r.wake=resolve;});
-          r.wake=null;
+        while(budget.queued+count>limit){
+          await new Promise(resolve=>{budget.wake=resolve;});
           if(run!==r)return;
+          budget.wake=null;
         }
         schedule(r,block);
         if(run!==r)return;
@@ -829,11 +548,12 @@ export function rolling(context,layout,target,ended,open,failed,buffering){
     }
     check(r.tail===frames);
     r.done=true;
+    link?.scheduled(tailTime(r));
     finish(r);
   }
   function play(at=anchor()){
     if(closed||run)return;
-    const r=run={abort:new AbortController(),nodes:new Set(),queued:0,wake:null,
+    const r=run={abort:new AbortController(),nodes:new Set(),queued:0,
       origin:base,tail:base,when:at,previous:null,waiting:false,done:false,failure:null};
     fill(r).catch(error=>{
       if(run!==r)return;
@@ -863,5 +583,263 @@ export function rolling(context,layout,target,ended,open,failed,buffering){
       else jump(entries[Math.max(0,index)].first);
     },
     close(){closed=true;pause();}
+  };
+}
+
+// One clock per occurrence, even for adjacent copies of the same recording.
+// A prediction may own scheduled audio, but only its actual start can move
+// the cursor. The caller owns queue changes and acknowledges each move.
+export function continuous({next=()=>null,read,warm=()=>{},advance,end,fail,tick=()=>{}}){
+  let live=null,level=1,expires=Infinity;
+
+  function format(item,match){
+    if(item?.id==null)return null;
+    try{
+      const layout=queuePlan([item]);
+      if(match&&(layout.rate!==match.rate||layout.channels!==match.channels||layout.bits!==match.bits))return null;
+      return layout;
+    }catch{return null;}
+  }
+  function same(part,layout){
+    if(!part||!layout||part.layout.frames!==layout.frames)return false;
+    const a=part.item,b=layout.entries[0].item;
+    return a.id===b.id&&a.size===b.size&&(!a.version||!b.version||a.version===b.version)&&
+      (!a.sha256||!b.sha256||a.sha256===b.sha256);
+  }
+  function hint(item){
+    // A speculative cache miss must not interrupt the playing recording.
+    try{Promise.resolve(warm(item)).catch(()=>{});}catch{}
+  }
+  function gain(s){
+    const now=s.ctx.currentTime,param=s.output.gain;
+    param.cancelScheduledValues(now);
+    param.setValueAtTime(now<s.until?level:0,now);
+    if(s.until>now&&s.until<Infinity)param.setValueAtTime(0,s.until);
+  }
+  function volume(value){
+    if(!Number.isFinite(value))return;
+    level=Math.min(1,Math.max(0,value));
+    if(live)gain(live);
+  }
+  function lease(seconds){
+    const span=typeof seconds==='number'&&seconds>0?seconds:0;
+    expires=performance.now()/1000+span;
+    const s=live;
+    if(!s)return;
+    const now=s.ctx.currentTime;
+    // The gain cutoff runs even with JS suspended. A successor starting
+    // behind that cutoff was never heard. Requeue it before unmuting.
+    const missed=span>0&&s.future?.at>=s.until&&s.future.at<=now;
+    if(missed)withdraw(s);
+    s.until=span>0?now+span:Math.min(s.until,now);
+    gain(s);
+    if(missed)refresh();
+  }
+  function heard(s){
+    return s.future?.at<=s.ctx.currentTime&&s.ctx.currentTime<s.until?s.future:s.current;
+  }
+  function position(part){
+    return (part.done?part.layout.frames:part.clock.location().offset)/part.layout.rate;
+  }
+  function withdraw(s){
+    const old=s.future;
+    s.future=null;
+    old?.clock.close();
+    hint(null);
+  }
+  function release(ctx){
+    ctx.onstatechange=ctx.onerror=null;
+    try{Promise.resolve(ctx.close()).catch(()=>{});}catch{}
+  }
+  function stop(){
+    const s=live;
+    if(!s)return;
+    live=null;
+    clearInterval(s.timer);
+    try{s.output.disconnect();}catch{}
+    s.current.clock.close();
+    withdraw(s);
+    release(s.ctx);
+  }
+  function failure(s,error){
+    if(live!==s)return;
+    const seconds=position(heard(s));
+    stop();
+    fail(error,seconds);
+  }
+  function interrupted(s){
+    // Losing the device while paused must not initiate native playback.
+    if(!s.paused)failure(s,new Failure('Audio output interrupted.'));
+  }
+  function observe(s){
+    if(live!==s||s.paused||!s.ready)return;
+    if(s.ctx.state&&s.ctx.state!=='running')return interrupted(s);
+    if(s.ctx.currentTime>=s.until)return;
+    const part=heard(s);
+    if(part!==s.current){
+      // The old ended event may still be in the browser's task queue.
+      s.current.clock.close();
+      s.current=part;
+      s.future=null;
+      s.pending=true;
+      hint(null);
+      try{
+        Promise.resolve(advance(part.item)).catch(error=>{
+          if(live===s&&s.pending&&s.current===part)failure(s,error);
+        });
+      }catch(error){failure(s,error);}
+      if(live!==s||s.current!==part)return;
+    }
+    if(part.error)return failure(s,part.error);
+    if(!part.done||s.pending)return;
+    // A compatible but late successor owns the next unplayed sample.
+    if(s.future){
+      if(s.future.error)failure(s,s.future.error);
+      return;
+    }
+    stop();
+    end();
+  }
+  function scheduleNext(s){
+    if(s.future&&s.current.tail!==undefined)s.future.clock.play(s.current.tail);
+  }
+  function occurrence(s,layout,seconds=0){
+    const part={
+      layout,budget:s.budget,
+      get item(){return layout.entries[0].item;},
+      scheduled(tail){
+        part.tail=tail;
+        if(live===s&&s.current===part)scheduleNext(s);
+      }
+    };
+    async function open(entry,index,offset,signal){
+      const reader=await read(entry.item,signal);
+      signal.throwIfAborted();
+      return blocks(layout,entry,reader,offset,signal);
+    }
+    function finished(){
+      part.done=true;
+      observe(s);
+    }
+    function failed(error){
+      part.error=error||new Failure(unavailable);
+      observe(s);
+    }
+    part.clock=rolling(s.ctx,layout,s.output,finished,open,failed,()=>{},part);
+    part.clock.skip(seconds);
+    return part;
+  }
+  function refresh(){
+    const s=live;
+    if(!s||s.paused||!s.ready)return;
+    // An edit can arrive after the join but before the next timer tick.
+    // Acknowledge the audible occurrence before predicting again.
+    if(heard(s)!==s.current)return observe(s);
+    if(s.pending)return;
+    let item;
+    try{item=next();}catch(error){return failure(s,error);}
+    const layout=format(item,s.current.layout);
+    if(same(s.future,layout)){
+      s.future.layout.entries[0].item=item;
+      return;
+    }
+    if(s.future)withdraw(s);
+    if(layout){
+      s.future=occurrence(s,layout);
+      hint(s.future.item);
+      scheduleNext(s);
+    }
+    observe(s);
+  }
+  function adopt(item){
+    const s=live;
+    if(!s?.pending||!same(s.current,format(item,s.current.layout)))return false;
+    s.pending=false;
+    s.current.layout.entries[0].item=item;
+    refresh();
+    return true;
+  }
+  function play(s){
+    if(!s.current.done)s.current.clock.play();
+    refresh();
+  }
+  function unlock(s){
+    s.paused=false;
+    s.ready=false;
+    const attempt=s.attempt={};
+    // Invoke resume synchronously inside the original Play gesture.
+    const resumed=s.ctx.resume();
+    Promise.resolve(resumed).then(()=>{
+      if(live!==s||s.attempt!==attempt)return;
+      s.ready=true;
+      if(s.ctx.state&&s.ctx.state!=='running')return interrupted(s);
+      play(s);
+    }).catch(error=>{if(s.attempt===attempt)failure(s,error);});
+  }
+  function start(item,seconds=0){
+    stop();
+    const layout=format(item);
+    if(!layout)return false;
+    let ctx;
+    try{
+      ctx=new AudioContext({sampleRate:layout.rate});
+      check(ctx.sampleRate===layout.rate);
+      const output=ctx.createGain();
+      const s={ctx,output,budget:{queued:0},pending:false,
+        until:ctx.currentTime+Math.max(0,expires-performance.now()/1000)};
+      s.current=occurrence(s,layout,seconds);
+      live=s;
+      gain(s);
+      output.connect(ctx.destination);
+      ctx.onerror=()=>interrupted(s);
+      ctx.onstatechange=()=>{
+        if(ctx.state==='closed'||ctx.state==='interrupted')interrupted(s);
+        else observe(s);
+      };
+      s.timer=setInterval(()=>{
+        observe(s);
+        if(live===s)tick();
+      },100);
+      unlock(s);
+      return true;
+    }catch{
+      if(live)stop();
+      else if(ctx)release(ctx);
+      return false;
+    }
+  }
+  function pause(){
+    const s=live;
+    if(!s||s.paused)return;
+    observe(s);
+    if(live!==s)return;
+    s.paused=true;
+    s.attempt=null;
+    s.current.clock.pause();
+    if(!s.current.done)s.current.tail=undefined;
+    withdraw(s);
+  }
+  function resume(){
+    const s=live;
+    if(!s?.paused)return;
+    try{unlock(s);}catch(error){failure(s,error);}
+  }
+  function seek(seconds){
+    const s=live;
+    if(!s||!Number.isFinite(seconds))return;
+    observe(s);
+    if(live!==s)return;
+    s.current.clock.close();
+    withdraw(s);
+    s.current=occurrence(s,s.current.layout,seconds);
+    if(!s.paused&&s.ready)play(s);
+  }
+  return {
+    start,pause,resume,seek,stop,refresh,adopt,volume,lease,
+    get active(){return !!live;},
+    get paused(){return !live||live.paused;},
+    get item(){return live?heard(live).item:null;},
+    get seconds(){return live?position(heard(live)):0;},
+    get transitioning(){return !!live&&(live.pending||heard(live)!==live.current);}
   };
 }

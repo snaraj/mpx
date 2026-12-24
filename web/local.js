@@ -143,16 +143,13 @@ function validate(item){
 const conflict=()=>Error('This copy changed in another window. Reopen Offline to check it.');
 // A fresh token takes over the exact source+digest checkpoint. A superseded
 // fetch cannot append, discard or publish under the new owner's token.
-function claim(job,signal,freshOnly){
+function claim(job,signal){
   return change(['pending','catalog'],signal,(store,then)=>{
     then(store('catalog').getKey(job.id),saved=>{
       if(saved!==undefined)throw new DOMException('Already saved','ConstraintError');
       const pending=store('pending');
       then(pending.get(job.id),prior=>{
         if(prior){
-          // Queue playback must never take over somebody else's checkpoint,
-          // including a paused or in-flight explicit save in another window.
-          if(freshOnly)throw Error('Download already started. Finish or resume it in Offline.');
           if(prior.size!==job.size||prior.mime!==job.mime||!Number.isSafeInteger(prior.offset)||
              prior.offset<0||prior.offset>job.size||(prior.offset!==job.size&&prior.offset%CHUNK))
             throw Error('Discard the incomplete copy and try again.');
@@ -163,27 +160,19 @@ function claim(job,signal,freshOnly){
     });
   });
 }
-function owned(job,extra,signal,fn,abandoning=false){
+function owned(job,extra,signal,fn){
   return change(['pending',...extra],signal,(store,then)=>{
     then(store('pending').get(job.id),current=>{
-      if(!current||current.token!==job.token){
-        // Nothing left to abandon, or another client now owns the checkpoint.
-        if(abandoning)return;
-        throw conflict();
-      }
-      if(!abandoning&&current.offset!==job.offset)throw conflict();
+      if(!current||current.token!==job.token||current.offset!==job.offset)throw conflict();
       fn(store);
     });
   });
 }
-function discardCheckpoint(job,abandoning){
+export function discard(job){
   return owned(job,['chunks'],null,store=>{
     store('pending').delete(job.id);
     store('chunks').delete(blocks(job.id));
-  },abandoning);
-}
-export function discard(job){
-  return discardCheckpoint(job,false);
+  });
 }
 async function bytes(res,limit,signal){
   if(!res.body)throw Error('Missing download data.');
@@ -245,48 +234,30 @@ async function verify(job,signal){
     if(final)return digest===job.id.slice(-64);
   }
 }
+// Only a listener's explicit save can claim, resume or publish a copy.
 const saving=new Map();
 export async function save(item,progress=()=>{},signal){
   item={...item};
   validate(item);
   check(signal);
-  const key=copyKey(item),work=download(item,progress,signal,false);
-  saving.set(key,work);
-  try{await work;}
-  finally{if(saving.get(key)===work)saving.delete(key);}
-}
-const warnCleanup=()=>console.warn('Could not discard an incomplete download. Check Offline.');
-async function download(item,progress,signal,queued,cleanupFailed){
   const blobs=await supportsBlobs();
   check(signal);
   const job={id:copyKey(item),size:item.size,mime:item.mime,title:item.title,
     token:crypto.randomUUID(),offset:0};
-  // Queue cleanup on abort even if the claim just committed and its completion
-  // event is still pending. A reselect can then claim without waiting on fetch.
-  let cleanup,claimed=false;
-  const abandon=()=>cleanup??=discardCheckpoint(job,true).catch(async()=>{
-    try{await cleanupFailed();}catch{warnCleanup();}
-  });
-  if(queued)signal.addEventListener('abort',abandon,{once:true});
-  try{
-    await claim(job,signal,queued);
-    claimed=true;
-    await fill(item,progress,signal,blobs,job,queued);
-  }catch(error){
-    if(queued&&claimed)await abandon();
-    throw error;
-  }finally{
-    if(queued)signal.removeEventListener('abort',abandon);
-  }
-}
-async function fill(item,progress,signal,blobs,job,queued){
+  await claim(job,signal);
   const report=()=>progress(Math.floor(job.offset/job.size*99));
   check(signal);
   report();
   while(job.offset<job.size){
     check(signal);
     const end=job.offset+Math.min(CHUNK,job.size-job.offset);
-    const data=await fetchBlock(item,job.offset,end,signal);
+    // Playback may share this range, but never owns the save's cancellation.
+    const part={size:item.size,mime:item.mime,start:job.offset,end,
+      work:fetchBlock(item,job.offset,end,signal)};
+    saving.set(job.id,part);
+    let data;
+    try{data=await part.work;}
+    finally{if(saving.get(job.id)===part)saving.delete(job.id);}
     await owned(job,['chunks'],signal,store=>{
       store('chunks').put(blobs?new Blob([data]):data,[job.id,job.offset]);
       store('pending').put({...job,offset:end});
@@ -295,7 +266,7 @@ async function fill(item,progress,signal,blobs,job,queued){
     report();
   }
   if(!await verify(job,signal)){
-    if(!queued)await discard(job);
+    await discard(job);
     throw Error('File changed. Download cancelled.');
   }
   const cover=await artwork(item.cover,blobs,signal);
@@ -374,6 +345,10 @@ async function savedCopy(item){
   const rows=await read('catalog',IDBKeyRange.bound(prefix,prefix+'\uffff'),true);
   return rows.find(row=>row.sourceId===item.id&&row.version===item.version);
 }
+function checkRange(start,end,size){
+  if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end<start||end>size)
+    throw new RangeError('Invalid recording range.');
+}
 async function originalReader(copy,signal,closed){
   const {id,size,sha256}=copy;
   const entry=await read('audio',id);
@@ -396,8 +371,7 @@ async function originalReader(copy,signal,closed){
   return async(start,end,signal)=>{
     check(closed);
     check(signal);
-    if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end<start||end>size)
-      throw new RangeError('Invalid recording range.');
+    checkRange(start,end,size);
     let out;
     for(let pos=start;pos<end;){
       // Align larger requests so even a mid-chunk start visits at most
@@ -420,131 +394,260 @@ async function originalReader(copy,signal,closed){
   };
 }
 
-// One instance per playback session. An urgent request promotes a matching
-// warm job. Each caller can abandon its own wait without cancelling its peers.
-export function queueDownloads(resolve,progress=()=>{},cleanupFailed=warnCleanup){
-  const session=new AbortController(),jobs=new Map();
-  let speculative;
-  function key(item){
-    if(item?.mime!=='audio/flac'||!Number.isSafeInteger(item.size)||item.size<1||
-       typeof item.id!=='string'||!/^[a-f0-9]{32}$/.test(item.id)||
-       !(item.sha256===''?typeof item.version==='string'&&item.version:
-         typeof item.sha256==='string'&&/^[a-f0-9]{64}$/.test(item.sha256)))throw changedRecording();
-    return JSON.stringify([item.id,item.version||item.sha256,item.size]);
-  }
-  async function prepare(job){
-    const {item,controller}=job,{signal}=controller;
-    const report=(percent,published=false)=>{
-      if(!signal.aborted&&(job.waiters.size||published))
-        progress(job.requested??item,percent,published);
+// One shared operation per recording (identity lookup or the next block).
+// Leaving a wait aborts the transfer only when its last consumer leaves.
+function share(job,signal,work){
+  check(signal);
+  if(!job.pending){
+    const controller=new AbortController();
+    const task=job.pending={controller,waiters:new Set()};
+    const finish=error=>{
+      if(job.pending!==task)return;
+      job.pending=null;
+      controller.signal.onabort=null;
+      for(const done of task.waiters)done(error);
     };
-    // Let synchronous changes of selection settle before opening a transaction.
-    await Promise.resolve();
-    check(signal);
-    let copy=await savedCopy(item),pinned=item.sha256||copy?.sha256;
-    const missing=!copy;
-    check(signal);
-    if(!copy){
-      const known=item.sha256&&(item.tags||saving.has(copyKey(item)));
-      const row=known?item:await resolve(item,signal);
-      check(signal);
-      if(!row||row.id!==item.id||row.size!==item.size||row.mime!==item.mime||
-         (item.sha256?row.sha256!==item.sha256:row.version!==item.version))throw changedRecording();
-      validate(row);
-      // A rescan can change the version without changing the bytes. After
-      // resolving that version the exact digest can reuse an older copy.
-      pinned=row.sha256;
-      const id=copyKey(row);
-      copy=await read('catalog',id);
-      check(signal);
-      if(!copy){
-        // Explicit downloads own their cancellation and keep their checkpoints.
-        // If one wins a race with our claim, join it or use its published copy.
-        try{
-          await (saving.get(id)??download(row,p=>{if(p<100)report(p);},signal,true,cleanupFailed));
-        }catch(error){
-          check(signal);
-          const other=saving.get(id);
-          if(other)await other;
-          else if(!await read('catalog',id))throw error;
-        }
-        check(signal);
-        copy=await read('catalog',id);
-      }
+    controller.signal.onabort=()=>finish(new DOMException('Download cancelled','AbortError'));
+    Promise.resolve().then(()=>{
+      check(controller.signal);
+      return work(controller.signal);
+    }).then(()=>finish(),error=>finish(error||changedRecording()));
+  }
+  const task=job.pending;
+  return new Promise((accept,reject)=>{
+    const done=error=>{
+      task.waiters.delete(done);
+      signal?.removeEventListener('abort',abort);
+      if(error)reject(error);
+      else accept();
+    };
+    const abort=()=>{
+      done(new DOMException('Download cancelled','AbortError'));
+      if(!task.waiters.size)task.controller.abort();
+    };
+    task.waiters.add(done);
+    signal?.addEventListener('abort',abort,{once:true});
+  });
+}
+
+const PRELOAD=128*1024*1024;
+export function playbackCache(resolve){
+  const recent=new Set();
+  let session=new AbortController(),current,hint;
+
+  // Offline keys are local catalog keys, never valid source URLs. A missing
+  // device copy must fail locally, even if the source is currently reachable.
+  function source(item){
+    const id=item?.sourceId??item?.id;
+    if(item?.mime!=='audio/flac'||typeof id!=='string'||!/^[a-f0-9]{32}$/.test(id)||
+       !Number.isSafeInteger(item.size)||item.size<1||
+       (item.sourceId!=null&&(!item.sha256||item.id!==id+':'+item.sha256)))throw changedRecording();
+    if(item.sha256===''){
+      if(typeof item.version!=='string'||!item.version)throw changedRecording();
+    }else validate({...item,id});
+    return {...item,id};
+  }
+  function matches(row,item){
+    if(row.id!==item.id||row.sourceId!==item.sourceId||row.size!==item.size)return false;
+    if(item.sha256&&row.sha256)return item.sha256===row.sha256;
+    return !!row.version&&row.version===item.version;
+  }
+  function forget(job){
+    recent.delete(job);
+    job.pending?.controller.abort();
+    job.blocks.clear();
+    job.offset=0;
+    job.sha=null;
+  }
+  function select(item){
+    let job=Array.from(recent).find(j=>matches(j.item,item));
+    if(!job)job={item,closed:session.signal,blocks:new Map(),offset:0,consumed:0};
+    recent.delete(job);
+    // Keep a recent selection for skips. Repeated changes of successor
+    // must not dislodge the recording currently being read.
+    if(recent.size>=3){
+      const idle=Array.from(recent).filter(j=>!j.pending&&j!==current&&j!==hint?.job);
+      forget(idle.find(j=>!j.consumed)||idle[0]||recent.values().next().value);
     }
-    check(signal);
-    if(!copy||copy.sourceId!==item.id||copy.id!==item.id+':'+pinned||
-       copy.sha256!==pinned||copy.size!==item.size||copy.mime!==item.mime)throw changedRecording();
-    validate({...copy,id:copy.sourceId});
-    const reader=await originalReader(copy,signal,session.signal);
-    check(signal);
-    report(100,missing);
-    return {reader,pinned};
-  }
-  function finish(job,error,result){
-    clearTimeout(job.timer);
-    if(speculative===job)speculative=null;
-    if(jobs.get(job.key)===job)jobs.delete(job.key);
-    for(const done of job.waiters)done(error,result);
-  }
-  function stop(job){
-    job.controller.abort();
-    finish(job,new DOMException('Download cancelled','AbortError'));
-  }
-  function start(job){
-    clearTimeout(job.timer);
-    if(job.work)return;
-    job.work=prepare(job).then(result=>finish(job,null,result),error=>finish(job,error||changedRecording()));
-  }
-  function request(item,warm){
-    const id=key(item);
-    if(speculative&&speculative.key!==id)stop(speculative);
-    let job=jobs.get(id);
-    if(!job){
-      job={key:id,item:{...item},controller:new AbortController(),waiters:new Set()};
-      jobs.set(id,job);
-      if(warm){
-        speculative=job;
-        job.timer=setTimeout(()=>start(job),150);
-      }
-    }
-    if(!warm){
-      job.requested=item;
-      if(speculative===job)speculative=null;
-    }
+    recent.add(job);
     return job;
   }
-  async function get(item,signal){
-    check(session.signal);
+
+  async function prepare(job,signal){
+    const {item,closed}=job;
+    let copy;
+    try{copy=await savedCopy(item);}
+    catch(error){if(item.sourceId)throw error;} // Streaming works without IDB.
     check(signal);
-    const job=request(item,false);
-    return new Promise((accept,reject)=>{
-      const done=(error,result)=>{
-        job.waiters.delete(done);
-        signal?.removeEventListener('abort',abort);
-        if(error)reject(error);
-        else if(item.sha256&&item.sha256!==result.pinned)reject(changedRecording());
-        else accept(result.reader);
-      };
-      const abort=()=>{
-        done(new DOMException('Download cancelled','AbortError'));
-        if(!job.waiters.size)stop(job);
-      };
-      job.waiters.add(done);
-      signal?.addEventListener('abort',abort,{once:true});
-      start(job);
+    if(item.sourceId&&!copy)throw Error('Offline copy unavailable.');
+    let row=item;
+    if(!copy&&!item.sha256){
+      row={...await resolve({...item},signal)};
+      check(signal);
+      if(row.id!==item.id||row.version!==item.version||
+         row.size!==item.size||row.mime!==item.mime)throw changedRecording();
+      validate(row);
+      // A rescan can pin an identical digest under a different version.
+      copy=await savedCopy(row).catch(()=>null);
+      check(signal);
+    }
+    const pinned=row.sha256||copy?.sha256;
+    if(copy){
+      if(copy.sourceId!==item.id||copy.id!==item.id+':'+pinned||copy.sha256!==pinned||
+         copy.size!==item.size||copy.mime!==item.mime)throw changedRecording();
+      validate({...copy,id:item.id});
+      const local=await originalReader(copy,signal,closed);
+      check(signal);
+      job.local=local;
+    }
+    job.item={...item,sha256:pinned};
+    job.ready=true;
+  }
+  async function open(job,item,signal){
+    check(job.closed);
+    check(signal);
+    if(!job.ready)await share(job,signal,s=>prepare(job,s));
+    check(job.closed);
+    check(signal);
+    if(item.sha256&&job.item.sha256!==item.sha256)throw changedRecording();
+  }
+
+  // One preload budget plus a rolling 2 MiB window for each other
+  // recording. A full-size preload must retain its first block for Next.
+  function retain(job,start,data){
+    job.blocks.set(start,new Uint8Array(data));
+    const drop=j=>j.blocks.delete(j.blocks.keys().next().value);
+    if(job.item.size>PRELOAD&&job.blocks.size>RANGE/CHUNK)drop(job);
+    let count=0;
+    for(const j of recent)count+=j.blocks.size;
+    if(count>(PRELOAD+2*RANGE)/CHUNK){
+      const candidates=Array.from(recent).filter(j=>j!==hint?.job&&j.blocks.size>RANGE/CHUNK);
+      drop(candidates.find(j=>j!==current)||current);
+    }
+  }
+  async function append(job,signal){
+    const {item,offset}=job,end=offset+Math.min(CHUNK,item.size-offset);
+    const part=saving.get(copyKey(item));
+    let data;
+    if(part?.start===offset&&part.end===end&&part.size===item.size&&part.mime===item.mime){
+      try{data=await part.work;}catch{check(signal);}
+    }
+    data??=await fetchBlock(item,offset,end,signal);
+    check(signal);
+    // Deliver checked ranges immediately. Withhold the last block until the
+    // running SHA-256 of the entire original recording matches the pin.
+    if(!offset)job.sha=new Sha256();
+    const final=end===item.size,digest=job.sha.update(data,final);
+    if(final&&digest!==item.sha256){
+      // Never let a later successful retry validate bytes already handed
+      // to a reader from a corrupt pass. A new read can open a fresh job.
+      recent.delete(job);
+      job.blocks.clear();
+      job.error=Error('File changed. Download cancelled.');
+      throw job.error;
+    }
+    retain(job,offset,data);
+    job.offset=end;
+  }
+  async function block(job,at,signal){
+    for(;;){
+      check(job.closed);
+      check(signal);
+      if(job.error)throw job.error;
+      const data=job.blocks.get(at);
+      if(data)return data;
+      // An evicted prefix needs a new verification pass on rewind.
+      if(!job.pending&&at<job.offset){
+        job.blocks.clear();
+        job.offset=0;
+      }
+      await share(job,signal,s=>append(job,s));
+    }
+  }
+  async function read(item,signal){
+    check(signal);
+    item=source(item);
+    let job=select(item);
+    await open(job,item,signal);
+    if(job.local){
+      // Reopen the catalog on a later play. Existing legacy Blob readers
+      // keep their own verified snapshot, even if another client edits it.
+      recent.delete(job);
+      return job.local;
+    }
+    return async(start,end,signal)=>{
+      check(job.closed);
+      check(signal);
+      checkRange(start,end,item.size);
+      if(job.error)throw job.error;
+      if(!recent.has(job)){
+        job=select(job.item);
+        await open(job,item,signal);
+      }
+      if(job.local)return job.local(start,end,signal);
+      if(!current||!hint||!matches(hint.item,job.item))current=job;
+      const out=new Uint8Array(end-start);
+      for(let pos=start;pos<end;){
+        const at=pos-pos%CHUNK;
+        const data=await block(job,at,signal);
+        check(job.closed);
+        check(signal);
+        const next=Math.min(end,at+data.length);
+        out.set(data.subarray(pos-at,next-at),pos-start);
+        job.consumed=next;
+        if(hint?.waiting&&job===current)fill(hint);
+        pos=next;
+      }
+      return out;
+    };
+  }
+  async function preload(request){
+    const {job,item,controller:{signal}}=request;
+    await open(job,item,signal);
+    if(job.local)return;
+    const limit=item.size>PRELOAD?RANGE:item.size;
+    while(job.offset<limit){
+      // Do not evict the unplayed part of a previously warmed recording.
+      // As the reader consumes it, more of the successor can fit.
+      const unread=current&&current!==job?current.offset-current.consumed:0;
+      if(job.offset>=Math.max(RANGE,PRELOAD-unread)){
+        request.waiting=true;
+        return;
+      }
+      await block(job,job.offset,signal);
+    }
+  }
+  function fill(request){
+    request.waiting=false;
+    preload(request).catch(()=>{
+      if(hint===request)hint=null;
     });
   }
   function warm(item){
-    if(session.signal.aborted)return;
-    if(!item){if(speculative)stop(speculative);return;}
-    request(item,true);
+    if(item){
+      try{item=source(item);}catch{item=null;}
+      if(item&&hint&&matches(hint.job?.item??hint.item,item))return;
+    }
+    if(hint){
+      clearTimeout(hint.timer);
+      hint.controller.abort();
+      hint=null;
+    }
+    if(!item)return;
+    const request=hint={item,controller:new AbortController()};
+    request.timer=setTimeout(()=>{
+      request.job=select(item);
+      fill(request);
+    },100);
   }
-  function close(){
+  function clear(){
+    warm(null);
     session.abort();
-    for(const job of jobs.values())stop(job);
+    current=null;
+    for(const job of recent)forget(job);
+    session=new AbortController();
   }
-  return {get,warm,close};
+  return {read,warm,clear};
 }
 
 function mutate(item,stores,apply){

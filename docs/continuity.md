@@ -28,8 +28,7 @@ and before starting audio. Reconnecting alone does not restart a stopped output.
 
 After 15 seconds without a lease refresh, the next room request clears the
 owner and pauses the room. The position survives. Press **Play** to continue.
-Reloading a controller does not reclaim an existing lease. Saved offline copies
-and device-local gapless sessions have separate playback clocks.
+Reloading a controller does not reclaim an existing lease. Saved offline playback has its own clock. [Automatic joins](gapless.md) in the connected player follow the shared queue.
 
 ## Room protocol
 

@@ -15,7 +15,7 @@ This build delivers a standalone HTML file. It has no Android APK.
    is available with a compatible picker. Select only the music folder.
 2. Browse by sleeve or track, or search for a title, artist or format.
    Tap a sleeve to select the release. Tap a track or **Play** to listen.
-   Decoding depends on the browser and operating system.
+   Matching FLAC tracks [play continuously](gapless.md) when the browser supports the source rate. Other codecs depend on the browser and operating system.
 3. The bottom bar has previous, play/pause, next, seek and **Up next**.
    Use **+** beside any song to queue it, including repeats. In **Up next**,
    tap the arrows to reorder, **×** to remove or a title to play it now.
