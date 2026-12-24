@@ -129,6 +129,8 @@ def verify(item, live):
         require(actual == item['spec'], 'Network isolation drift')
         return
     require(matches(item['spec'], actual), 'Deployment drift')
+    require(matches(item['metadata'].get('annotations', {}), live['metadata'].get('annotations', {})),
+            'Deployment annotations differ')
     require(actual['template']['metadata']['labels'] == LABELS, 'Unexpected selector')
     verify_pod(item['spec']['template']['spec'], actual['template']['spec'])
 

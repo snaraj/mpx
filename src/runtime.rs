@@ -32,7 +32,7 @@ pub fn run(action: &str, dir: &Path) -> Result<()> {
             frames(
                 io::stdin().lock(),
                 io::stdout().lock(),
-                |line| crate::reply(&engine, line),
+                |line| crate::transport::reply(&engine, line),
                 |_, _| {},
                 || false,
             )
@@ -205,8 +205,8 @@ fn explicit_scan(dir: &Path) -> Result<()> {
 fn frames(
     mut input: impl BufRead,
     mut output: impl Write,
-    reply: impl Fn(&[u8]) -> String,
-    mut delivered: impl FnMut(&[u8], &str),
+    reply: impl Fn(&[u8]) -> crate::transport::Frame,
+    mut delivered: impl FnMut(&[u8], &crate::transport::Frame),
     stopping: impl Fn() -> bool,
 ) -> io::Result<()> {
     let mut line = Vec::new();
@@ -219,13 +219,11 @@ fn frames(
             break;
         }
         let response = if n > MAX_LINE {
-            r#"{"ok":false,"error":"invalid"}"#.to_owned()
+            r#"{"ok":false,"error":"invalid"}"#.into()
         } else {
             reply(&line)
         };
-        output.write_all(response.as_bytes())?;
-        output.write_all(b"\n")?;
-        output.flush()?;
+        response.write(&mut output)?;
         delivered(&line, &response);
         if n > MAX_LINE {
             break;

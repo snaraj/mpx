@@ -5,6 +5,9 @@ export KUBECONFIG=/dev/null
 cd "$(dirname "$0")"
 digest=$(printf 'ab%.0s' {1..32})
 image="localhost/mpx@sha256:$digest"
+version=$(yq '.appVersion' mpx/Chart.yaml)
+helm template library ./mpx --namespace mpx --set-string storage=library --set-string "image=$image" |
+  cmp - <(sed "s|@IMAGE@|$image|g" flux/library.yaml.in)
 render() {
   helm template trial ./mpx --namespace private-test "$@"
 }
@@ -29,9 +32,10 @@ verify_mode() {
   fi
   render --set-string "image=registry.local:5000/music/mpx@sha256:$digest" "$@" >/dev/null
 
-  printf '%s\n' "$manifest" | yq eval -o=json '.' - | jq -se --arg image "$image" --arg mode "$mode" '
+  printf '%s\n' "$manifest" | yq eval -o=json '.' - | jq -se --arg version "$version" --arg image "$image" --arg mode "$mode" '
     ($mode == "library") as $library |
     {"app.kubernetes.io/name":"mpx","app.kubernetes.io/instance":"trial"} as $labels |
+    {"mpx.local/version": $version} as $annotations |
     {matchLabels:$labels} as $selector |
     ["/app/mpx"] as $cmd |
     [{name:"state",mountPath:"/var/lib/mpx"},
@@ -51,14 +55,15 @@ verify_mode() {
     $d.template.spec as $pod |
     ($pod.containers[0]) as $c |
     (map(.kind) | sort) == ["Deployment","NetworkPolicy"] and
-    all(.[]; .metadata == {namespace:"private-test",name:"trial-mpx",labels:$labels}
+    all(.[]; .metadata == ({namespace:"private-test",name:"trial-mpx",labels:$labels} +
+        (if .kind=="Deployment" then {annotations:$annotations} else {} end))
         and keys == ["apiVersion","kind","metadata","spec"]) and
     $obj.Deployment.apiVersion == "apps/v1" and
     $obj.NetworkPolicy.apiVersion == "networking.k8s.io/v1" and
     $obj.NetworkPolicy.spec == {podSelector:$selector,policyTypes:["Ingress","Egress"],
                                 ingress:[],egress:[]} and
     $d == {replicas:1,revisionHistoryLimit:2,strategy:{type:"Recreate"},selector:$selector,
-           template:{metadata:{labels:$labels},spec:$pod}} and
+           template:{metadata:{labels:$labels,annotations:$annotations},spec:$pod}} and
     $pod == {
       automountServiceAccountToken:false,enableServiceLinks:false,
       securityContext:($security + (if $library then {fsGroupChangePolicy:"OnRootMismatch"} else {} end)),

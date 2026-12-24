@@ -60,6 +60,7 @@ class ImageTests(unittest.TestCase):
         self.enterContext(patch.object(verifier, "DOCS", self.docs))
         self.owner = self.enterContext(patch.object(verifier, "owner", return_value="fixture:arm64"))
         self.sources = {
+            "src/version.rs": b'pub const VERSION: &str = "1.2.3";\n',
             "src/main.rs": b"mod nested; fn main() {}\n",
             "src/nested/mod.rs": b'#[path = "asset.rs"] mod asset;\n',
             "src/nested/asset.rs": b'const PAGE: &str = include_str!("../../web/index.html");\n',
@@ -357,6 +358,14 @@ class ImageTests(unittest.TestCase):
         self.run_cli()
         self.build(lambda obj: obj["rootfs"].update(diff_ids=[]) if "rootfs" in obj else None)
         self.run_cli()
+
+    def test_rehashed_version_must_match_compiler_input(self):
+        for version in ("1.2.4", "01.2.3", "1.2", "v1.2.3", "latest"):
+            def mutate(obj):
+                if "rootfs" in obj:
+                    obj["config"]["Labels"]["org.opencontainers.image.version"] = version
+            self.build(mutate)
+            self.run_cli()
 
     def test_wrong_layer_descriptor_size_and_digest(self):
         for key, value in (("size", 1), ("digest", "sha256:" + "0" * 64)):

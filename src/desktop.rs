@@ -5,6 +5,7 @@ use crate::{
     json::{self, Value as V},
     mac, scan,
     storage::{private_file, IO},
+    transport::{self, Block},
     Engine, Result,
 };
 use std::io::ErrorKind;
@@ -141,6 +142,21 @@ impl Gate {
 
 struct Permit<'a>(&'a Gate);
 impl<'a> Permit<'a> {
+    // Do not queue audio behind preparation or an organizer edit. A free
+    // second pipe can carry an entire block while control stays independent.
+    fn idle(gate: &'a Arc<Gate>, request: &Request) -> Result<Option<Self>> {
+        request.remaining()?;
+        let mut state = gate.lock.lock().map_err(|_| IO)?;
+        if state.closed {
+            return Err(IO);
+        }
+        if state.active.is_some() || state.foreground != 0 || state.background != 0 {
+            return Ok(None);
+        }
+        state.active = Some(request.clone());
+        Ok(Some(Self(gate)))
+    }
+
     fn wait(gate: &'a Arc<Gate>, priority: bool, request: &Request) -> Result<Self> {
         request.remaining()?;
         // Register before taking the gate. Cancellation releases its own
@@ -249,6 +265,7 @@ trait Connection {
         true
     }
     fn send(&mut self, data: &str, request: &Request) -> Result<V>;
+    fn audio(&mut self, req: &V, request: &Request) -> Result<Block>;
 }
 
 struct Pipeline<C> {
@@ -273,6 +290,7 @@ struct Hosted<C> {
 struct Channel {
     child: Child,
     reader: BufReader<ChildStdout>,
+    binary: Option<bool>,
 }
 impl Drop for Channel {
     fn drop(&mut self) {
@@ -307,7 +325,11 @@ impl Channel {
             return Err(IO);
         };
         let reader = BufReader::new(stdout);
-        let connected = Self { child, reader };
+        let connected = Self {
+            child,
+            reader,
+            binary: None,
+        };
         nonblock(connected.reader.get_ref().as_raw_fd())?;
         nonblock(connected.child.stdin.as_ref().ok_or(IO)?.as_raw_fd())?;
         request.check()?;
@@ -322,6 +344,15 @@ impl Connection for Channel {
         let pipe = self.child.stdin.as_mut().ok_or(IO)?;
         exchange(pipe, &mut self.reader, data, request)
     }
+    fn audio(&mut self, req: &V, request: &Request) -> Result<Block> {
+        audio_exchange(
+            self.child.stdin.as_mut().ok_or(IO)?,
+            &mut self.reader,
+            &mut self.binary,
+            req,
+            request,
+        )
+    }
 }
 
 fn exchange(
@@ -330,8 +361,13 @@ fn exchange(
     data: &str,
     request: &Request,
 ) -> Result<V> {
+    send_line(pipe, data, request)?;
+    read_line(reader, request, 16 << 20)
+}
+
+fn send_line(pipe: &mut (impl Write + AsRawFd), data: &str, request: &Request) -> Result<()> {
     request.remaining()?;
-    if !data.ends_with('}') || data.contains(['\r', '\n']) {
+    if data.len() > 65535 || !data.ends_with('}') || data.contains(['\r', '\n']) {
         return Err("invalid");
     }
     let message = format!("{data}\n");
@@ -343,6 +379,14 @@ fn exchange(
         let n = request.write(pipe, rest)?;
         rest = &rest[n..];
     }
+    Ok(())
+}
+
+fn read_line(
+    reader: &mut BufReader<impl Read + AsRawFd>,
+    request: &Request,
+    max: usize,
+) -> Result<V> {
     let mut bytes = Vec::new();
     loop {
         request.check()?;
@@ -358,7 +402,7 @@ fn exchange(
         };
         let newline = part.iter().position(|b| *b == b'\n');
         let n = newline.map(|p| p + 1).unwrap_or(part.len());
-        if bytes.len() + n > 16 << 20 {
+        if bytes.len() + n > max {
             return Err(IO);
         }
         bytes.extend_from_slice(&part[..n]);
@@ -372,6 +416,128 @@ fn exchange(
     request.check()?;
     Ok(result)
 }
+fn exact(
+    reader: &mut BufReader<impl Read + AsRawFd>,
+    request: &Request,
+    mut dst: &mut [u8],
+) -> Result<()> {
+    while !dst.is_empty() {
+        request.check()?;
+        if reader.buffer().is_empty() {
+            ready(reader.get_ref().as_raw_fd(), 1, request)?;
+        }
+        match reader.read(dst) {
+            Ok(0) => return Err(IO),
+            Ok(n) => dst = &mut dst[n..],
+            Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+            Err(_) => return Err(IO),
+        }
+    }
+    request.check()
+}
+
+fn result(response: V) -> Result<V> {
+    let V::Object(mut fields) = response else {
+        return Err(IO);
+    };
+    if fields.get("ok") == Some(&V::Bool(true)) {
+        fields.remove("result").ok_or(IO)
+    } else {
+        Err(match fields.get("error").and_then(V::as_str) {
+            Some("changed") => "changed",
+            Some("invalid") => "invalid",
+            Some("missing") => "missing",
+            Some("range") => "range",
+            _ => IO,
+        })
+    }
+}
+
+fn audio_exchange(
+    pipe: &mut (impl Write + AsRawFd),
+    reader: &mut BufReader<impl Read + AsRawFd>,
+    binary: &mut Option<bool>,
+    req: &V,
+    request: &Request,
+) -> Result<Block> {
+    let count = req
+        .get("count")
+        .and_then(V::as_u64)
+        .filter(|n| (1..=transport::MAX_BLOCK as u64).contains(n))
+        .ok_or("invalid")? as usize;
+    if string(req, "op")? != "read" {
+        return Err("invalid");
+    }
+    if binary.is_none() {
+        // This argument-free probe cannot mutate state. Older MPX versions
+        // return exactly the unknown-op envelope. Never infer support from
+        // a broken connection, a malformed reply or a failed audio read.
+        let probe = json::object([("op", transport::CAPABILITY.into())]);
+        send_line(pipe, &probe.stringify(), request)?;
+        let response = read_line(reader, request, 256)?;
+        if !reader.buffer().is_empty() {
+            return Err(IO);
+        }
+        *binary = Some(
+            if response
+                == json::object([("ok", true.into()), ("result", transport::VERSION.into())])
+            {
+                true
+            } else if ["invalid", "unsupported"].iter().any(|&code| {
+                response == json::object([("ok", false.into()), ("error", code.into())])
+            }) {
+                false
+            } else {
+                return Err(IO);
+            },
+        );
+    }
+    let (value, bytes) = if *binary == Some(true) {
+        let V::Object(mut fields) = req.clone() else {
+            return Err("invalid");
+        };
+        fields.insert("op".into(), transport::READ.into());
+        send_line(pipe, &V::Object(fields).stringify(), request)?;
+        // Errors still use ordinary JSON lines and carry no payload.
+        ready(reader.get_ref().as_raw_fd(), 1, request)?;
+        if reader.fill_buf().map_err(|_| IO)?.first() == Some(&b'{') {
+            return Err(result(read_line(reader, request, 512)?).err().unwrap_or(IO));
+        }
+        let mut header = [0; 8];
+        exact(reader, request, &mut header)?;
+        if transport::length(&header).map_err(|_| IO)? != count {
+            return Err(IO);
+        }
+        let mut bytes = vec![0; count];
+        exact(reader, request, &mut bytes)?;
+        let value = result(read_line(reader, request, 512)?)?;
+        if value.get("track") != req.get("track") || value.get("offset") != req.get("offset") {
+            return Err("changed");
+        }
+        (value, bytes)
+    } else {
+        send_line(pipe, &req.stringify(), request)?;
+        let limit = count.div_ceil(3) * 4;
+        let value = result(read_line(reader, request, limit + 512)?)?;
+        let encoded = string(&value, "data")?;
+        if encoded.len() != limit {
+            return Err("changed");
+        }
+        let bytes = crate::codec::unbase64(encoded)?;
+        (value, bytes)
+    };
+    request.check()?;
+    if bytes.len() != count || !reader.buffer().is_empty() {
+        return Err(IO);
+    }
+    Ok(Block {
+        mime: string(&value, "mime")?.into(),
+        size: value.get("size").and_then(V::as_u64).ok_or(IO)?,
+        hash: string(&value, "sha256")?.into(),
+        bytes,
+    })
+}
+
 impl<C: Connection> Hosted<C> {
     fn new() -> Self {
         Self {
@@ -403,6 +569,36 @@ impl<C: Connection> Hosted<C> {
             matches!(op, "state" | "control" | "read" | "detail"),
             request,
         )?;
+        let reply = Self::dispatch(pipeline, request, connect, |conn| {
+            match conn.send(&bytes, request)? {
+                v @ V::Object(_) => Ok(v),
+                _ => Err(IO),
+            }
+        })?;
+        result(reply)
+    }
+
+    fn audio(
+        &self,
+        req: &V,
+        request: &Request,
+        connect: impl FnOnce(&Request) -> Result<C>,
+    ) -> Result<Block> {
+        let (pipeline, _permit) = if let Some(permit) = Permit::idle(&self.organizer.gate, request)?
+        {
+            (&self.organizer, permit)
+        } else {
+            (&self.main, Permit::wait(&self.main.gate, true, request)?)
+        };
+        Self::dispatch(pipeline, request, connect, |conn| conn.audio(req, request))
+    }
+
+    fn dispatch<T>(
+        pipeline: &Pipeline<C>,
+        request: &Request,
+        connect: impl FnOnce(&Request) -> Result<C>,
+        send: impl FnOnce(&mut C) -> Result<T>,
+    ) -> Result<T> {
         // A permit is exclusive. Never introduce a second unbounded wait for
         // the channel, including during shutdown.
         request.check()?;
@@ -421,25 +617,13 @@ impl<C: Connection> Hosted<C> {
         request.check()?;
         let (conn, last) = channel.as_mut().ok_or(IO)?;
         *last = Instant::now();
-        let response = conn.send(&bytes, request);
-        let Ok(V::Object(mut fields)) = response else {
-            // Failed exchanges may have partially sent a frame or left a
-            // reply pending. Discard only this pipe. Never retry or fall back
-            // to the other pipe, even if the outcome of a mutation is unknown.
+        let response = send(conn);
+        if response.is_err() {
+            // This pipe may have a partially sent frame or a pending reply.
+            // Discard it without retrying on either connection.
             *channel = None;
-            return Err(IO);
-        };
-        if fields.get("ok") == Some(&V::Bool(true)) {
-            fields.remove("result").ok_or(IO)
-        } else {
-            Err(match fields.get("error").and_then(V::as_str) {
-                Some("changed") => "changed",
-                Some("invalid") => "invalid",
-                Some("missing") => "missing",
-                Some("range") => "range",
-                _ => IO,
-            })
         }
+        response
     }
 
     fn close(&self) {
@@ -560,24 +744,56 @@ fn notes(data: &mut V, is_artist: bool) {
         fields.insert("notes".into(), notes);
     }
 }
-pub(crate) fn desktop_request(hosted: bool, req: &V, request: &Request) -> Result<V> {
-    request.check()?;
-    let op = string(req, "op")?;
-    let mut data = if hosted {
-        HOST.get()
-            .ok_or(IO)?
-            .request(req, request, Channel::connect)?
-    } else {
-        let engine = LOCAL.get().ok_or(IO)?;
-        request.check()?;
-        engine.request(req)?
-    };
-    request.check()?;
-    if matches!(op, "detail" | "artist") {
-        notes(&mut data, op == "artist")
+// Keep binary blocks out of the script API. The caller's expected return
+// type chooses the private audio transport or the ordinary JSON boundary.
+pub(crate) trait DesktopReply: Sized {
+    fn fetch(hosted: bool, req: &V, request: &Request) -> Result<Self>;
+}
+
+impl DesktopReply for Block {
+    fn fetch(hosted: bool, req: &V, request: &Request) -> Result<Self> {
+        if string(req, "op")? != "read" {
+            return Err("invalid");
+        }
+        if hosted {
+            HOST.get().ok_or(IO)?.audio(req, request, Channel::connect)
+        } else {
+            LOCAL.get().ok_or(IO)?.audio(req)
+        }
     }
+}
+
+pub(crate) fn desktop_request<T: DesktopReply>(
+    hosted: bool,
+    req: &V,
+    request: &Request,
+) -> Result<T> {
     request.check()?;
-    Ok(data)
+    let reply = T::fetch(hosted, req, request)?;
+    request.check()?;
+    Ok(reply)
+}
+
+impl DesktopReply for V {
+    fn fetch(hosted: bool, req: &V, request: &Request) -> Result<V> {
+        request.check()?;
+        let op = string(req, "op")?;
+        let mut data = if hosted {
+            HOST.get()
+                .ok_or(IO)?
+                .request(req, request, Channel::connect)?
+        } else {
+            let engine = LOCAL.get().ok_or(IO)?;
+            request.check()?;
+            engine.request(req)?
+        };
+        request.check()?;
+        if matches!(op, "detail" | "artist") {
+            notes(&mut data, op == "artist")
+        }
+        request.check()?;
+        Ok(data)
+    }
 }
 pub fn desktop_rescan() -> Result<()> {
     let media = LOCAL.get().ok_or(IO)?.source()?;
@@ -636,9 +852,19 @@ mod tests {
     struct NativePipe {
         writer: File,
         reader: BufReader<File>,
+        binary: Option<bool>,
     }
 
     impl Connection for NativePipe {
+        fn audio(&mut self, req: &V, request: &Request) -> Result<Block> {
+            audio_exchange(
+                &mut self.writer,
+                &mut self.reader,
+                &mut self.binary,
+                req,
+                request,
+            )
+        }
         fn send(&mut self, bytes: &str, request: &Request) -> Result<V> {
             exchange(&mut self.writer, &mut self.reader, bytes, request)
         }
@@ -651,6 +877,7 @@ mod tests {
             NativePipe {
                 writer,
                 reader: BufReader::new(output),
+                binary: None,
             },
             input,
             reply,
@@ -668,6 +895,190 @@ mod tests {
     }
 
     const OK: &[u8] = b"{\"ok\":true,\"result\":true}\n";
+
+    fn audio_req(op: &str, count: usize) -> V {
+        json::object([
+            ("op", op.into()),
+            ("track", "a".repeat(32).into()),
+            ("sha256", "b".repeat(64).into()),
+            ("offset", 17usize.into()),
+            ("count", count.into()),
+        ])
+    }
+
+    fn audio_frame(binary: bool, bytes: Vec<u8>) -> transport::Frame {
+        let block = Block {
+            mime: "audio/test".into(),
+            hash: "b".repeat(64),
+            size: bytes.len() as u64 + 17,
+            bytes,
+        };
+        if binary {
+            transport::Frame::audio(&audio_req(transport::READ, block.bytes.len()), block).unwrap()
+        } else {
+            json::object([("ok", true.into()), ("result", block.legacy())])
+                .stringify()
+                .into()
+        }
+    }
+
+    fn probe(input: &mut File, output: &mut File, binary: bool) {
+        received(input, &json::object([("op", transport::CAPABILITY.into())]));
+        let response = if binary {
+            r#"{"ok":true,"result":"MPX1"}"#
+        } else {
+            r#"{"ok":false,"error":"invalid"}"#
+        };
+        writeln!(output, "{response}").unwrap();
+    }
+
+    #[test]
+    fn audio_negotiates_once_and_legacy_uses_only_explicit_rejection() {
+        for binary in [true, false] {
+            let (mut conn, mut input, mut output) = connection();
+            let bytes = b"\0\xff\n\r\n{}\n";
+            let req = audio_req("read", bytes.len());
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    probe(&mut input, &mut output, binary);
+                    for _ in 0..2 {
+                        received(
+                            &mut input,
+                            &audio_req(if binary { transport::READ } else { "read" }, bytes.len()),
+                        );
+                        audio_frame(binary, bytes.to_vec())
+                            .write(&mut output)
+                            .unwrap();
+                    }
+                });
+                for _ in 0..2 {
+                    let got = conn.audio(&req, &timed(3000)).unwrap();
+                    assert_eq!(got.bytes, bytes);
+                    assert_eq!(got.size, 17 + bytes.len() as u64);
+                    assert_eq!(got.hash, "b".repeat(64));
+                }
+            });
+        }
+        for invalid in [
+            r#"{"ok":false,"error":"unavailable"}"#,
+            r#"{"ok":false,"error":"invalid","extra":1}"#,
+            r#"{"ok":true,"result":"MPX2"}"#,
+            "{",
+        ] {
+            let (conn, mut input, mut output) = connection();
+            let host = Hosted::new();
+            writeln!(output, "{invalid}").unwrap();
+            assert!(host
+                .audio(&audio_req("read", 3), &timed(500), |_| Ok(conn))
+                .is_err());
+            received(
+                &mut input,
+                &json::object([("op", transport::CAPABILITY.into())]),
+            );
+            assert_eq!(input.read(&mut [0]).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn broken_binary_frames_are_never_replayed() {
+        let mut wrong = Vec::new();
+        let mut frame = audio_frame(true, vec![1, 2, 3]);
+        frame.line = frame.line.replace("\"offset\":17", "\"offset\":18");
+        frame.write(&mut wrong).unwrap();
+        for bad in [
+            b"\0MPX\0\0\0\x03x".as_slice(),
+            b"\0MPX\xff\xff\xff\xff",
+            b"\0MPX\0\0\0\x02xx{}\n",
+            b"{\"ok\":false,\"error\":\"invalid\"}\n",
+            &wrong,
+        ] {
+            let (mut conn, mut input, mut output) = connection();
+            conn.binary = Some(true);
+            let host = Hosted::new();
+            output.write_all(bad).unwrap();
+            drop(output);
+            assert!(host
+                .audio(&audio_req("read", 3), &timed(500), |_| Ok(conn))
+                .is_err());
+            received(&mut input, &audio_req(transport::READ, 3));
+            assert_eq!(input.read(&mut [0]).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn partial_binary_read_does_not_block_control_and_cancels_without_reuse() {
+        let (mut conn, mut input, mut output) = connection();
+        conn.binary = Some(true);
+        let (main, mut control, mut ack) = connection();
+        let host = Hosted::new();
+        let cancel = timed(5000);
+        thread::scope(|scope| {
+            let work = scope.spawn(|| host.audio(&audio_req("read", 3), &cancel, |_| Ok(conn)));
+            received(&mut input, &audio_req(transport::READ, 3));
+            output.write_all(b"\0MPX\0\0\0\x03x").unwrap();
+            ack.write_all(OK).unwrap();
+            let pause = json::parse(r#"{"op":"control","action":"pause","rev":1}"#).unwrap();
+            assert_eq!(
+                host.request(&pause, &timed(500), |_| Ok(main)),
+                Ok(true.into())
+            );
+            received(&mut control, &pause);
+            assert!(cancel.cancel());
+            assert_eq!(work.join().unwrap().unwrap_err(), IO);
+            assert_eq!(input.read(&mut [0]).unwrap(), 0);
+            assert!(host.organizer.channel.lock().unwrap().is_none());
+            assert!(host.main.channel.lock().unwrap().is_some());
+        });
+    }
+
+    #[test]
+    #[ignore = "synthetic 8 MiB anonymous-pipe framing comparison"]
+    fn audio_pipe_cost() {
+        const N: usize = 512 * 1024;
+        for binary in [false, true] {
+            let (mut conn, mut input, mut output) = connection();
+            let req = audio_req("read", N);
+            let start = Instant::now();
+            let wire = thread::scope(|scope| {
+                let job = scope.spawn(|| {
+                    probe(&mut input, &mut output, binary);
+                    let mut wire = 0;
+                    for _ in 0..16 {
+                        received(
+                            &mut input,
+                            &audio_req(if binary { transport::READ } else { "read" }, N),
+                        );
+                        let mut encoded = Vec::new();
+                        audio_frame(binary, vec![b'\n'; N])
+                            .write(&mut encoded)
+                            .unwrap();
+                        wire += encoded.len();
+                        let mut rest = &encoded[..];
+                        let deadline = timed(5000);
+                        while !rest.is_empty() {
+                            ready(output.as_raw_fd(), 4, &deadline).unwrap();
+                            match output.write(rest) {
+                                Ok(n) if n > 0 => rest = &rest[n..],
+                                Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+                                _ => panic!("pipe write failed"),
+                            }
+                        }
+                    }
+                    wire
+                });
+                for _ in 0..16 {
+                    let block = conn.audio(&req, &timed(5000)).unwrap();
+                    assert_eq!(block.bytes.len(), N);
+                    assert!(block.bytes.iter().all(|&b| b == b'\n'));
+                }
+                job.join().unwrap()
+            });
+            println!(
+                "binary={binary} reply_bytes={wire} elapsed={:?}",
+                start.elapsed()
+            );
+        }
+    }
 
     #[test]
     fn preparation_after_long_track_reconnects_before_dispatch() {
@@ -860,6 +1271,7 @@ mod tests {
                 Ok(NativePipe {
                     writer,
                     reader: BufReader::new(reader),
+                    binary: None,
                 })
             })
         };

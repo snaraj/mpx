@@ -282,9 +282,9 @@ fn session(peer: &UnixStream, engine: &Engine, activity: &Shared) {
     let result = frames(
         BufReader::new(peer),
         BufWriter::new(peer),
-        |line| crate::reply(engine, line),
+        |line| crate::transport::reply(engine, line),
         |line, response| {
-            if let Some(sample) = Sample::delivered(line, response) {
+            if let Some(sample) = Sample::frame(line, response) {
                 log(activity).request(!counted, sample);
                 counted = true;
             }

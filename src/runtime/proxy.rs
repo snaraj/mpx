@@ -76,7 +76,7 @@ fn retry(e: &io::Error) -> bool {
 struct Flow {
     outstanding: usize,
     partial: bool,
-    partial_reply: bool,
+    replies: crate::transport::Replies,
     eof: bool,
 }
 
@@ -103,14 +103,13 @@ impl Flow {
     fn output(&mut self, chunk: &[u8]) -> io::Result<()> {
         self.outstanding = self
             .outstanding
-            .checked_sub(lines(chunk))
+            .checked_sub(self.replies.consume(chunk)?)
             .ok_or(ErrorKind::InvalidData)?;
-        self.partial_reply = !chunk.ends_with(b"\n");
         Ok(())
     }
 
     fn finish(self) -> io::Result<()> {
-        if self.eof && self.outstanding == 0 && !self.partial_reply {
+        if self.eof && self.outstanding == 0 && !self.replies.partial() {
             Ok(())
         } else {
             Err(ErrorKind::UnexpectedEof.into())
@@ -148,8 +147,8 @@ pub(super) fn pump(mut peer: UnixStream) -> io::Result<()> {
             match peer.read(&mut incoming) {
                 Ok(0) => return flow.finish(),
                 Ok(n) => {
-                    output.send(&incoming[..n])?;
                     flow.output(&incoming[..n])?;
+                    output.send(&incoming[..n])?;
                 }
                 Err(e) if retry(&e) => {}
                 Err(e) => return Err(e),

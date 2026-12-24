@@ -148,6 +148,18 @@ mod daemon {
     }
 
     impl Sample {
+        pub(in crate::runtime) fn frame(
+            line: &[u8],
+            frame: &crate::transport::Frame,
+        ) -> Option<Self> {
+            let mut sample = Self::delivered(line, &frame.line)?;
+            if !frame.bytes.is_empty() {
+                sample.read_bytes = frame.bytes.len();
+                sample.response_bytes += 8 + frame.bytes.len();
+            }
+            Some(sample)
+        }
+
         pub(in crate::runtime) fn delivered(line: &[u8], response: &str) -> Option<Self> {
             let request = (line.len() <= crate::runtime::MAX_LINE)
                 .then(|| {
@@ -157,12 +169,18 @@ mod daemon {
                 })
                 .flatten()
                 .unwrap_or(Value::Null);
-            let operation = label(
-                request.get("op"),
-                &[
-                    "search", "detail", "lyrics", "artist", "cover", "read", "state", "control",
-                ],
-            );
+            let operation =
+                if request.get("op").and_then(Value::as_str) == Some(crate::transport::READ) {
+                    "read"
+                } else {
+                    label(
+                        request.get("op"),
+                        &[
+                            "search", "detail", "lyrics", "artist", "cover", "previews", "read",
+                            "state", "control",
+                        ],
+                    )
+                };
             let action = label(
                 request.get("action"),
                 &[
@@ -212,7 +230,7 @@ mod daemon {
 
     impl Activity {
         pub(in crate::runtime) fn startup(&mut self) {
-            self.emit("startup", vec![]);
+            self.emit("startup", vec![("version", crate::version::VERSION.into())]);
         }
 
         pub(in crate::runtime) fn ready(&mut self, count: usize) {
@@ -313,9 +331,11 @@ mod tests {
                 ("ok", true.into()),
                 ("result", json::object([("data", data.into())])),
             ]);
-            let sample =
-                Sample::delivered(br#"{"op":"read","count":99999}"#, &response.stringify())
-                    .unwrap();
+            let sample = Sample::frame(
+                br#"{"op":"read","count":99999}"#,
+                &response.stringify().into(),
+            )
+            .unwrap();
             let mut activity = Activity::new();
             activity.write = Box::new(|_| {});
             activity.request(true, sample);

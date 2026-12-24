@@ -203,6 +203,36 @@ async function visual(browser) {
         assert.deepEqual(result,[24*1024*1024,2,0]);
       }
       if(mode==='denied'){
+        // Exercise the native batch contract independent of transport and IDB.
+        const batches=await page.evaluate(async rows=>{
+          const api=await import('/visual.js');
+          try{await api.clearVisuals();}catch{}
+          const calls=[],canvas=document.createElement('canvas');
+          const jpeg=size=>{
+            canvas.width=canvas.height=size;
+            return canvas.toDataURL('image/jpeg').split(',')[1];
+          };
+          const pixels=jpeg(96),grid=jpeg(448);
+          api.primeShelf({items:rows,previews:true,shelf:{cards:rows,
+            pictures:Object.fromEntries(rows.map(row=>[row.cover,pixels]))}},async(op,{hashes})=>{
+              calls.push([op,hashes.length]);
+              return {pictures:{[hashes[0]]:grid},count:1};
+          });
+          const nodes=rows.map(({cover})=>{
+            const tile=document.createElement('div');
+            document.body.append(tile);
+            api.sleeve(tile,cover);
+            return tile;
+          });
+          const placeholders=nodes.every(node=>node.querySelector('img'));
+          for(let i=0;i<100&&!nodes.every(n=>n.firstChild?.naturalWidth===448);i++)
+            await new Promise(requestAnimationFrame);
+          const widths=nodes.map(n=>n.firstChild?.naturalWidth);
+          for(const n of nodes){api.dropSleeve(n);n.remove();}
+          return {calls,widths,placeholders};
+        },rows);
+        assert.deepEqual(batches,{calls:[['previews',3],['previews',2],['previews',1]],
+          widths:[448,448,448],placeholders:true});
         assert.equal(await page.evaluate(async()=>{
           try { await (await import('/visual.js')).clearVisuals();return false; }
           catch {return true;}

@@ -115,6 +115,7 @@ def build(out, revision):
                     Env=["PATH=/app", "HOME=/tmp", "TMPDIR=/tmp"],
                     Entrypoint=["/app/mpx"],
                     Labels={"org.opencontainers.image.revision": revision,
+                            "org.opencontainers.image.version": checks.release(files),
                             "io.mpx.inputs": digest(encoded(inputs))})
     config = encoded(dict(architecture="arm64", os="linux", config=settings,
                           rootfs=dict(type="layers", diff_ids=[digest(data)])))

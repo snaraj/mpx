@@ -1,5 +1,5 @@
 import {savedItems,localAudio,localCover,audioUrl,save,rename} from './local.js';
-import {sleeve,dropSleeve,resetSleeves,labels,restored,saveLabels} from './visual.js';
+import {sleeve,dropSleeve,resetSleeves,labels,restored,saveLabels,shelfHint,primeShelf} from './visual.js';
 import {organize} from './organize.js';
 import {lists} from './lists.js';
 import {explore} from './explore.js';
@@ -352,8 +352,10 @@ function formats(added=null){
 async function pages(query,valid,accept){
   let after=0;
   while(valid()){
-    const page=await call('search',{query,after,limit:200});
+    const first=location.protocol==='mpx:'&&!query&&!after;
+    const page=await call('search',{query,after,limit:200,...(first?{shelf:shelfHint()}:{})});
     if(!valid())return;
+    if(first)primeShelf(page,call);
     if(page.next!=null&&(!Number.isSafeInteger(page.next)||page.next<=after))throw Error('Invalid collection cursor');
     accept(page.items,page.next!=null);
     if(page.next==null)return;

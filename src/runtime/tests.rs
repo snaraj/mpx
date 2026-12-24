@@ -555,13 +555,115 @@ fn empty_volume_round_trip_and_lost_catalog_refusal() {
 }
 
 #[test]
+fn binary_read_and_legacy_frames_share_catalog_validation_and_boundaries() {
+    use crate::{
+        json::{self, object, Value},
+        transport::{self, Replies},
+    };
+    let dir = Volume::new();
+    let media = dir.0.join("media");
+    fs::create_dir(&media).unwrap();
+    let data = crate::catalog_tests::flac(&["TITLE=Range"], false);
+    fs::write(media.join("one.flac"), &data).unwrap();
+    let db = rescan(&dir.0, false).unwrap();
+    let page = db.request(&object([("op", "search".into())])).unwrap();
+    let track = page.get("items").unwrap().as_array().unwrap()[0]
+        .get("id")
+        .unwrap();
+    let request = |op: &str, hash: &str, count: usize| {
+        object([
+            ("op", op.into()),
+            ("track", track.clone()),
+            ("sha256", hash.into()),
+            ("offset", 2u64.into()),
+            ("count", count.into()),
+        ])
+        .stringify()
+    };
+    let hash = crate::codec::sha256(&data);
+    let binary = request(transport::READ, &hash, transport::MAX_BLOCK);
+    let old = request("read", &hash, transport::MAX_BLOCK);
+    let input = format!("{{\"op\":\"audio_capabilities\"}}\n{binary}\n{old}\n");
+    let mut output = Vec::new();
+    let mut delivered = 0;
+    frames(
+        input.as_bytes(),
+        &mut output,
+        |line| transport::reply(&db, line),
+        |_, frame| {
+            let value = json::parse(&frame.line).unwrap();
+            let result = value.get("result").unwrap();
+            match delivered {
+                0 => assert_eq!(result.as_str(), Some(transport::VERSION)),
+                1 => {
+                    assert_eq!(frame.bytes, &data[2..]);
+                    assert_eq!(result.get("track"), Some(track));
+                    assert_eq!(result.get("offset"), Some(&2usize.into()));
+                    assert!(result.get("data").is_none());
+                }
+                _ => {
+                    assert!(frame.bytes.is_empty());
+                    assert_eq!(
+                        result.get("data").and_then(Value::as_str),
+                        Some(crate::codec::base64(&data[2..]).as_str())
+                    );
+                }
+            }
+            delivered += 1;
+        },
+        || false,
+    )
+    .unwrap();
+    assert_eq!(delivered, 3);
+    for chunk in [1, 2, 7, 8, 9, 64, output.len()] {
+        let mut relay = Replies::default();
+        let n = output
+            .chunks(chunk)
+            .map(|c| relay.consume(c).unwrap())
+            .sum::<usize>();
+        assert_eq!(n, 3);
+        assert!(!relay.partial());
+    }
+    for (hash, n, error) in [
+        ("bad", 1, "changed"),
+        (&hash[..], transport::MAX_BLOCK + 1, "invalid"),
+    ] {
+        let frame = transport::reply(&db, request(transport::READ, hash, n).as_bytes());
+        assert!(frame.bytes.is_empty());
+        assert_eq!(
+            json::parse(&frame.line)
+                .unwrap()
+                .get("error")
+                .and_then(Value::as_str),
+            Some(error)
+        );
+    }
+}
+
+#[test]
+fn binary_relay_ignores_payload_newlines_and_rejects_bad_lengths() {
+    use crate::transport::Replies;
+    let input = b"\0MPX\0\0\0\x06\n\0\xff\n\r\n{}\n";
+    for split in 1..input.len() {
+        let mut reader = Replies::default();
+        assert_eq!(reader.consume(&input[..split]).unwrap(), 0);
+        assert!(reader.partial());
+        assert_eq!(reader.consume(&input[split..]).unwrap(), 1);
+        assert!(!reader.partial());
+    }
+    for header in [b"\0MPX\0\0\0\0", b"\0MPX\0\x10\0\x01", b"\0XYZ\0\0\0\x01"] {
+        assert!(Replies::default().consume(header).is_err());
+    }
+}
+
+#[test]
 fn frames_preserve_order_and_final_unterminated_request() {
     let mut out = Vec::new();
     let mut delivered = Vec::new();
     frames(
         &b"a\n\xff\nb"[..],
         &mut out,
-        |line| line.len().to_string(),
+        |line| line.len().to_string().into(),
         |line, _| delivered.push(line.to_vec()),
         || false,
     )

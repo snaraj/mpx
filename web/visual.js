@@ -61,8 +61,9 @@ let epoch=0;
 
 // Serialize eviction and insertion in a single transaction across windows.
 // Only the compact length ledger is read when adding a new thumbnail.
-async function store(key,blob,stamp){
-  const data=await blob.arrayBuffer(),conn=await db;
+async function storeMany(blobs,stamp){
+  const values=await Promise.all(blobs.map(async([key,blob])=>({key,data:await blob.arrayBuffer(),type:blob.type})));
+  const conn=await db;
   if(!conn||epoch!==stamp)return;
   const tx=conn.transaction(['pictures','catalog'],'readwrite');
   const catalog=tx.objectStore('catalog'),images=tx.objectStore('pictures');
@@ -71,8 +72,11 @@ async function store(key,blob,stamp){
     const sizes=list.result||{};
     if(typeof sizes!=='object'||Array.isArray(sizes)||Object.entries(sizes).some(([k,n])=>
         !HASH.test(k)||!Number.isSafeInteger(n)||n<=0||n>MAX_PREVIEW)){tx.abort();return;}
-    delete sizes[key];
-    sizes[key]=data.byteLength;
+    for(const item of values){
+      delete sizes[item.key];
+      sizes[item.key]=item.data.byteLength;
+      images.put(item,item.key);
+    }
     const keys=Object.keys(sizes);
     let bytes=Object.values(sizes).reduce((a,b)=>a+b,0);
     for(let i=0;bytes>DISK||keys.length-i>2048;i++){
@@ -80,7 +84,6 @@ async function store(key,blob,stamp){
       images.delete(keys[i]);
       delete sizes[keys[i]];
     }
-    images.put({key,data,type:blob.type},key);
     catalog.put(sizes,'sizes');
     tx.oncomplete=()=>{
       if(stamp!==epoch)return;
@@ -183,23 +186,85 @@ async function load(key,stamp,local){
   const source=await response.blob();
   if(!['image/jpeg','image/png'].includes(source.type)||source.size>8*1024*1024)throw Error();
   const small=await miniature(source);
-  if(small.size<=MAX_PREVIEW)void store(key,small,stamp).catch(()=>{});
+  if(small.size<=MAX_PREVIEW)void storeMany([[key,small]],stamp).catch(()=>{});
   return small;
 }
+// A first-page contact sheet is disposable. Its tiny previews never enter
+// the durable cache, and placeholders never authorize an interaction.
+let batchRequest,fetchingBatch=false;
+const contact=new Map(),missed=new Set();
+export function shelfHint(){
+  return strip?.generation||'';
+}
+function jpeg(value,limit){
+  if(typeof value!=='string'||value.length>Math.ceil(limit/3)*4||!value.startsWith('/9j/'))return;
+  try{
+    const bytes=Uint8Array.from(atob(value),c=>c.charCodeAt(0));
+    if(bytes.length<=limit)return new Blob([bytes],{type:'image/jpeg'});
+  }catch{}
+}
+export function primeShelf(page,request){
+  const generation=page.items[0]?.catalog_generation;
+  if(!HASH.test(generation))return;
+  batchRequest=page.previews===true?request:null;
+  missed.clear();
+  const {cards,pictures}=page.shelf||{};
+  if(!Array.isArray(cards)||cards.length>CARD_LIMIT||!cards.every(validCard))return;
+  contact.clear();
+  strip={cards,generation,scope};
+  for(const {cover} of cards){
+    const blob=cover&&jpeg(pictures?.[cover],8192);
+    if(blob)contact.set(cover,blob);
+  }
+}
+function finish(key,blob,stamp){
+  if(stamp!==epoch)return;
+  if(blob&&blob.size<=MAX_PREVIEW)memory.set(key,blob);
+  for(const [node,hash] of pending){
+    if(hash!==key)continue;
+    forget(node);
+    if(!node.isConnected)continue;
+    if(blob)show(node,key,blob);
+    else fallback(node,key);
+  }
+}
+async function batch(keys,stamp,idleKeys){
+  fetchingBatch=true;
+  for(const key of keys)active.set(key,true);
+  try{
+    const result=await batchRequest('previews',{hashes:keys});
+    if(stamp!==epoch)return;
+    if(!Number.isSafeInteger(result?.count)||result.count<1||result.count>keys.length)throw Error();
+    const blobs=[];
+    for(const key of keys.slice(0,result.count)){
+      const blob=jpeg(result.pictures?.[key],196608);
+      if(!blob){
+        if(missed.size>=CARD_LIMIT)missed.delete(missed.values().next().value);
+        missed.add(key);
+        continue;
+      }
+      if(idleKeys.has(key))background++;
+      finish(key,blob,stamp);
+      blobs.push([key,blob]);
+    }
+    if(blobs.length)void storeMany(blobs,stamp).catch(()=>{});
+  }catch{
+    // Earlier servers and failed transports retain the original path.
+    if(stamp===epoch)batchRequest=null;
+  }finally{
+    for(const key of keys)active.delete(key);
+    fetchingBatch=false;
+    pump();
+  }
+}
+
 let slow=0;
 function start(key,local){
   const stamp=epoch;
   if(!local)slow++;
   const job=load(key,stamp,local).catch(()=>null).then(blob=>{
     if(blob===false)return;
-    if(stamp===epoch&&blob&&blob.size<=MAX_PREVIEW)memory.set(key,blob);
-    for(const [node,hash] of pending){
-      if(hash!==key)continue;
-      forget(node);
-      if(!node.isConnected)continue;
-      if(blob)show(node,key,blob);
-      else fallback(node,key);
-    }
+    finish(key,blob,stamp);
   }).finally(()=>{
     if(!local)slow--;
     active.delete(key);
@@ -216,6 +281,26 @@ function pump(){
     scheduled=false;
     // Re-prioritize on every viewport change. A visible hit on disk never
     // waits behind a queue of original covers on the network.
+    if(batchRequest&&!fetchingBatch){
+      const keys=new Set();
+      const playing=!document.getElementById('audio')?.paused;
+      const groups=playing||document.hidden?[visible]:[visible,nearby,pending.keys()];
+      const capacity=Math.min(16-active.size,playing?3:16);
+      const idleKeys=new Set();
+      for(const group of groups){
+        const idle=group!==visible&&group!==nearby;
+        for(const node of group){
+          if(keys.size>=capacity||(idle&&background+idleKeys.size>=CARD_LIMIT))break;
+          const key=pending.get(node);
+          if(node.isConnected&&key&&!onDisk.has(key)&&!missed.has(key)&&!active.has(key)&&!keys.has(key)){
+            keys.add(key);
+            if(idle)idleKeys.add(key);
+          }
+        }
+      }
+      if(keys.size)void batch([...keys],epoch,idleKeys);
+    }
+    if(active.size>=16)return;
     for(const group of [visible,nearby,pending.keys()]){
       const idle=group!==visible&&group!==nearby;
       if(idle&&(background>=CARD_LIMIT||document.hidden||
@@ -225,6 +310,7 @@ function pump(){
         if(!key||active.has(key))continue;
         if(!node.isConnected){forget(node);continue;}
         const local=onDisk.has(key);
+        if(!local&&batchRequest&&!missed.has(key))continue;
         if(!local&&slow>=(idle?1:3))continue;
         if(idle&&background>=CARD_LIMIT)return;
         if(idle)background++;
@@ -245,6 +331,8 @@ export function sleeve(node,key){
     show(node,key,hit);
     return;
   }
+  const tiny=contact.get(key);
+  if(tiny)show(node,key,tiny);
   pending.set(node,key);
   screen.observe(node);
   ahead.observe(node);
@@ -254,7 +342,7 @@ export function resetSleeves(){
   for(const release of urls.values())release();
   screen.disconnect();
   ahead.disconnect();
-  nearby.clear();visible.clear();pending.clear();background=0;
+  nearby.clear();visible.clear();pending.clear();missed.clear();background=0;
 }
 
 const validCard=t=>t&&typeof t.release==='string'&&/^[a-f0-9]{32}$/.test(t.release)&&
@@ -277,7 +365,7 @@ export async function saveLabels(generation,albums){
 }
 export async function clearVisuals(){
   epoch++;
-  memory.clear();onDisk.clear();strip=null;
+  memory.clear();onDisk.clear();contact.clear();missed.clear();strip=null;
   const conn=await db;
   if(!conn)throw Error('Display store unavailable');
   const tx=conn.transaction(['pictures','catalog'],'readwrite');

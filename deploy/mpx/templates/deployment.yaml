@@ -7,6 +7,8 @@ kind: Deployment
 metadata:
   name: {{ .Release.Name }}-mpx
   namespace: {{ .Release.Namespace | quote }}
+  annotations:
+    mpx.local/version: {{ .Chart.AppVersion | quote }}
   labels:
     {{- include "mpx.selector" . | nindent 4 }}
 spec:
@@ -19,6 +21,8 @@ spec:
       {{- include "mpx.selector" . | nindent 6 }}
   template:
     metadata:
+      annotations:
+        mpx.local/version: {{ .Chart.AppVersion | quote }}
       labels:
         {{- include "mpx.selector" . | nindent 8 }}
     spec:
