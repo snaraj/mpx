@@ -1,1 +1,6 @@
-{"enabled":false}
+{
+  "source": "eac55856103601af321945a15278d8bd9ec63ec1",
+  "image": "localhost/mpx@sha256:10b3db636b69b2cf6dd8f3bdb6f560d03ad09191b02cf98d0366ca5b2122ba54",
+  "archive": "7e88e4c6a07acaef84ef846d7b0f5b88dcbe74e1f172a198fe7b53a451edfe60",
+  "manifest": "db3f91e2ade88b3d16d401d7417011ddc071f3105c773c41fe3dd2be36959e38"
+}
