@@ -9,12 +9,12 @@ use crate::{
     Result,
 };
 use std::{
-    cell::RefCell,
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Seek, Write},
     os::unix::fs::OpenOptionsExt,
     process::{Command, Stdio},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -52,9 +52,10 @@ struct Draft {
     last: Instant,
 }
 
-thread_local! {
-    static DRAFT: RefCell<Option<Draft>> = const { RefCell::new(None) };
-}
+// Only the view and its pending jobs own the slot. Detachment drops
+// the view's reference even when a begin request is already in flight.
+#[derive(Default)]
+pub(super) struct Slot(Mutex<Option<Draft>>);
 
 fn nonce() -> String {
     extern "C" {
@@ -256,7 +257,27 @@ fn step(
                 let mut tagged = scratch()?;
                 tags::rewrite(&mut current.file, &mut tagged, &current.suffix, &changes)?;
                 tagged.flush().map_err(|_| IO)?;
-                let tags = fields(&probe::probe(&mut tagged, &current.suffix)?);
+                let original = probe::probe(&mut current.file, &current.suffix)?;
+                let result = probe::probe(&mut tagged, &current.suffix)?;
+                // Reject changes to unreviewed credits, including multi-value
+                // ID3 text frames that the scalar editor cannot yet split.
+                for field in changes.keys() {
+                    let values = |meta: &probe::Metadata| {
+                        meta.tags
+                            .iter()
+                            .filter(|(k, _)| key(k) == field)
+                            .flat_map(|(_, vs)| vs.iter().cloned())
+                            .skip(1)
+                            .collect::<Vec<_>>()
+                    };
+                    if original.tags.iter().any(|(k, vs)| {
+                        key(k) == field && vs.first().is_some_and(|v| v.len() > 2048)
+                    }) || values(&original) != values(&result)
+                    {
+                        return Err(BAD);
+                    }
+                }
+                let tags = fields(&result);
                 if changes
                     .iter()
                     .any(|(k, v)| tags.get(k).and_then(Value::as_str) != Some(v.as_str()))
@@ -273,14 +294,15 @@ fn step(
     Ok(object([]))
 }
 
-pub(super) fn handle(source: Source, req: &Value) -> Result<Value> {
+pub(super) fn handle(slot: &Arc<Slot>, source: Source, req: &Value) -> Result<Value> {
     // Dual-source operator builds must never write to the fallback share.
     if (source == Source::Folder && option_env!("MPX_NATIVE_TRANSPORT").is_some())
         || (source == Source::Hosted && option_env!("MPX_NATIVE_IMPORT").is_none())
     {
         return Err(IO);
     }
-    DRAFT.with(|draft| step(&mut draft.borrow_mut(), source, req, publish_copy))
+    let mut draft = slot.0.lock().map_err(|_| IO)?;
+    step(&mut draft, source, req, publish_copy)
 }
 
 #[cfg(test)]

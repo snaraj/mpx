@@ -93,6 +93,7 @@ fn comments(mut src: &[u8], changes: &Changes, last: bool) -> Result<Vec<u8>> {
         out.extend(s.as_bytes());
         Ok(())
     };
+    let mut remaining = changes.clone();
     for _ in 0..n {
         let entry = comment_string(&mut src)?;
         let (key, _) = entry.split_once('=').ok_or(BAD)?;
@@ -109,12 +110,16 @@ fn comments(mut src: &[u8], changes: &Changes, last: bool) -> Result<Vec<u8>> {
             "year" => "date",
             other => other,
         };
-        if !changes.contains_key(field) {
+        if let Some(value) = remaining.remove(field) {
+            // Change the first value shown in the editor. Preserve the
+            // original key spelling and every additional credit in order.
+            append(&format!("{}={value}", entry.split_once('=').ok_or(BAD)?.0))?;
+        } else {
             append(entry)?;
         }
     }
     require(src.is_empty())?;
-    for (key, value) in changes {
+    for (key, value) in remaining {
         append(&format!("{}={value}", key.to_ascii_uppercase()))?;
     }
     out[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
@@ -498,7 +503,14 @@ mod tests {
         let after = patched(&before, &edit("title", "夜=α")).unwrap();
         assert_eq!(
             after,
-            make(&["Artist=B", "artist=C", "X-ONE=a=b", "X-ONE=é", "TITLE=夜=α"])
+            make(&[
+                "Title=夜=α",
+                "Artist=B",
+                "artist=C",
+                "X-ONE=a=b",
+                "X-ONE=é",
+                "TITLE=Z"
+            ])
         );
         assert_eq!(
             patched(
@@ -506,7 +518,7 @@ mod tests {
                 &edit("albumartist", "new")
             )
             .unwrap(),
-            make(&["ALBUMARTISTSORT=C", "ALBUMARTIST=new"])
+            make(&["Album Artist=new", "ALBUM_ARTIST=B", "ALBUMARTISTSORT=C"])
         );
     }
 

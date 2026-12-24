@@ -39,7 +39,11 @@ function add(tag,text,click){
   return item;
 }
 add('h2','Music source');
-add('p',local?'Music from your local folder':'Connected to your music server');
+const detail=add('p','');
+const retry=add('button','Retry connection',()=>{
+  dialog.close();
+  connection.onclick();
+});
 const hint=add('p','Each source keeps its own queue, playlists and offline copies. Switching stops playback in this window.');
 const change=add('button',local?'Open server library':'Open local collection',()=>{
   location.assign(local?'https://mpx.invalid/':'https://folder.mpx.invalid/');
@@ -68,7 +72,9 @@ add('button','Clear display cache',async()=>{
 });
 add('button','Close',()=>dialog.close());
 connection.addEventListener('click',event=>{
-  if(!connection.classList.contains('online'))return;
+  const online=connection.classList.contains('online');
+  retry.hidden=online;
+  detail.textContent=local?'Music from your local folder':online?'Connected to your music server':'Your music server is offline. Saved music is still available.';
   event.stopImmediatePropagation();
   dialog.showModal();
 },true);

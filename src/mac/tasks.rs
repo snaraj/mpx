@@ -26,6 +26,7 @@ enum Target {
 struct Tasks {
     next: Ticket,
     pending: HashMap<Ticket, Pending>,
+    drafts: HashMap<Id, std::sync::Arc<super::intake::Slot>>,
     workers: HashMap<(Source, Queue), SyncSender<Job>>,
 }
 struct Pending {
@@ -56,6 +57,7 @@ struct Job {
     work: Work,
     queued: Instant,
     request: Request,
+    draft: Option<std::sync::Arc<super::intake::Slot>>,
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
@@ -233,6 +235,9 @@ fn enqueue(
         let pending = tasks.pending.get_mut(&id).ok_or("unavailable")?;
         pending.request = Some(request.clone());
         pending.tag = tag;
+        let view = pending.view;
+        let draft = matches!(work, Work::Command(Command::Intake(_)))
+            .then(|| tasks.drafts.entry(view).or_default().clone());
         let tx = tasks.workers.get(&(source, queue)).ok_or("unavailable")?;
         let job = Job {
             id,
@@ -240,6 +245,7 @@ fn enqueue(
             work,
             queued,
             request,
+            draft,
         };
         match tx.try_send(job) {
             Ok(()) => Ok(()),
@@ -324,6 +330,7 @@ unsafe fn finish(id: Ticket, success: bool, result: Option<&str>) {
 }
 
 pub(super) unsafe fn discard(view: Id) {
+    TASKS.with(|tasks| tasks.borrow_mut().drafts.remove(&view));
     let ids = TASKS.with(|tasks| {
         tasks
             .borrow()
@@ -490,8 +497,13 @@ impl Job {
                     if req.get("op").and_then(crate::json::Value::as_str)==Some("organize") && req.get("edit").is_some());
                 let value = match cmd {
                     Command::Api(req) => request(&req),
-                    Command::Intake(req) => self.request.check().and_then(|()|
-                        super::intake::handle(self.source, &req)) ,
+                    Command::Intake(req) => self.request.check().and_then(|()| {
+                        super::intake::handle(
+                            self.draft.as_ref().ok_or("unavailable")?,
+                            self.source,
+                            &req,
+                        )
+                    }),
                     Command::Rescan => self
                         .request
                         .check()
@@ -602,6 +614,49 @@ mod tests {
             bridge::envelope(Err("busy")),
             r#"{"error":"busy","ok":false}"#
         );
+    }
+
+    #[test]
+    fn detached_import_cannot_lock_or_leak_into_another_window() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let key = (Source::Folder, Queue::Rescan);
+        TASKS.with(|tasks| tasks.borrow_mut().workers.insert(key, tx));
+        let first = std::ptr::addr_of!(rx).cast_mut().cast();
+        let second = std::ptr::addr_of!(key).cast_mut().cast();
+        let begin = |view| {
+            let request =
+                crate::json::parse(r#"{"action":"begin","size":4,"suffix":".flac"}"#).unwrap();
+            let id = insert(view, Target::Script(NIL));
+            enqueue(
+                id,
+                key.0,
+                Work::Command(Command::Intake(request)),
+                None,
+                Instant::now(),
+            )
+            .unwrap();
+            let job = rx.try_recv().unwrap();
+            let Work::Command(Command::Intake(req)) = job.work else {
+                unreachable!()
+            };
+            let slot = job.draft.unwrap();
+            super::super::intake::handle(&slot, key.0, &req).unwrap();
+            take(id);
+            slot
+        };
+        let in_flight = begin(first);
+        let weak = std::sync::Arc::downgrade(&in_flight);
+        unsafe { discard(first) };
+        let other = begin(second);
+        drop(in_flight);
+        assert!(weak.upgrade().is_none());
+        let reused = begin(first);
+        assert!(!std::sync::Arc::ptr_eq(&other, &reused));
+        unsafe {
+            discard(first);
+            discard(second);
+        }
+        TASKS.with(|tasks| tasks.borrow_mut().workers.remove(&key));
     }
 
     #[test]
