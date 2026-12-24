@@ -2,9 +2,9 @@
 
 ## Purpose and boundary
 
-Run a single isolated music-server process on a trusted development node. This decision covers disposable synthetic data in an application-specific namespace. It does not activate a production GitOps source or direct traffic to the application. Deployment requires an independent review of this decision, the release chart and its exact image inputs.
+Run a single isolated music-server process on a trusted development node. This decision covers a disposable test library and a separate, retained personal library in an application-specific namespace. It does not activate a production GitOps source or direct traffic to the application. Deployment requires an independent review of this decision, the release chart and its exact image inputs.
 
-The only client is an operator with existing authorized command execution on the node. A trusted player launches a process over the existing authenticated channel. The application does not listen on an interface. Every party able to execute a command in the pod can access all its recordings and control playback. Do not reuse this design for guest access, separate tenants or internet streaming.
+The only client is an operator with existing authorized command execution on the node. A trusted player launches a process over the existing authenticated channel. PID 1 listens only on a private Unix socket inside the container. Every party able to execute a command in the pod can access all its recordings and control playback. Do not reuse this design for guest access, separate tenants or internet streaming.
 
 ## Failure and abuse cases
 
@@ -20,4 +20,28 @@ The only client is an operator with existing authorized command execution on the
 
 ## Non-goals and unresolved risks
 
-The chart cannot prove that the cluster enforces policy. A denied admission is a stop condition, never a reason to relax controls. The stdio process does not authenticate individual users or provide per-user authorization. Local browser storage has no separate application encryption. Scanning malformed audio safely, dependency patching, resource exhaustion and power-loss behavior need continued review. Public distribution needs a separate licensing, dependency and provenance decision. Durable storage, additional workload identities, network paths or a production reconciliation source each require a new review.
+The chart cannot prove that the cluster enforces policy. A denied admission is a stop condition, never a reason to relax controls. The stdio process does not authenticate individual users or provide per-user authorization. Local browser storage has no separate application encryption. Scanning malformed audio safely, dependency patching, resource exhaustion and power-loss behavior need continued review. Public distribution needs a separate licensing, dependency and provenance decision. Additional storage types, workload identities, network paths or a production reconciliation source each require a new review.
+
+## Retained development library
+
+Provision two fresh directories under a dedicated private parent. Reject links,
+mount surprises, overlapping roots and existing content. Stage independent
+copies and compare every file against the verified source before attachment.
+The operator owns the media. The application group has read and traverse access
+only. Keep the catalog private to the application UID. Bind each local PV to its
+specific namespaced claim, storage class and node with Retain. Mount media
+read-only again in the workload. A PV capacity field does not enforce a disk
+quota. Check actual disk space before copying and allow headroom for the
+database, WAL, artwork and recovery. Preserve the original collection elsewhere.
+
+The namespace and cluster administrators remain trusted. A principal able to
+create pods in this namespace could mount its claims. Do not give guests access.
+Keep the namespace dedicated, inspect access before use and verify the running
+mount flags, process privileges and absence of service-account tokens. The
+chart does not create storage or change access policy outside this workload.
+
+The deployment tool accepts a signed pin commit directly above a signed source
+revision. Both are reviewed locally. It accepts one rendered manifest hash and
+two namespaced resource identities. It refuses conflicting ownership and never
+prunes resources or forces field conflicts. The development operator controls
+the transport. No Git token or reconciliation credentials enter the workload.

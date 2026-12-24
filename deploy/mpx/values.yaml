@@ -1,2 +1,4 @@
 # Required. Use the exact repository@sha256 digest registered in the node's CRI.
 image: ""
+# Only "library" uses the existing mpx-catalog and mpx-media claims.
+storage: disposable

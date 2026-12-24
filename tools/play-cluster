@@ -1,0 +1,8 @@
+#!/bin/sh
+# Launch locally trusted UI code. Only MPX protocol data crosses the transport.
+set -eu
+cd "$(dirname "$0")/.."
+: "${MPX_TRANSPORT:?Set the absolute path to the existing private transport}"
+case "$MPX_TRANSPORT" in /*) test -x "$MPX_TRANSPORT" ;; *) exit 2 ;; esac
+export MPX_PROFILE="${MPX_PROFILE:-music}"
+exec tools/play "$MPX_TRANSPORT" run 'kubectl -n mpx exec -i deployment/library-mpx -c mpx -- /usr/bin/python3 -m mpx.runtime proxy'

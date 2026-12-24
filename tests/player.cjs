@@ -90,7 +90,7 @@ async function exercise() {
     await p.waitForFunction(()=>document.querySelector('#song').textContent==='Low Sun Choir' && document.querySelector('audio').currentTime>0);
     console.log('remote pause, resume, queue and next passed');
     fault=true;
-    await transportRecovery(p,q,bridge);
+    await transportRecovery(p,q,bridge,second);
     fault=false;
     await other.close();if(second!==bridge)second.close();
     await p.locator('#toggle').click();

@@ -21,11 +21,11 @@ PUBLIC = {
     "mpx": ("__init__.py", "__main__.py", "catalog.py", "probe.py",
             "service.py", "sleeves.py", "runtime.py"),
     "tests": ("__init__.py", "player.cjs", "test_probe.py", "test_server.py",
-              "test_transfer.py", "test_runtime.py", "test_image.py", "recovery.cjs"),
-    "tools": ("bench.py", "check.py", "delivery.sh", "client.cjs", "demo.py", "play",
+              "test_transfer.py", "test_runtime.py", "test_reconcile.py", "test_image.py", "recovery.cjs"),
+    "tools": ("bench.py", "check.py", "delivery.sh", "client.cjs", "demo.py", "play", "play-cluster",
               "transfer.py", "verify_audio.py"),
     "packaging": ("build.py", "verify.py", "smoke.sh"),
-    "deploy": ("namespace.yaml", "verify.sh"),
+    "deploy": ("namespace.yaml", "verify.sh", "library.json", "reconcile.py"),
     "deploy/mpx": ("values.schema.json", "Chart.yaml", "values.yaml"),
     "deploy/mpx/templates": ("_helpers.tpl", "deployment.yaml", "networkpolicy.yaml"),
     "web": ("app.js", "index.html", "local.js", "style.css"),
@@ -79,7 +79,7 @@ def run_gate(work, env):
             print(f"Checking {rel}", flush=True)
             subprocess.run(["node", "--check", f"--input-type={mode}"],
                            input=(work / rel).read_bytes(), cwd=work, env=env, check=True)
-    subprocess.run(["shellcheck", "--norc", "tools/play", "deploy/verify.sh", "tools/delivery.sh", "packaging/smoke.sh"], cwd=work, env=env, check=True)
+    subprocess.run(["shellcheck", "--norc", "tools/play", "tools/play-cluster", "deploy/verify.sh", "tools/delivery.sh", "packaging/smoke.sh"], cwd=work, env=env, check=True)
     subprocess.run([sys.executable, "-B", "-m", "unittest", "discover",
                     "-s", "tests", "-t", ".", "-v"], cwd=work, env=env, check=True)
 

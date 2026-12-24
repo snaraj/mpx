@@ -1,3 +1,7 @@
+{{- $library := eq .Values.storage "library" -}}
+{{- if not (or $library (eq .Values.storage "disposable")) -}}
+{{- fail "storage must be disposable or library" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -25,6 +29,9 @@ spec:
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
+        {{- if $library }}
+        fsGroupChangePolicy: OnRootMismatch
+        {{- end }}
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -58,19 +65,33 @@ spec:
               ephemeral-storage: 768Mi
           readinessProbe:
             exec:
-              command: ["/usr/bin/python3", "-m", "mpx.runtime", "check"]
+              command: ["/usr/bin/python3", "-m", "mpx.runtime", "health"]
             periodSeconds: 15
             timeoutSeconds: 5
             failureThreshold: 3
           volumeMounts:
             - name: state
               mountPath: /var/lib/mpx
+            {{- if $library }}
+            - name: media
+              mountPath: /var/lib/mpx/media
+              readOnly: true
+            {{- end }}
             - name: tmp
               mountPath: /tmp
       volumes:
         - name: state
+          {{- if $library }}
+          persistentVolumeClaim:
+            claimName: mpx-catalog
+        - name: media
+          persistentVolumeClaim:
+            claimName: mpx-media
+            readOnly: true
+          {{- else }}
           emptyDir:
             sizeLimit: 512Mi
+          {{- end }}
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi

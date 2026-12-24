@@ -2,8 +2,13 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
   "additionalProperties": false,
-  "required": ["image"],
+  "required": ["image", "storage"],
   "properties": {
+    "storage": {
+      "type": "string",
+      "enum": ["disposable", "library"],
+      "description": "Disposable workspace or fixed, pre-existing catalog and read-only media claims."
+    },
     "image": {
       "type": "string",
       "description": "Registry-qualified repository with a lowercase SHA-256 manifest digest, without a tag.",
