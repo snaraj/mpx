@@ -4,17 +4,85 @@ const fs=require('node:fs');
 const path=require('node:path');
 const assert=require('node:assert/strict');
 const root=path.resolve(__dirname,'..');
-const demo=path.resolve(root,'.local/demo');
+const {execFileSync}=require('node:child_process');
+const release='WFT-001 - Iona Lume - Soft Meridian (Day Edition)';
+const names=['01 - Light Between Islands.flac','02 - Low Sun Choir.flac','cover.jpg'];
+const releases={
+  [release]:names,
+  'WFT-001R - Iona Lume - Soft Meridian (Night Edition)':[names[0],'cover.jpg'],
+  'WFT-002 - Kivo Mesh - Phase Cut (First Press)':['01 - Tilt Index.flac','02 - Sidechain Bloom.flac','cover.jpg'],
+  'WFT-003 - Orris Vale - Petal Logic (Studio Edition)':['01 - A Trace of Lilac.wav','cover.jpg'],
+  'WFT-004 - Kite Service - Relay (Radio Edition)':['01 - Last Tram East.mp3','cover.jpg'],
+  'WFT-005 - Rue Serein - After Snow (Winter Edition)':['01 - The Quiet Mile.flac','cover.jpg']
+};
+// As in gapless.cjs, pin every directory and read bounded, stable descriptors.
+// Give Chromium only disposable files, including for the folder picker.
+const stage=String.raw`
+import json, runpy, sys
+from pathlib import Path
+reader = runpy.run_path(sys.argv[1])
+files = {}
+with reader["directory"](Path(sys.argv[2])) as demo:
+    for folder, names in json.loads(sys.argv[4]).items():
+        with reader["directory"](Path(folder), demo) as release:
+            for name in names:
+                limit = (4 if name == "cover.jpg" else 16) << 20
+                files[folder, name] = reader["fixture_bytes"](release, name, limit)
+for (folder, name), data in files.items():
+    target = Path(sys.argv[3]) / folder
+    target.mkdir(mode=0o700, exist_ok=True)
+    with (target / name).open("xb") as out:
+        out.write(data)
+`;
+function stageDemo(source,target){
+  try{
+    execFileSync('python3',['-IB','-c',stage,path.join(__dirname,'stress.py'),source,target,JSON.stringify(releases)],
+      {env:{PATH:process.env.PATH},stdio:'ignore',timeout:10000});
+  }catch{throw Error('Unsafe or unavailable portable fixture');}
+}
+function fixtureIsolation(tmp){
+  const source=path.join(tmp,'source'),target=path.join(tmp,'checked');
+  fs.mkdirSync(target);
+  for(const [folder,files] of Object.entries(releases)){
+    fs.mkdirSync(path.join(source,folder),{recursive:true});
+    for(const name of files)fs.writeFileSync(path.join(source,folder,name),'test');
+  }
+  const file=path.join(source,release,names[1]),original=path.join(tmp,'original');
+  const reject=()=>{
+    assert.throws(()=>stageDemo(source,target),/Unsafe or unavailable portable fixture/);
+    assert.deepEqual(fs.readdirSync(target),[]);
+  };
+  fs.renameSync(file,original);
+  fs.symlinkSync(original,file);
+  reject();
+  fs.unlinkSync(file);
+  fs.linkSync(original,file);
+  reject();
+  fs.unlinkSync(file);
+  fs.renameSync(original,file);
+  const folder=path.dirname(file);
+  fs.renameSync(folder,original);
+  fs.symlinkSync(original,folder,'dir');
+  reject();
+  fs.unlinkSync(folder);
+  fs.renameSync(original,folder);
+  fs.truncateSync(file,(16<<20)+1);
+  reject();
+  fs.writeFileSync(file,'valid');
+  stageDemo(source,target);
+  assert.equal(fs.readFileSync(path.join(target,release,names[1]),'utf8'),'valid');
+  console.log('Portable staging rejects file links, hard links, linked directories and oversized input');
+}
 const html=pathToFileURL(path.join(root,'.local','MPX Portable.html')).href;
-const first=path.join(demo,'WFT-001 - Iona Lume - Soft Meridian (Day Edition)');
-const song=path.join(first,'01 - Light Between Islands.flac');
-const bare=path.join(first,'02 - Low Sun Choir.flac');
 const playback=()=>{const a=document.querySelector('audio');return !a.paused&&a.currentTime>0.05;};
 // Exercise the actual checkpoint code with transaction completion under test
 // control, including a reload after commit but before the callback can run.
 async function checkpoints(){
   const source=fs.readFileSync(path.join(root,'web','portable.js'),'utf8');
-  const code=source.slice(source.indexOf('function update(expected'),source.indexOf("window.addEventListener('pagehide'"));
+  const section=(from,to)=>source.slice(source.indexOf(from),source.indexOf(to));
+  const code=section('let resumeAt=', 'function unload(')+
+    section('function seek(seconds', 'audio.onended=')+
+    section('function update(expected','async function restore(');
   let state={id:'music',revision:10,queue:[]};
   const writes=[];
   function tab(pending){
@@ -29,9 +97,22 @@ async function checkpoints(){
     });
     const context={transaction,sessionStorage,crypto:require('node:crypto').webcrypto,
       db:{},dbName:'player',linked:true,writeFailed:false,savedId:state.id,revision:state.revision,
-      queue:[],order:[],current:null,resumeAt:0,audio:{},busy:false,setBusy(){}};
+      queue:[],order:[],current:null,audio:{duration:20,paused:true},busy:false,setBusy(){},
+      $:()=>({}),media:null,controls(){},mediaState(){},time(){},
+      window:{addEventListener(name,fn){this[name]=fn;}},
+      document:{hidden:true,querySelectorAll:()=>[],addEventListener(name,fn){this[name]=fn;}}};
     require('node:vm').runInNewContext(code,context);
     return {
+      resume(){
+        context.current={index:0};
+        require('node:vm').runInNewContext('resumeAt=5',context);
+        context.audio.onloadedmetadata();
+        assert.equal(context.audio.currentTime,5);
+        context.audio.onseeked();
+        context.document.visibilitychange();
+        context.window.pagehide();
+      },
+      seek(){context.seek(8);context.audio.onseeked();},
       add(index){context.queue.push({index});context.checkpoint();},
       reload(){return tab(pending).recover();},
       recover(){return structuredClone(context.recover(state)?.queue??state.queue);},
@@ -40,6 +121,8 @@ async function checkpoints(){
   }
   const settle=()=>new Promise(resolve=>setImmediate(resolve));
   const a=tab(),b=tab();
+  b.resume();
+  assert.equal(writes.length,0,'passive nonzero restore attempted a write');
   a.add(1);
   writes.shift()();
   await settle();
@@ -62,11 +145,35 @@ async function checkpoints(){
   await settle();
   assert.equal(state.revision,13);
   assert.deepEqual(state.queue,[1,2,3]);
+  const listener=tab();
+  listener.resume();
+  listener.seek();
+  assert.equal(writes.length,1,'explicit paused seek was suppressed');
+  writes.shift()();
+  await settle();
+  assert.equal(state.position,8);
+  console.log('Passive nonzero restore, explicit seek and active tab edits passed');
   console.log('Stale tab refusal, serialized checkpoints and reload during commit passed');
 }
 async function run(){
   await checkpoints();
   if(process.argv[2]==='--checkpoints-only')return;
+  const tmp=fs.mkdtempSync(path.join(root,'.local','portable-test-'));
+  try{
+    fixtureIsolation(tmp);
+    const demo=path.join(tmp,'demo');
+    fs.mkdirSync(demo);
+    stageDemo(path.join(root,'.local','demo'),demo);
+    if(process.argv[2]==='--isolation-only')return;
+    await browserChecks(demo);
+  }finally{fs.rmSync(tmp,{recursive:true,force:true});}
+}
+async function browserChecks(demo){
+  const first=path.join(demo,release);
+  const copies=names.map(name=>path.join(first,name));
+  const [song,bare]=copies;
+  const replacement=path.join(path.dirname(demo),names[0]);
+  fs.writeFileSync(replacement,fs.readFileSync(song),{flag:'wx'});
   const {chromium}=require('playwright');
   const env=Object.fromEntries(['HOME','PATH','LANG','TMPDIR','SystemRoot','TEMP','TMP']
     .filter(k=>process.env[k]).map(k=>[k,process.env[k]]));
@@ -249,38 +356,31 @@ async function run(){
     };
     await reload();
     assert.ok(await p.isVisible('#welcome'));
-    const temporary=fs.mkdtempSync(path.join(root,'.local','portable-test-'));
-    const copies=[song,bare,path.join(first,'cover.jpg')].map(f=>path.join(temporary,path.basename(f)));
-    try{
-      [song,bare,path.join(first,'cover.jpg')].forEach((f,i)=>fs.copyFileSync(f,copies[i]));
-      await choose('#openFiles',copies);
-      assert.equal(await p.innerText('#localState'),'Session only');
-      for(const width of [320,360,390,430])await checkPhone(width);
-      await p.click('#manage');
-      await p.keyboard.press('Escape');
-      await reload();
-      assert.ok(await p.isVisible('#welcome'),'Opening the prompt saved without consent');
-      await choose('#openFiles',copies);
-      await p.click('#play');
-      await p.waitForFunction(playback);
-      await action('pause');
-      await action('seekto',{seekTime:5});
-      await p.waitForFunction(()=>document.querySelector('audio').currentTime>=4.9);
-      await press('Queue Light Between Islands');
-      await press('Queue Low Sun Choir');
-      await press('Queue Low Sun Choir');
-      await p.click('#queue');
-      await press('Move down Light Between Islands');
-      assert.match(await p.locator('dialog li').first().innerText(),/Low Sun Choir/);
-      await p.keyboard.press('Escape');
-      await p.click('#manage');
-      await press('Save on this device');
-      await saved();
-    }finally{
-      // Only the fixture copies under the disposable test directory.
-      for(const file of copies)fs.rmSync(file,{force:true});
-      fs.rmdirSync(temporary);
-    }
+    await choose('#openFiles',copies);
+    assert.equal(await p.innerText('#localState'),'Session only');
+    for(const width of [320,360,390,430])await checkPhone(width);
+    await p.click('#manage');
+    await p.keyboard.press('Escape');
+    await reload();
+    assert.ok(await p.isVisible('#welcome'),'Opening the prompt saved without consent');
+    await choose('#openFiles',copies);
+    await p.click('#play');
+    await p.waitForFunction(playback);
+    await action('pause');
+    await action('seekto',{seekTime:5});
+    await p.waitForFunction(()=>document.querySelector('audio').currentTime>=4.9);
+    await press('Queue Light Between Islands');
+    await press('Queue Low Sun Choir');
+    await press('Queue Low Sun Choir');
+    await p.click('#queue');
+    await press('Move down Light Between Islands');
+    assert.match(await p.locator('dialog li').first().innerText(),/Low Sun Choir/);
+    await p.keyboard.press('Escape');
+    await p.click('#manage');
+    await press('Save on this device');
+    await saved();
+    // Remove the selected files to prove that playback uses the saved bytes.
+    for(const file of copies)fs.unlinkSync(file);
     await reload();
     await saved();
     assert.equal(await p.innerText('#count'),'3');
@@ -322,7 +422,7 @@ async function run(){
       assert.equal(await p.innerText('#count'),String(count));
     }
     // Picking other files and a failed replacement both preserve the saved selection.
-    await choose('#openFiles',[song]);
+    await choose('#openFiles',[replacement]);
     assert.match(await p.innerText('#localState'),/Session only/);
     await p.evaluate(()=>{
       const put=IDBObjectStore.prototype.put;
@@ -339,13 +439,12 @@ async function run(){
     await saved();
     assert.equal(await p.innerText('#song'),'Low Sun Choir');
     assert.equal(await p.innerText('#count'),'1');
-    // Open both tabs at the same committed revision. Start at zero so a
-    // metadata-driven resume seek in the second tab cannot advance it.
+    // A paused restore must not take the active tab’s revision.
     await p.waitForFunction(()=>{
       const audio=document.querySelector('audio');
       return audio.readyState>=1&&!audio.seeking;
     });
-    await action('seekto',{seekTime:0});
+    await action('seekto',{seekTime:5});
     await p.click('#queue');
     await press('Clear queue');
     await p.keyboard.press('Escape');
@@ -354,8 +453,17 @@ async function run(){
     await saved();
     const other=await ctx.newPage();
     other.setDefaultTimeout(8000);
+    await other.addInitScript(()=>{
+      document.addEventListener('seeked',()=>{window.restoredSeek=true;},true);
+    });
     await other.goto(html);
     await other.waitForSelector('#player');
+    await other.waitForFunction(()=>window.restoredSeek);
+    await other.waitForFunction(settled);
+    assert.ok(await other.evaluate(()=>{
+      const audio=document.querySelector('audio');
+      return audio.paused&&Math.abs(audio.currentTime-5)<0.5;
+    }));
     assert.equal(await other.innerText('#count'),'');
     await press('Queue Light Between Islands');
     await p.waitForFunction(settled);
@@ -393,7 +501,7 @@ async function run(){
       IDBFactory.prototype.open=()=>{throw new DOMException('Unavailable','SecurityError');};
     });
     await reload();
-    await choose('#openFiles',[song]);
+    await choose('#openFiles',[replacement]);
     await p.click('#manage');
     await press('Save on this device');
     await ready();

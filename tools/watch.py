@@ -31,6 +31,7 @@ def discover(fd, report, cutoff, prefix=()):
     t.check(len(prefix) < t.MAX_DEPTH)
     device = os.fstat(fd).st_dev
     tracks, extras, subfolders = [], [], []
+    pending = set()
     with os.scandir(fd) as entries:
         for entry in entries:
             name = entry.name
@@ -52,6 +53,8 @@ def discover(fd, report, cutoff, prefix=()):
             if ext not in t.AUDIO and ext not in {"lrc", "cue"} and name.lower() not in COVERS:
                 continue
             if info.st_mtime_ns > cutoff or not 0 < info.st_size <= t.MAX_FILE:
+                if ext in t.AUDIO:
+                    pending.add(name.rsplit(".", 1)[0].casefold())
                 report["deferred"] += 1
                 continue
             item = t.Item(prefix + (name,), t.signature(info))
@@ -61,7 +64,11 @@ def discover(fd, report, cutoff, prefix=()):
         stems = {item.parts[-1].rsplit(".", 1)[0].casefold() for item in tracks}
         for item in extras:
             name = item.parts[-1]
-            if t.extension(name) != "lrc" or name.rsplit(".", 1)[0].casefold() in stems:
+            stem = name.rsplit(".", 1)[0].casefold()
+            if pending and (t.extension(name) != "lrc" or stem in pending):
+                report["deferred"] += 1
+                continue
+            if t.extension(name) != "lrc" or stem in stems:
                 yield item
     del tracks, extras
     for name in subfolders:

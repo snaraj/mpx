@@ -67,10 +67,32 @@ async function exercise() {
     await p.locator('#info').click();
     await p.waitForSelector('dialog dd');
     await p.keyboard.press('Escape');
+    let unsupported=0;
+    const compatibility=async route=>{
+      const req=route.request().postDataJSON();
+      if(!['state','control'].includes(req.op))return route.fallback();
+      if(['seek','position'].includes(req.action))unsupported++;
+      const reply=await bridge.call(req);
+      if(reply.ok)reply.result.local_seek_only=true;
+      await route.fulfill({json:reply});
+    };
+    await p.route('**/api',compatibility);
     start=now();
     await p.locator('#play').click();
     await p.waitForFunction(()=>document.querySelector('audio').currentTime>0);
     metrics.toTimeProgression=now()-start;
+    await p.locator('#seek').evaluate(s=>{
+      s.value=100*2/document.querySelector('audio').duration;
+      s.dispatchEvent(new Event('input'));
+      s.dispatchEvent(new Event('change'));
+      document.activeElement.blur();
+    });
+    await p.waitForFunction(()=>document.querySelector('audio').currentTime>=1.8);
+    await p.keyboard.press('ArrowRight');
+    assert.ok(await p.evaluate(()=>document.querySelector('audio').currentTime>=6.7));
+    assert.equal(unsupported,0);
+    await p.unroute('**/api',compatibility);
+    console.log('Legacy local slider and arrow seeking passed');
     await p.evaluate(()=>{const a=document.getElementById('audio');a.currentTime=a.duration*0.7;});
     await p.waitForFunction(()=>{const a=document.getElementById('audio');return a.currentTime>a.duration*0.705&&!a.seeking&&a.readyState>=2;});
     const other=await browser.newContext({serviceWorkers:'block'});

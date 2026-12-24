@@ -314,7 +314,12 @@ function mediaTrack(t){
   }catch{/* Playback also works without system metadata. */}
   mediaState();
 }
-let resumeAt=0;
+// Restoring a paused player is read-only, including its asynchronous seek
+// and page lifecycle events. Queue edits still checkpoint independently.
+let resumeAt=0,passive=true;
+function checkpointPlayback(){
+  if(!passive)checkpoint();
+}
 function unload(){
   resumeAt=0;
   audio.pause();
@@ -327,6 +332,7 @@ function unload(){
   $('seek').value=0;
 }
 function play(){
+  passive=false;
   const url=mediaURL;
   audio.play().catch(error=>{
     if(url===mediaURL&&error.name!=='AbortError')
@@ -371,12 +377,13 @@ $('next').onclick=advance;
 function previous(){
   if(!current)return;
   const prior=order[order.indexOf(current)-1];
-  if(!prior||resumeAt>3||audio.currentTime>3){resumeAt=0;audio.currentTime=0;return;}
+  if(!prior||resumeAt>3||audio.currentTime>3){passive=false;resumeAt=0;audio.currentTime=0;return;}
   select(prior);start(prior,order);
 }
 $('prev').onclick=previous;
-function seek(seconds){
+function seek(seconds,restoring=false){
   if(!current||!Number.isFinite(audio.duration)||!Number.isFinite(seconds))return;
+  if(!restoring)passive=false;
   resumeAt=0;
   audio.currentTime=Math.max(0,Math.min(seconds,audio.duration));
 }
@@ -406,7 +413,7 @@ audio.ontimeupdate=()=>{
 audio.onloadedmetadata=()=>{
   if(!current||!Number.isFinite(audio.duration))return;
   current.duration=audio.duration;
-  if(resumeAt>0)seek(resumeAt<audio.duration?resumeAt:0);
+  if(resumeAt>0)seek(resumeAt<audio.duration?resumeAt:0,true);
   mediaState();
   $('duration').textContent=time(current.duration);
   for(const row of document.querySelectorAll('.track')){
@@ -414,8 +421,8 @@ audio.onloadedmetadata=()=>{
   }
   controls();
 };
-audio.onpause=audio.onplay=()=>{controls();mediaState();checkpoint();};
-audio.onseeked=()=>{mediaState();checkpoint();};
+audio.onpause=audio.onplay=()=>{controls();mediaState();checkpointPlayback();};
+audio.onseeked=()=>{mediaState();checkpointPlayback();};
 audio.onended=()=>{if(current&&audio.ended)advance();};
 audio.onerror=()=>{if(current)notify('Cannot play this file. Try another format or reopen your music.');};
 
@@ -556,7 +563,7 @@ async function openFiles(input){
   $('notice').hidden=true;
   try{
     const rows=await inspectAll(tracks,file=>inspect(file,images));
-    checkpoint();
+    checkpointPlayback();
     linked=false;
     install(rows);
   }catch{
@@ -687,8 +694,8 @@ function recover(state){
     return pending.state;
   discardPending();
 }
-window.addEventListener('pagehide',checkpoint);
-document.addEventListener('visibilitychange',()=>{if(document.hidden)checkpoint();});
+window.addEventListener('pagehide',checkpointPlayback);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)checkpointPlayback();});
 
 async function restore(){
   setBusy(true);

@@ -858,14 +858,24 @@ impl Index {
                         let token = token as usize;
                         changed[token % SEARCH.len()].is_none()
                             && self.vocabulary[token / SEARCH.len()].starts_with(word)
-                    }) || changed.iter().flatten().any(|values| {
+                    }) || changed.iter().enumerate().any(|(index, values)| {
+                        let Some(values) = values else { return false };
+                        let inherited_year =
+                            SEARCH[index] == "year" && edits.values(pos, "year").is_none();
                         values.iter().any(|v| {
+                            let label = if inherited_year {
+                                v.char_indices()
+                                    .nth(4)
+                                    .map_or(v.as_ref(), |(end, _)| &v[..end])
+                            } else {
+                                v.as_ref()
+                            };
                             if folded.len() >= 1024 {
                                 folded.clear();
                             }
                             folded
-                                .entry(v.as_ref())
-                                .or_insert_with(|| fold(v))
+                                .entry(label)
+                                .or_insert_with(|| fold(label))
                                 .split_whitespace()
                                 .any(|s| s.starts_with(word))
                         })

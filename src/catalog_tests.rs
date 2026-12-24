@@ -1565,6 +1565,7 @@ fn projection_distinguishes_inherited_and_explicit_credits_and_empty_overrides()
     edit_copy(&db, "artist", "set", &["First", "Second"]);
     edit_copy(&db, "genre", "remove", &["Blue"]);
     edit_copy(&db, "date", "set", &["2025-01-01"]);
+    assert!(items(&search(&db, "shared ensemble second 01")).is_empty());
     let result = search(&db, "shared ensemble second 2025");
     let row = &items(&result)[0];
     assert_eq!(text(row, "year"), "2025");

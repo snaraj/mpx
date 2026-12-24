@@ -645,7 +645,7 @@ audio.onloadedmetadata=()=>{
   paintPosition();
 };
 function sampleMs(){
-  if(gapless.active)return null;
+  if(gapless.active||state.local_seek_only)return null;
   if(!ownsSource()||!current.sha256||alignment||preparing||pendingEnd||
      audio.ended||audio.seeking||!audio.readyState||!Number.isFinite(audio.currentTime))return null;
   const ms=Math.round(audio.currentTime*1000);
@@ -688,7 +688,11 @@ function seekTo(seconds){
   const duration=trackDuration();
   if(!duration||!Number.isFinite(seconds)||(!isLocal&&!loadedTurn()))return;
   seconds=Math.max(0,Math.min(duration,seconds));
-  if(isLocal){audio.currentTime=seconds;return;}
+  if(isLocal||state.local_seek_only){
+    if(isLocal||ownsSource())audio.currentTime=seconds;
+    else notify('Seek on the playing device with this server.');
+    return;
+  }
   // Coalesce slider and held-key events without replaying a gesture on a
   // newer queue occurrence. The owner also waits for an accepted seek.
   const ms=Math.min(0xffffffff,Math.round(seconds*1000));

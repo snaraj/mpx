@@ -63,6 +63,20 @@ class WatchTests(unittest.TestCase):
         self.assertEqual((result["skipped"],result["copied"]), (1, 2))
         self.assertEqual(self.cycle()["unchanged"], 3)
 
+    def test_pending_recording_holds_folder_sidecars_until_verified(self):
+        fixture(self.music / "stable.flac", b"fLaCstable")
+        pending = fixture(self.music / "new.flac", b"fLaCnew", age=0)
+        fixture(self.dest / "new.flac", b"fLaCold")
+        fixture(self.music / "cover.jpg", bytes.fromhex("ffd8ff") + b"fixture")
+        fixture(self.music / "disc.cue")
+        first = self.cycle()
+        self.assertEqual((first["copied"], first["deferred"]), (1, 3))
+        fixture(pending, b"fLaCnew")
+        second = self.cycle()
+        self.assertEqual((second["conflicts"], second["deferred"]), (1, 2))
+        self.assertFalse((self.dest / "disc.cue").exists())
+        self.assertFalse((self.dest / "cover.jpg").exists())
+
     def test_resume_after_lost_publication(self):
         fixture(self.music / "1.mp3")
         self.publish.side_effect = RuntimeError()

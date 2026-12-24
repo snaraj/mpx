@@ -416,7 +416,19 @@ class ServerTests(TestCase):
         self.assertFalse(stopped['playing'])
         self.assertEqual(stopped['queue'], [])
         self.assertEqual(stopped['occurrence'], 1)
-        self.assertEqual(service.state(self.channel), stopped)
+        self.assertEqual(self.call('state'), stopped)
+
+    def test_local_seek_only_is_advertised_on_state_and_control_without_storage(self):
+        initial = self.call('state')
+        self.assertIs(initial['local_seek_only'], True)
+        self.assertEqual(initial, dict(service.state(self.channel), local_seek_only=True))
+        with mock.patch.object(service.time, 'time', return_value=10):
+            started = self.command('select', track=self.a['id'])
+        self.assertIs(started['local_seek_only'], True)
+        with mock.patch.object(service.time, 'time', return_value=10 + service.HEARTBEAT_SECONDS):
+            self.assertEqual(self.call('state', client='speaker'), started)
+        stored, = self.channel.execute('SELECT state FROM transport WHERE slot=1').fetchone()
+        self.assertNotIn('local_seek_only', json.loads(stored))
 
     def test_repeated_occurrences_are_independent_of_command_revisions(self):
         initial = service.handle(self.db, self.channel, dict(op='state'))

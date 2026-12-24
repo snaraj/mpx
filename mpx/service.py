@@ -300,10 +300,11 @@ def handle(db, channel, req):
     if op == 'read':
         data, size, mime, digest = catalog.chunk(db,req['track'],req['offset'],req['count'],req['sha256'])
         return dict(data=b64encode(data).decode(),size=size,mime=mime,sha256=digest)
+    # Seeking is a backend capability, never part of the stored room.
     if op == 'state':
-        return state(channel,req.get('client'))
+        return dict(state(channel, req.get('client')), local_seek_only=True)
     if op == 'control':
-        return control(db,channel,req)
+        return dict(control(db, channel, req), local_seek_only=True)
     raise ValueError
 
 

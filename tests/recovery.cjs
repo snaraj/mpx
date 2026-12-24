@@ -85,7 +85,8 @@ async function partitionedHandoff(p,q,bridge){
   });
   await p.evaluate(()=>{document.querySelector('audio').playbackRate=0.25;});
   const attempts=await p.evaluate(()=>window.playAttempts);
-  let release,failed=false,held=false;
+  let release,done,failed=false,held=false;
+  const delivered=new Promise(resolve=>{done=resolve;});
   const gate=new Promise(resolve=>{release=resolve;});
   const partition=async route=>{
     const req=route.request().postDataJSON();
@@ -94,7 +95,7 @@ async function partitionedHandoff(p,q,bridge){
     held=true;
     const reply=await bridge.call(req);
     await gate; // Deliver this old confirmation only after the other player starts.
-    await route.fulfill({json:reply});
+    try{await route.fulfill({json:reply});}finally{done();}
   };
   await p.route(api,partition);
   try{
@@ -113,6 +114,7 @@ async function partitionedHandoff(p,q,bridge){
     await q.waitForFunction(audioPlaying);
   }finally{
     release();
+    if(held)await delivered;
     await p.unroute(api,partition);
     await p.evaluate(()=>{document.querySelector('audio').playbackRate=1;});
   }
@@ -234,7 +236,8 @@ async function transportRecovery(p,q,bridge,second){
   assert.equal(returned.playing,false);
   await observed(p,returned.rev);
   assert.equal(await p.evaluate(()=>window.playAttempts),attempts,'paused takeover tried to play');
-  await command(p,'play','#toggle');
+  const playingAgain=await command(p,'play','#toggle');
+  await observed(q,playingAgain.rev);
   await p.waitForFunction(ms=>{
     const a=document.querySelector('audio');
     return !a.paused&&!a.seeking&&a.currentTime>=ms/1000-0.1;
