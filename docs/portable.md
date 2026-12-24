@@ -1,4 +1,10 @@
-# MPX Portable
+# Portable options
+
+For the single-file version run `make portable` and open `.local/MPX Portable.html` in a modern browser. Select local files for the current session. No installation or internet connection is needed for playback. Browser codec support varies. For a persistent Rust index and the full organizer use [native setup](../README.md).
+
+## Legacy desktop compatibility launcher
+
+The older launcher below still uses the reference engine, Python and a Chromium harness. It has a separate catalog and profile.
 
 Keep MPX in one writable application folder on a trusted local drive. Your
 music stays in its own folder. Double-click **MPX.command** on macOS or

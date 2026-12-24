@@ -37,7 +37,11 @@ def git(*args):
 
 
 def read_pin(raw):
-    pin = json.loads(raw)
+    def unique(pairs):
+        require(len(pairs) == len(dict(pairs)), 'Duplicate deployment pin field')
+        return dict(pairs)
+
+    pin = json.loads(raw, object_pairs_hook=unique)
     require(isinstance(pin, dict) and set(pin) == {'source', 'image', 'manifest', 'archive'}, 'Missing deployment pin')
     for key, pattern in [('source', '[a-f0-9]{40}'), ('image', 'localhost/mpx@sha256:[a-f0-9]{64}'),
                          ('manifest', '[a-f0-9]{64}'), ('archive', '[a-f0-9]{64}')]:
@@ -72,8 +76,14 @@ def render(pin):
         meta = item['metadata']
         require(item['apiVersion'] == KINDS[item['kind']] and meta['name'] == NAME
                 and meta['namespace'] == 'mpx' and meta['labels'] == LABELS, 'Unexpected target')
-    require(items[1]['spec']['template']['spec']['containers'][0]['image'] == pin['image'],
-            'Unexpected deployment image')
+    container, = items[1]['spec']['template']['spec']['containers']
+    require(container['image'] == pin['image'] and container['imagePullPolicy'] == 'Never'
+            and container['name'] == 'mpx' and container['workingDir'] == '/app'
+            and container['command'] == ['/app/mpx'] and 'args' not in container
+            and container['env'] == [dict(name='TMPDIR', value='/tmp'), dict(name='HOME', value='/tmp')]
+            and container['readinessProbe'] == dict(
+                exec=dict(command=['/app/mpx', 'health']), periodSeconds=15,
+                timeoutSeconds=5, failureThreshold=3), 'Unexpected deployment runtime')
     return items
 
 
@@ -242,15 +252,18 @@ def reconcile(items, request, apply):
 def promote(transport, pin):
     # Only lowercase hex inputs validated above reach the remote shell.
     source = pin['source']
-    checksum = hashlib.sha256(execute('git', 'archive', '--format=tar', source)).hexdigest()
+    checksum = hashlib.sha256(execute('git', '--no-replace-objects', 'archive', '--format=tar', source)).hexdigest()
     command = """
 set -eu
 cd "$HOME/.local/share/mpx/builds"
 for stage in "$1".????????; do
   test -d "$stage" && test ! -L "$stage" || continue
   (
-    cd "$stage"
+    cd "$stage" &&
+    test -f source.tar && test ! -L source.tar &&
     test -f image.tar && test ! -L image.tar &&
+    test -f smoke.ok && test ! -L smoke.ok &&
+    printf '%s\\n' "$1" "$2" "$3" "$4" | cmp -s - smoke.ok &&
     echo "$2  source.tar" | sha256sum --check --status &&
     echo "$3  image.tar" | sha256sum --check --status
   ) || continue
@@ -276,6 +289,19 @@ exit 1
     execute(transport, 'run', f"/bin/sh -s -- {source} {checksum} {pin['archive']} {pin['image']}",
             data=command.encode(), timeout=150)
     print('Pinned ARM64 image verified in the node image store', flush=True)
+
+
+def verify_resident(transport):
+    target = ' deployment/'+NAME+' -c mpx -- /app/mpx '
+    execute(transport, 'run', 'kubectl -n mpx exec'+target+'health', timeout=15)
+    # Exercise the operator's stdio path with a guaranteed empty page.
+    reply = execute(transport, 'run', 'kubectl -n mpx exec -i'+target+'proxy',
+                    data=b'{"op":"search","after":9223372036854775807,"limit":1}\n', timeout=15)
+    require(len(reply) <= 256 and reply.endswith(b'\n') and reply.count(b'\n') == 1,
+            'Invalid proxy response')
+    page = json.loads(reply)
+    require(isinstance(page, dict) and page.get('ok') is True and
+            page == {'ok': True, 'result': {'items': [], 'next': None}}, 'Invalid proxy response')
 
 
 def run():
@@ -305,9 +331,8 @@ def run():
             execute(transport, 'run', 'kubectl -n mpx rollout status deployment/'+NAME+' --timeout=180s',
                     timeout=200)
             verify_running(request, items)
-            execute(transport, 'run', 'kubectl -n mpx exec deployment/'+NAME+
-                    ' -c mpx -- /usr/bin/python3 -m mpx.runtime health')
-            print('Running server passed health check', flush=True)
+            verify_resident(transport)
+            print('Running server passed health and proxy checks', flush=True)
         if not args.watch:
             break
         time.sleep(120)

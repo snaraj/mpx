@@ -1,129 +1,145 @@
-"""Build a local-only OCI archive offline from distro Python and a reviewed app tree.
-
-Only Debian-family Python 3.12 hosts are supported. Run as a non-root builder.
-No image download, daemon, host configuration, media or developer environment.
-"""
+"""Build the local ARM64 OCI archive offline from a reviewed MPX source tree."""
 import argparse
 import hashlib
 from io import BytesIO
+import importlib.util
 import json
 import os
 from pathlib import Path
 import platform
 import re
+import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-CODE = ('__init__', '__main__', 'catalog', 'probe', 'runtime', 'service', 'sleeves')
-EXTENSIONS = set("""_bisect _blake2 _bz2 _csv _datetime _decimal _hashlib _heapq _json
-_lzma _md5 _multibytecodec _opcode _pickle _posixsubprocess _random _sha1 _sha2
-_sha3 _socket _sqlite3 _ssl _statistics _struct _typing array binascii fcntl
-grp math mmap select unicodedata zlib""".split())
-TYPES = 'application/vnd.oci.image.'
+TYPES = "application/vnd.oci.image."
+
+# In isolated Python mode the script directory is not on sys.path. Share the
+# host and input safety checks. The verifier never imports the builder.
+spec = importlib.util.spec_from_file_location("mpx_checks", ROOT / "packaging/verify.py")
+checks = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(checks)
 
 
 def digest(data):
-    return 'sha256:'+hashlib.sha256(data).hexdigest()
+    return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
 def encoded(value):
-    return json.dumps(value,sort_keys=True,separators=(',',':')).encode()
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
 
 
 def insert(archive, name, data, mode=0o444):
-    item = tarfile.TarInfo(name.lstrip('/'))
+    item = tarfile.TarInfo(name)
     item.mode = mode
     item.size = len(data)
-    archive.addfile(item,BytesIO(data))
+    archive.addfile(item, BytesIO(data))
 
 
-def components():
-    packages = ['libpython3.12-minimal','libpython3.12-stdlib','python3.12-minimal']
-    entries = subprocess.check_output(['/usr/bin/dpkg-query','-L',*packages],text=True)
-    binary = Path('/usr/bin/python3.12')
-    files = {'usr/bin/python3':binary}
-    executables = [binary]
-    for line in entries.splitlines():
-        src = Path(line)
-        if not src.is_relative_to('/usr/lib/python3.12') or src.is_symlink() or not src.is_file():
-            continue
-        if src.suffix == '.so' and src.name.split('.')[0] in EXTENSIONS:
-            executables.append(src)
-        elif src.suffix != '.py' or src.name in ('sitecustomize.py','usercustomize.py'):
-            continue
-        files[line.lstrip('/')] = src
-    for exe in executables:
-        output = subprocess.check_output(['/usr/bin/ldd',exe],text=True,env={'PATH':'/usr/bin:/bin','LC_ALL':'C'})
-        if 'not found' in output:
-            raise ValueError('Missing runtime library')
-        for match in re.finditer(r'(?:=>\s+|^\s*)(/[^\s]+)\s+\(',output,re.M):
-            path = Path(match[1])
-            if not path.resolve(strict=True).is_relative_to('/usr/lib'):
-                raise ValueError('Unexpected dependency outside distribution libraries')
-            files[str(path).lstrip('/')] = path.resolve()
-    for package in packages:
-        copyright_file = Path('/usr/share/doc')/package/'copyright'
-        if copyright_file.is_file():
-            files[str(copyright_file).lstrip('/')] = copyright_file.resolve()
+def sources():
+    files = {}
+    remaining = 32 << 20
+    pending = [ROOT / "src", ROOT / "web"]
+    count = 0
+    while pending:
+        directory = pending.pop()
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            raise ValueError
+        for path in directory.iterdir():
+            name = path.relative_to(ROOT).as_posix()
+            count += 1
+            if count > 2048 or len(name) > 240:
+                raise ValueError
+            if stat.S_ISDIR(path.lstat().st_mode):
+                if not re.fullmatch(r"[A-Za-z0-9_-]+", path.name):
+                    raise ValueError
+                pending.append(path)
+                continue
+            checks.input_name(name)
+            files[name] = checks.read_archive(path, min(remaining, 8 << 20), allow_empty=True)
+            remaining -= len(files[name])
+    checks.check_sources(files)
     return files
 
 
-def layer():
-    output=BytesIO()
-    with tarfile.open(fileobj=output,mode='w',format=tarfile.GNU_FORMAT) as tar:
-        for folder in ('tmp','var/lib/mpx','app','etc'):
-            d=tarfile.TarInfo(folder)
-            d.type=tarfile.DIRTYPE
-            d.mode=0o755
-            tar.addfile(d)
-        for name, path in sorted(components().items()):
-            insert(tar,name,path.read_bytes(),0o555 if os.access(path,os.X_OK) else 0o444)
-        for name in [*(f'mpx/{module}.py' for module in CODE),'tools/transfer.py']:
-            path=ROOT/name
-            if path.resolve(strict=True)!=path or path.stat().st_nlink!=1:
-                raise ValueError('Source link refused')
-            insert(tar,'app/'+name,path.read_bytes())
-        insert(tar,'etc/passwd',b'mpx:x:65532:65532:MPX:/tmp:/sbin/nologin\n')
-        insert(tar,'etc/group',b'mpx:x:65532:\n')
+def compile_binary(files):
+    with tempfile.TemporaryDirectory(prefix="mpx-build-") as tmp:
+        work = Path(tmp).resolve()
+        for name, data in files.items():
+            dest = work / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+        env = checks.environment(work)
+        compiler, _ = checks.host_compiler(work, env)
+        subprocess.run([
+            compiler, "--edition=2021", "--crate-type=bin", "-C", "opt-level=3", "-C", "strip=symbols",
+            "-C", "panic=abort", "-C", "target-feature=+crt-static", "-C", "codegen-units=1",
+            "-C", "link-arg=-fuse-ld=bfd", "-C", "link-arg=-Wl,--build-id=none", "--crate-name=mpx",
+            "--remap-path-prefix=" + str(work) + "=/build",
+            "--emit=link=mpx,dep-info=mpx.d", "-C", "link-arg=-Wl,-Map=mpx.map", "src/main.rs",
+        ], cwd=work, env=env, check=True, timeout=600, stdin=subprocess.DEVNULL,
+           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        checks.check_dependencies(work, files)
+        binary = checks.read_archive(work / "mpx", 32 << 20)
+        checks.static_elf(binary)
+        return binary
+
+
+def layer(binary):
+    output = BytesIO()
+    with tarfile.open(fileobj=output, mode="w", format=tarfile.GNU_FORMAT) as tar:
+        for folder in ("tmp", "var/lib/mpx", "app", "etc"):
+            directory = tarfile.TarInfo(folder)
+            directory.type = tarfile.DIRTYPE
+            directory.mode = 0o755
+            tar.addfile(directory)
+        insert(tar, "app/mpx", binary, 0o555)
     return output.getvalue()
 
 
-def descriptor(media,data):
-    return dict(mediaType=TYPES+media,digest=digest(data),size=len(data))
+def descriptor(media, data):
+    return dict(mediaType=TYPES + media, digest=digest(data), size=len(data))
 
 
-def build(out,revision):
-    if sys.version_info[:2] != (3,12) or os.getuid()==0 or platform.system()!='Linux':
-        raise SystemExit('Use a non-root Python 3.12 Linux builder')
-    if not re.fullmatch('[0-9a-f]{40}',revision):
-        raise SystemExit('A full source commit is required')
-    arch={'x86_64':'amd64','aarch64':'arm64'}[platform.machine()]
-    data=layer()
-    settings=dict(User='65532:65532',WorkingDir='/app',
-                  Env=['PATH=/usr/bin','HOME=/tmp','PYTHONDONTWRITEBYTECODE=1','PYTHONUNBUFFERED=1'],
-                  Entrypoint=['/usr/bin/python3','-m','mpx.runtime'],
-                  Labels={'org.opencontainers.image.revision':revision})
-    config=encoded(dict(architecture=arch,os='linux',config=settings,rootfs=dict(type='layers',diff_ids=[digest(data)])))
-    manifest=encoded(dict(schemaVersion=2,mediaType=TYPES+'manifest.v1+json',
-                          config=descriptor('config.v1+json',config),layers=[descriptor('layer.v1.tar',data)]))
-    item=descriptor('manifest.v1+json',manifest)
-    item['platform']=dict(architecture=arch,os='linux')
-    item['annotations']={'org.opencontainers.image.ref.name':revision,
-                         'io.containerd.image.name':'localhost/mpx:'+revision}
-    with tarfile.open(out,mode='x',format=tarfile.GNU_FORMAT) as tar:
-        insert(tar,'oci-layout',encoded({'imageLayoutVersion':'1.0.0'}))
-        insert(tar,'index.json',encoded(dict(schemaVersion=2,manifests=[item])))
-        for blob in [manifest,config,data]:
-            insert(tar,'blobs/'+digest(blob).replace(':','/'),blob)
-    print('localhost/mpx@'+digest(manifest))
+def build(out, revision):
+    if (os.getuid() == 0 or os.geteuid() == 0 or platform.system() != "Linux"
+            or platform.machine() != "aarch64" or not re.fullmatch("[0-9a-f]{40}", revision)):
+        raise ValueError
+    files = sources()
+    inputs = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+    data = layer(compile_binary(files))
+    settings = dict(User="65532:65532", WorkingDir="/app",
+                    Env=["PATH=/app", "HOME=/tmp", "TMPDIR=/tmp"],
+                    Entrypoint=["/app/mpx"],
+                    Labels={"org.opencontainers.image.revision": revision,
+                            "io.mpx.inputs": digest(encoded(inputs))})
+    config = encoded(dict(architecture="arm64", os="linux", config=settings,
+                          rootfs=dict(type="layers", diff_ids=[digest(data)])))
+    manifest = encoded(dict(schemaVersion=2, mediaType=TYPES + "manifest.v1+json",
+                            config=descriptor("config.v1+json", config),
+                            layers=[descriptor("layer.v1.tar", data)]))
+    item = descriptor("manifest.v1+json", manifest)
+    item["platform"] = dict(architecture="arm64", os="linux")
+    item["annotations"] = {"org.opencontainers.image.ref.name": revision,
+                           "io.containerd.image.name": "localhost/mpx:" + revision}
+    with tarfile.open(out, mode="x", format=tarfile.GNU_FORMAT) as tar:
+        insert(tar, "oci-layout", encoded({"imageLayoutVersion": "1.0.0"}))
+        insert(tar, "index.json", encoded(dict(schemaVersion=2, manifests=[item])))
+        for blob in (manifest, config, data):
+            insert(tar, "blobs/" + digest(blob).replace(":", "/"), blob)
+    print("localhost/mpx@" + digest(manifest))
 
 
-if __name__=='__main__':
-    parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('archive',type=Path)
-    parser.add_argument('revision')
-    args=parser.parse_args()
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", type=Path)
+    parser.add_argument("revision")
+    args = parser.parse_args()
     os.umask(0o077)
-    build(args.archive,args.revision)
+    try:
+        build(args.archive, args.revision)
+    except Exception:
+        sys.exit("MPX image build failed")

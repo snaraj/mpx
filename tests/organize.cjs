@@ -1,0 +1,222 @@
+// Run with a single disposable local serve command, as in collection.cjs.
+// All browser traffic is routed to the in-process bridge. The one write
+// target is a unique test field in the fixture's MPX overlay.
+const assert = require('node:assert/strict');
+const {randomUUID} = require('node:crypto');
+const {chromium} = require('playwright');
+const {Bridge,attach,childEnv,origin,folderOrigin} = require('../tools/client.cjs');
+
+async function run() {
+  const command = process.argv.slice(2);
+  assert(command.length, 'A disposable fixture command is required');
+  const bridge = new Bridge(command);
+  const send = bridge.call.bind(bridge);
+  const field = 'fixture_'+randomUUID().replaceAll('-','');
+  const base = {op:'organize',field,filters:[],limit:40};
+  const values = ['<b>Test</b>','Second'];
+  const calls = [], writes = [], errors = [];
+  let browser, restore = false, race = true;
+  async function read(req=base) {
+    const response = await send(req);
+    assert(response.ok);
+    return response.result;
+  }
+  try {
+    const initial = await read();
+    assert(initial.total >= 2);
+    assert(initial.values.every(v=>v.value === ''));
+    const artist = (await read({...base,field:'artist'})).values.find(v=>v.value);
+    assert(artist);
+    const first = (await read({...base,field:'artist'})).ids[0];
+    const firstItem = (await read({op:'search',limit:200})).items.find(t=>t.id===first);
+    assert(firstItem);
+    // Force a real cursor boundary on the small fixture. Membership and
+    // revisions still come from the backend for every query and preview.
+    bridge.call = async req => {
+      if (req.op !== 'organize') return send(req);
+      calls.push(req);
+      if (req.edit) {
+        writes.push(req);
+        if (req.edit.field !== field || req.edit.mode !== 'add' ||
+            req.edit.total !== initial.total || req.filters.length || req.query ||
+            JSON.stringify(req.edit.values) !== JSON.stringify(values))
+          return {ok:false,error:'invalid'};
+        if (race) {
+          race = false;
+          // Cause the backend to reject a stale preview. Never auto-retry it.
+          const revision = (req.edit.revision[0]==='0'?'1':'0')+req.edit.revision.slice(1);
+          return send({...req,edit:{...req.edit,revision}});
+        }
+        restore = true;
+      }
+      return send({...req,limit:1});
+    };
+    browser = await chromium.launch({headless:true,chromiumSandbox:true,env:childEnv(),
+      args:['--host-resolver-rules=MAP * ~NOTFOUND']});
+    const context = await browser.newContext({viewport:{width:1280,height:848},serviceWorkers:'block'});
+    await attach(context,bridge,bridge);
+    const p = await context.newPage();
+    p.setDefaultTimeout(10000);
+    p.on('pageerror',()=>errors.push('Page error'));
+    const root = p.locator('#panel[open] .organize');
+    const action = name => root.locator('[data-action="'+name+'"]').first();
+    const click = name => action(name).click();
+    const total = async n => {
+      await p.waitForFunction(expected=>{
+        const folio = document.querySelector('#panel[open] .organize');
+        return folio && !folio.querySelector('[aria-busy=true]') &&
+          folio.querySelector('.org-total').textContent === expected.toLocaleString()+(expected===1?' track':' tracks');
+      },n);
+    };
+    const open = async () => {
+      await p.waitForSelector('#collection[aria-busy=false] .tile');
+      await p.click('#organize');
+      await total(initial.total);
+    };
+    const visible = async locator => locator.waitFor({state:'visible'});
+    await p.goto(origin);
+    await open();
+    assert.equal(await root.locator('.org-facet').count(),3);
+    assert.equal(await root.locator('.org-track').count(),1);
+    await click('next');
+    await visible(root.getByText('2–2',{exact:true}));
+    await click('prev');
+    await visible(root.getByText('1–1',{exact:true}));
+    await click('jump');
+    await p.waitForSelector('#panel',{state:'hidden'});
+    assert.equal(await p.locator('#album').textContent(),firstItem.album);
+    assert(await p.locator('audio').evaluate(a=>a.paused));
+
+    await open();
+    const facets = root.locator('.org-facet');
+    const artistFacet = facets.nth(1);
+    await artistFacet.getByRole('searchbox').fill(artist.value);
+    await total(initial.total);
+    assert(calls.some(r=>r.field==='artist' && r.find===artist.value));
+    const start = calls.length;
+    await artistFacet.locator('[data-action=value]').filter({has:p.getByText(artist.value,{exact:true})}).first().click();
+    await total(artist.count);
+    const narrowed = calls.slice(start);
+    assert(narrowed.some(r=>r.field==='artist' && !r.filters.length));
+    assert(narrowed.some(r=>r.field==='album' && r.filters[0]?.field==='artist' &&
+      r.filters[0].value===artist.value && r.filters[0].op==='is'));
+    await click('change-filter');
+    await root.getByLabel('Match condition').selectOption('has');
+    await click('apply-filter');
+    await visible(root.getByText('contains',{exact:true}));
+    await click('remove-filter');
+    await total(initial.total);
+    await root.getByLabel('Facet 1 field').selectOption('subgenre');
+    await total(initial.total);
+    await facets.first().locator('[data-action=sort]').click();
+    assert.equal(await facets.first().locator('[data-action=sort]').textContent(),'Count');
+    await root.getByLabel('Facet 1 field').selectOption('');
+    await root.getByLabel('Custom facet').fill(field);
+    await click('use-field');
+    await total(initial.total);
+    await facets.first().locator('[data-action=missing]').click();
+    await total(initial.total);
+    assert(calls.some(r=>r.filters.some(f=>f.field===field && f.op==='missing')));
+    await click('save-view');
+    await root.getByLabel('View name').fill('Needs tags');
+    await click('store-view');
+    await visible(root.getByText('Live view saved on this device.'));
+    await p.reload();
+    await open();
+    await root.getByLabel('Saved views').selectOption({label:'Needs tags'});
+    await total(initial.total);
+    assert.equal(await root.getByLabel('Facet 1 field').inputValue(),field);
+    assert.equal(await root.locator('[data-action=change-filter]').count(),1);
+    // A second source must never inherit the first source's saved criteria.
+    const other = await context.newPage();
+    await other.goto(folderOrigin);
+    await other.waitForSelector('#collection[aria-busy=false] .tile');
+    await other.click('#organize');
+    assert.equal(await other.getByLabel('Saved views').locator('option').count(),1);
+    await other.close();
+    await click('clear');
+    await total(initial.total);
+    await click('filter');
+    await root.getByLabel('Filter field').fill('duration');
+    await root.getByLabel('Match condition').selectOption('greater');
+    await root.getByLabel('Filter value').fill('-1');
+    await click('apply-filter');
+    await total(initial.total);
+    assert(calls.some(r=>r.filters.some(f=>f.field==='duration' && f.op==='greater' && f.value==='-1')));
+    await click('clear');
+    await total(initial.total);
+
+    const review = async () => {
+      await click('edit');
+      await visible(root.getByText('MPX only',{exact:true}));
+      await root.getByLabel('Edit field').fill(field);
+      const value = root.getByLabel('New value');
+      await value.fill(values[0]);
+      await value.press('Enter');
+      await value.fill(values[1]);
+      const before = calls.length;
+      await click('preview');
+      await visible(action('confirm'));
+      assert.equal(await root.locator('.org-review-values b').count(),0);
+      assert.deepEqual(await root.locator('.org-review-values li').allTextContents(),values);
+      const preview = calls.slice(before).find(r=>!r.edit);
+      assert(preview && !preview.after && !preview.find);
+      return preview;
+    };
+    await review();
+    await click('revise');
+    await click('cancel-edit');
+    await total(initial.total);
+    assert.equal(writes.length,0);
+    const preview = await review();
+    await click('confirm');
+    await visible(root.getByText('The matches changed.',{exact:false}));
+    await total(initial.total);
+    assert.equal(writes.length,1);
+    const {edit,...selection} = writes[0];
+    assert.deepEqual(selection,preview);
+    assert.deepEqual(edit,{field,values,mode:'add',revision:initial.revision,total:initial.total});
+    assert((await read()).values.every(v=>!v.value));
+    await review();
+    await click('confirm');
+    await visible(root.getByText('Original files are unchanged.',{exact:false}));
+    await total(initial.total);
+    assert.equal(writes.length,2);
+    const changed = await read();
+    for (const value of values) assert(changed.values.some(v=>v.value===value && v.count===initial.total));
+    await root.getByLabel('Saved views').selectOption({label:'Needs tags'});
+    await total(0);
+    assert(await action('edit').isDisabled());
+    assert.equal(await facets.first().locator('b').count(),0);
+    await click('delete-view');
+    await click('confirm-delete');
+    assert.equal(await root.getByLabel('Saved views').locator('option').count(),1);
+    await click('clear');
+    await total(initial.total);
+    await p.setViewportSize({width:375,height:780});
+    await visible(root.locator('.org-tabs'));
+    await root.locator('.org-tabs button').last().click();
+    assert(await facets.last().isVisible());
+    assert.equal(await root.locator('.org-facet .org-options:visible').count(),1);
+    assert(await p.locator('#panel').evaluate(d=>d.scrollWidth<=d.clientWidth+1));
+    await review();
+    // The current library can disappear while the preview is open.
+    await p.locator('#saved').evaluate(b=>b.setAttribute('aria-pressed','true'));
+    await click('confirm');
+    await visible(root.getByText('Open Organize from the connected collection.'));
+    assert.equal(writes.length,2);
+    assert.deepEqual(errors,[]);
+  } finally {
+    try {
+      await browser?.close();
+      if (restore) {
+        const snapshot = await read();
+        await read({...base,edit:{field,mode:'reset',values:[],revision:snapshot.revision,total:snapshot.total}});
+        assert((await read()).values.every(v=>v.value===''));
+      }
+    } finally {bridge.close();}
+  }
+  console.log('Organize facets, paging, live views, scope and confirmed edits passed');
+}
+
+run().catch(()=>{console.error('Organize checks failed');process.exitCode=1;});

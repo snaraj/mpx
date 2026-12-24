@@ -1,0 +1,120 @@
+//! MPX. One local application, no package downloads and no network listeners.
+mod catalog;
+#[cfg(test)]
+mod catalog_tests;
+mod codec;
+#[cfg(target_os = "macos")]
+mod desktop;
+mod extra;
+mod flac;
+mod json;
+#[cfg(target_os = "macos")]
+mod mac;
+mod organize;
+mod probe;
+mod room;
+mod runtime;
+#[cfg(test)]
+mod scale_tests;
+mod storage;
+use catalog::{scan, Engine};
+#[cfg(target_os = "macos")]
+use desktop::{desktop_request, desktop_rescan};
+use json::{object, Value as V};
+use std::path::{Path, PathBuf};
+type Result<T> = std::result::Result<T, &'static str>;
+
+fn reply(engine: &Engine, line: &[u8]) -> String {
+    let result = std::str::from_utf8(line)
+        .map_err(|_| "invalid")
+        .and_then(json::parse)
+        .and_then(|r| engine.request(&r));
+    match result {
+        Ok(v) => object([("ok", true.into()), ("result", v)]).stringify(),
+        Err(e) => object([("ok", false.into()), ("error", V::from(e))]).stringify(),
+    }
+}
+fn execute() -> Result<()> {
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|x| x.into_string().map_err(|_| "invalid"))
+        .collect::<Result<Vec<_>>>()?;
+    let action = args
+        .first()
+        .map(String::as_str)
+        .unwrap_or(if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "start"
+        });
+    // emptyDir is owned by the kubelet. Give each disposable release
+    // a private child, keeping retained PVC validation identical to index.
+    let state = match std::env::var_os("MPX_DISPOSABLE") {
+        None => Path::new("/var/lib/mpx"),
+        Some(v) if v == "1" => {
+            let dir = Path::new("/var/lib/mpx/disposable");
+            if action == "start" {
+                storage::subdir(dir)?;
+            }
+            dir
+        }
+        Some(_) => return Err("invalid"),
+    };
+    match action {
+        "decode-flac" if args.len() == 1 => {
+            use std::io::{BufReader, BufWriter, Write};
+            let mut out = BufWriter::with_capacity(65536, std::io::stdout().lock());
+            let frames = flac::decode(
+                BufReader::with_capacity(65536, std::io::stdin().lock()),
+                &mut out,
+            )?;
+            out.flush().map_err(|_| storage::IO)?;
+            eprintln!("{{\"event\":\"decoded\",\"frames\":{frames}}}");
+            Ok(())
+        }
+        "-V" | "--version" => {
+            println!("MPX 0.0.1");
+            Ok(())
+        }
+        "-h" | "--help" => {
+            println!("MPX 0.0.1\n  decode-flac      stdin FLAC to stdout integer PCM\n  index MEDIA DIRECTORY [--defer-hash]\n  serve DIRECTORY\n  open [DIRECTORY]     macOS\n  start | check | health | scan | proxy     Linux container");
+            Ok(())
+        }
+        "index" if args.len() == 3 || args.len() == 4 && args[3] == "--defer-hash" => {
+            let source = Path::new(&args[1]).canonicalize().map_err(|_| "missing")?;
+            let path = PathBuf::from(&args[2]);
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .canonicalize()
+                .map_err(|_| "missing")?;
+            if parent.starts_with(&source) || source.parent().is_none() {
+                return Err("invalid");
+            }
+            let dir = parent.join(path.file_name().ok_or("invalid")?);
+            storage::state_dir(&dir)?;
+            scan(&dir, &source, args.len() == 4)?;
+            Ok(())
+        }
+        "serve" if args.len() == 2 => runtime::run(
+            "serve",
+            &Path::new(&args[1]).canonicalize().map_err(|_| "missing")?,
+        ),
+        #[cfg(target_os = "macos")]
+        "open" if args.len() <= 2 => desktop::open(args.get(1).map(PathBuf::from)),
+        "start" | "proxy" | "serve" | "scan" | "health" | "check" if args.len() <= 1 => {
+            runtime::run(action, state)
+        }
+        _ => Err("invalid"),
+    }
+}
+fn main() {
+    std::panic::set_hook(Box::new(|_| {
+        eprintln!("{{\"event\":\"error\",\"stage\":\"internal\"}}")
+    }));
+    if let Err(e) = execute() {
+        eprintln!("{{\"event\":\"error\",\"error\":\"{e}\"}}");
+        std::process::exit(1);
+    }
+}

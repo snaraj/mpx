@@ -186,6 +186,22 @@ async function exercise() {
     await p.locator('#connection').click();
     await p.waitForFunction(()=>document.querySelector('#tracks').textContent.includes('Light Between Islands'));
     assert.ok(!(await p.locator('#tracks').innerText()).includes('Changed offline'));
+    // A stale tab can retry the very same download after another tab edited
+    // it. IndexedDB must abort the entire transaction, including cover writes.
+    assert.deepEqual(await p.evaluate(async()=>{
+      const loc=await import('/local.js');
+      const [entry]=await loc.savedItems();
+      const bytes=async()=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',
+        await (await loc.localAudio(entry.id)).arrayBuffer()))).join(',');
+      const before=await bytes();
+      let rejected=false;
+      try {
+        await loc.save({...entry,id:entry.sourceId,title:entry.originalTitle},()=>{});
+      } catch(e) { rejected=e.name==='ConstraintError'; }
+      const copies=await loc.savedItems();
+      return [rejected,copies.length,copies[0].title,before===await bytes()];
+    }),[true,1,'Changed offline',true]);
+    console.log('same-version retry preserves offline title and bytes');
     await p.locator('#saved').click();
     await p.waitForFunction(()=>document.querySelector('#tracks').textContent.includes('Changed offline'));
     await p.locator('#library').click();

@@ -39,16 +39,16 @@ spec:
           image: {{ required "supply the local image by digest" .Values.image | quote }}
           imagePullPolicy: Never
           workingDir: /app
-          command: ["/usr/bin/python3", "-m", "mpx.runtime"]
+          command: ["/app/mpx"]
           env:
-            - name: PYTHONDONTWRITEBYTECODE
-              value: "1"
-            - name: PYTHONUNBUFFERED
-              value: "1"
             - name: TMPDIR
               value: /tmp
             - name: HOME
               value: /tmp
+            {{- if not $library }}
+            - name: MPX_DISPOSABLE
+              value: "1"
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -65,7 +65,7 @@ spec:
               ephemeral-storage: 768Mi
           readinessProbe:
             exec:
-              command: ["/usr/bin/python3", "-m", "mpx.runtime", "health"]
+              command: ["/app/mpx", "health"]
             periodSeconds: 15
             timeoutSeconds: 5
             failureThreshold: 3

@@ -1,0 +1,994 @@
+//! The shared transport is independent of the catalog writer. Keep the lock
+//! inode stable across replacements of the JSON file, including during import.
+use crate::json::{self, object, Value};
+use crate::Result;
+use std::collections::BTreeSet;
+use std::ffi::{c_char, c_int, CStr, CString};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_QUEUE: usize = 500;
+const MAX_BYTES: u64 = 65536;
+const LEASE_SECONDS: f64 = 15.0;
+const HEARTBEAT_SECONDS: f64 = 3.0;
+const IO: &str = "unavailable";
+const DATA: &CStr = c"room.json";
+const LOCK: &CStr = c"room.lock";
+
+// Rust 1.84 lacks File::lock and descriptor-relative open/rename. The flags
+// below come from the target's fcntl.h. Linux ARM uses its own flag layout.
+#[cfg(target_os = "macos")]
+const NOFOLLOW: c_int = 0x100;
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+const NOFOLLOW: c_int = 0o100000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "arm", target_arch = "aarch64"))
+))]
+const NOFOLLOW: c_int = 0o400000;
+
+#[cfg(target_os = "macos")]
+const DIRECTORY: c_int = 0x100000;
+#[cfg(target_os = "linux")]
+const DIRECTORY: c_int = NOFOLLOW >> 1; // 0o40000 on ARM, 0o200000 on x86
+#[cfg(target_os = "macos")]
+const FLAGS: c_int = NOFOLLOW | 0x01000000 | 4; // CLOEXEC | NONBLOCK
+#[cfg(target_os = "linux")]
+const FLAGS: c_int = NOFOLLOW | 0o2000000 | 0o4000;
+#[cfg(target_os = "macos")]
+const CREATE: c_int = 2 | 0x200; // RDWR | CREAT
+#[cfg(target_os = "linux")]
+const CREATE: c_int = 2 | 0o100;
+#[cfg(target_os = "macos")]
+const EXCL: c_int = 0x800;
+#[cfg(target_os = "linux")]
+const EXCL: c_int = 0o200;
+
+extern "C" {
+    fn geteuid() -> u32;
+    fn getegid() -> u32;
+    fn flock(fd: c_int, operation: c_int) -> c_int;
+    fn openat(dir: c_int, file: *const c_char, flags: c_int, ...) -> c_int;
+    fn renameat(dir: c_int, from: *const c_char, dest: c_int, to: *const c_char) -> c_int;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "musl"))]
+    fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64", target_env = "musl")))]
+    #[cfg_attr(target_os = "linux", link_name = "renameat2")]
+    #[cfg_attr(target_os = "macos", link_name = "renameatx_np")]
+    fn rename_exclusive(
+        dir: c_int,
+        from: *const c_char,
+        dest: c_int,
+        to: *const c_char,
+        flags: u32,
+    ) -> c_int;
+    fn unlinkat(dir: c_int, file: *const c_char, flags: c_int) -> c_int;
+}
+
+// A link followed by unlink has a crash window with two names for a private
+// file. Both supported kernels have a single-operation no-replace rename.
+fn install(dir: &File, from: &CStr, to: &CStr) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    const EXCLUSIVE: u32 = 1; // RENAME_NOREPLACE
+    #[cfg(target_os = "macos")]
+    const EXCLUSIVE: u32 = 4; // RENAME_EXCL
+    let fd = dir.as_raw_fd();
+    // SAFETY: both NUL-terminated basenames and the pinned directory are
+    // borrowed for the entire call. Neither descriptor ownership nor lifetime changes.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "musl"))]
+    let rc = unsafe {
+        // The bundled musl lacks the renameat2 symbol. AArch64 uses the
+        // generic Linux syscall number. Do not fall back to replacement.
+        const SYS_RENAMEAT2: std::ffi::c_long = 276;
+        syscall(
+            SYS_RENAMEAT2,
+            i64::from(fd),
+            from.as_ptr(),
+            i64::from(fd),
+            to.as_ptr(),
+            i64::from(EXCLUSIVE),
+        )
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64", target_env = "musl")))]
+    let rc = unsafe { rename_exclusive(fd, from.as_ptr(), fd, to.as_ptr(), EXCLUSIVE) };
+    if rc != 0 {
+        return Err(
+            if io::Error::last_os_error().kind() == io::ErrorKind::AlreadyExists {
+                "changed"
+            } else {
+                IO
+            },
+        );
+    }
+    dir.sync_all().map_err(|_| IO)
+}
+
+fn private_file(dir: &File, name: &CStr, flags: c_int) -> io::Result<File> {
+    // SAFETY: the borrowed directory and NUL-terminated basename remain live.
+    // Mode is promoted to int in openat's variadic argument on Darwin.
+    let fd = unsafe {
+        openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            FLAGS | flags,
+            0o600 as c_int,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful openat returns a new owned descriptor.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let m = file.metadata()?;
+    if !m.is_file()
+        || m.mode() & 0o7777 != 0o600
+        || m.nlink() != 1
+        || m.uid() != unsafe { geteuid() }
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
+}
+
+struct Store {
+    dir: File,
+    _lock: File,
+}
+
+impl Store {
+    fn lock(dir: &Path) -> Result<Self> {
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(FLAGS | DIRECTORY)
+            .open(dir.components().as_path())
+            .map_err(|_| IO)?;
+        let m = dir.metadata().map_err(|_| IO)?;
+        let private = m.mode() & 0o077 == 0;
+        let volume = m.mode() & 0o7777 == 0o2770 && m.gid() == unsafe { getegid() };
+        if !m.is_dir() || !(private || volume) || m.uid() != unsafe { geteuid() } {
+            return Err(IO);
+        }
+        let start = Instant::now();
+        let lock = loop {
+            match private_file(&dir, LOCK, CREATE) {
+                Ok(file) => break file,
+                // A concurrent first open can race creation of the lock.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::Interrupted
+                    ) && start.elapsed() < Duration::from_secs(4) =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return Err(IO),
+            }
+        };
+        // LOCK_EX | LOCK_NB. Closing this independent descriptor releases the
+        // lock on all paths, including failures and process termination.
+        while unsafe { flock(lock.as_raw_fd(), 2 | 4) } != 0 {
+            let error = io::Error::last_os_error();
+            if !matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) || start.elapsed() >= Duration::from_secs(4)
+            {
+                return Err(IO);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if lock.metadata().map_err(|_| IO)?.nlink() != 1 {
+            return Err(IO);
+        }
+        Ok(Self { dir, _lock: lock })
+    }
+
+    fn load(&self) -> Result<Option<Room>> {
+        let file = match private_file(&self.dir, DATA, 0) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(IO),
+        };
+        let mut data = String::new();
+        file.take(MAX_BYTES + 1)
+            .read_to_string(&mut data)
+            .map_err(|_| IO)?;
+        if data.len() as u64 > MAX_BYTES {
+            return Err(IO);
+        }
+        let state = json::parse(&data).map_err(|_| IO)?;
+        Room::decode(&state).map(Some).map_err(|_| IO)
+    }
+
+    fn save(&self, room: &Room, target: &CStr, create_only: bool) -> Result<()> {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| IO)?
+            .as_nanos();
+        let tmp = CString::new(format!(".room-{}-{stamp}", std::process::id())).map_err(|_| IO)?;
+        let mut file = private_file(&self.dir, &tmp, CREATE | EXCL).map_err(|_| IO)?;
+        let dir = self.dir.as_raw_fd();
+        let publish = (|| {
+            let bytes = room.value(true).stringify();
+            if bytes.len() as u64 > MAX_BYTES {
+                return Err("range");
+            }
+            file.write_all(bytes.as_bytes())
+                .and_then(|_| file.sync_all())
+                .map_err(|_| IO)?;
+            if create_only {
+                return install(&self.dir, &tmp, target);
+            }
+            if unsafe { renameat(dir, tmp.as_ptr(), dir, target.as_ptr()) } != 0 {
+                return Err(IO);
+            }
+            self.dir.sync_all().map_err(|_| IO)
+        })();
+        if publish.is_err() {
+            // The rename can have succeeded even if the directory sync failed.
+            unsafe {
+                unlinkat(dir, tmp.as_ptr(), 0);
+            }
+        }
+        publish
+    }
+}
+
+#[derive(Default)]
+struct Room {
+    rev: u64,
+    track: Option<String>,
+    playing: bool,
+    queue: Vec<String>,
+    owner: Option<String>,
+    occurrence: u64,
+    playlist: Option<bool>,
+    heartbeat: Option<f64>,
+}
+
+fn id(value: &Value) -> Result<&str> {
+    value
+        .as_str()
+        .filter(|s| {
+            (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        .ok_or("invalid")
+}
+
+fn integer(value: &Value) -> Option<u64> {
+    // A JSON integer token of -0 was also zero in the legacy protocol.
+    match value {
+        Value::Num(n) if n == "-0" => Some(0),
+        _ => value.as_u64(),
+    }
+}
+
+fn ids(value: &Value) -> Result<Vec<String>> {
+    let items = value
+        .as_array()
+        .filter(|a| a.len() <= MAX_QUEUE)
+        .ok_or("invalid")?;
+    items.iter().map(|v| id(v).map(str::to_owned)).collect()
+}
+
+impl Room {
+    fn decode(value: &Value) -> Result<Self> {
+        let optional_id = |key| match value.get(key) {
+            Some(Value::Null) => Ok(None),
+            Some(v) => id(v).map(|s| Some(s.to_owned())),
+            None => Err("invalid"),
+        };
+        let heartbeat = match value.get("heartbeat") {
+            Some(Value::Num(n)) => Some(
+                n.parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .ok_or("invalid")?,
+            ),
+            None => None,
+            _ => return Err("invalid"),
+        };
+        let room = Self {
+            rev: value.get("rev").and_then(integer).ok_or("invalid")?,
+            track: optional_id("track")?,
+            playing: value
+                .get("playing")
+                .and_then(Value::as_bool)
+                .ok_or("invalid")?,
+            queue: ids(value.get("queue").ok_or("invalid")?)?,
+            owner: optional_id("owner")?,
+            occurrence: value
+                .get("occurrence")
+                .map_or(Ok(0), |v| integer(v).ok_or("invalid"))?,
+            playlist: value
+                .get("playlist")
+                .map(|v| v.as_bool().ok_or("invalid"))
+                .transpose()?,
+            heartbeat,
+        };
+        if room.track.is_none() && (room.playing || room.owner.is_some()) {
+            return Err("invalid");
+        }
+        Ok(room)
+    }
+
+    fn value(&self, private: bool) -> Value {
+        let mut out = object([
+            ("rev", self.rev.into()),
+            (
+                "track",
+                self.track.as_deref().map_or(Value::Null, Value::from),
+            ),
+            ("playing", self.playing.into()),
+            (
+                "queue",
+                Value::Array(self.queue.iter().map(|s| Value::from(s.as_str())).collect()),
+            ),
+            (
+                "owner",
+                self.owner.as_deref().map_or(Value::Null, Value::from),
+            ),
+            ("occurrence", self.occurrence.into()),
+        ]);
+        if let Value::Object(map) = &mut out {
+            if let Some(playlist) = self.playlist {
+                map.insert("playlist".into(), playlist.into());
+            }
+            if let Some(time) = self.heartbeat.filter(|_| private) {
+                map.insert("heartbeat".into(), time.into());
+            }
+        }
+        out
+    }
+
+    fn advance_rev(&mut self) -> Result<()> {
+        self.rev = self.rev.checked_add(1).ok_or("range")?;
+        Ok(())
+    }
+
+    fn lease(&mut self, client: Option<&str>, now: f64) -> Result<bool> {
+        let Some(owner) = self.owner.as_deref() else {
+            return Ok(false);
+        };
+        let age = now - self.heartbeat.unwrap_or(0.0);
+        if !(0.0..LEASE_SECONDS).contains(&age) {
+            self.advance_rev()?;
+            self.owner = None;
+            self.playing = false;
+        } else if client != Some(owner) || age < HEARTBEAT_SECONDS {
+            return Ok(false);
+        }
+        self.heartbeat = Some(now);
+        Ok(true)
+    }
+
+    fn start(&mut self, track: String) -> Result<()> {
+        self.occurrence = self.occurrence.checked_add(1).ok_or("range")?;
+        self.track = Some(track);
+        self.playing = true;
+        Ok(())
+    }
+
+    fn control(
+        &mut self,
+        req: &Value,
+        client: &str,
+        now: f64,
+        available: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        let field = |key| req.get(key).ok_or("invalid");
+        if integer(field("rev")?) != Some(self.rev) {
+            return Err("changed");
+        }
+        let action = field("action")?.as_str().ok_or("invalid")?;
+        let track = || {
+            let item = id(field("track")?)?;
+            if !available(item) {
+                return Err("missing");
+            }
+            Ok(item.to_owned())
+        };
+        match action {
+            "select" | "sequence" => {
+                let here = req
+                    .get("here")
+                    .map_or(Ok(false), |v| v.as_bool().ok_or("invalid"))?;
+                let first = if action == "sequence" {
+                    let mut items = ids(field("tracks")?)?;
+                    if items.is_empty() {
+                        return Err("invalid");
+                    }
+                    let mut seen = BTreeSet::new();
+                    for item in &items {
+                        if seen.insert(item) && !available(item) {
+                            return Err("missing");
+                        }
+                    }
+                    self.playlist = Some(true);
+                    let first = items.remove(0);
+                    self.queue = items;
+                    first
+                } else {
+                    self.playlist = None;
+                    track()?
+                };
+                self.start(first)?;
+                if here {
+                    self.owner = Some(client.to_owned());
+                }
+            }
+            "enqueue" | "prepend" => {
+                if self.queue.len() >= MAX_QUEUE {
+                    return Err("invalid");
+                }
+                let index = if action == "prepend" {
+                    0
+                } else {
+                    self.queue.len()
+                };
+                self.queue.insert(index, track()?);
+            }
+            "move" | "remove" => {
+                let position = |key| {
+                    integer(field(key)?)
+                        .filter(|&i| i < self.queue.len() as u64)
+                        .map(|i| i as usize)
+                        .ok_or("invalid")
+                };
+                let index = position("index")?;
+                if action == "move" {
+                    let to = position("to")?;
+                    let item = self.queue.remove(index);
+                    self.queue.insert(to, item);
+                } else {
+                    self.queue.remove(index);
+                }
+            }
+            "next" => {
+                if let Some(index) = self.queue.iter().position(|item| available(item)) {
+                    let item = self.queue.drain(..=index).next_back().ok_or("invalid")?;
+                    self.start(item)?;
+                } else {
+                    self.queue.clear();
+                    self.playing = false;
+                }
+            }
+            "clear" => self.queue.clear(),
+            "take" if self.track.is_some() => self.owner = Some(client.to_owned()),
+            "play" | "pause" if self.track.is_some() => self.playing = action == "play",
+            _ => return Err("invalid"),
+        }
+        if self.playing && self.owner.is_none() {
+            self.owner = Some(client.to_owned());
+        }
+        if self.owner.as_deref() == Some(client) {
+            self.heartbeat = Some(now);
+        }
+        self.advance_rev()
+    }
+}
+
+/// Serialize both sides of the bootstrap commit with ordinary room requests.
+pub(crate) struct Initialization(Store);
+
+impl Initialization {
+    pub(crate) fn lock(dir: &Path) -> Result<Self> {
+        Store::lock(dir).map(Self)
+    }
+
+    pub(crate) fn stage(&self, target: &str, state: Option<&Value>) -> Result<()> {
+        let room = state.map(Room::decode).transpose()?.unwrap_or_default();
+        let name = basename(target)?;
+        // A preparing transaction may already have finished this step. Accept
+        // only the exact canonical private state, including lease and counters.
+        match private_file(&self.0.dir, &name, 0) {
+            Ok(file) => {
+                let mut data = Vec::new();
+                file.take(MAX_BYTES + 1)
+                    .read_to_end(&mut data)
+                    .map_err(|_| IO)?;
+                if data != room.value(true).stringify().as_bytes() {
+                    return Err("changed");
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.0.save(&room, &name, true),
+            Err(_) => Err(IO),
+        }
+    }
+
+    pub(crate) fn publish(&self, from: &str, to: &str) -> Result<()> {
+        install(&self.0.dir, &basename(from)?, &basename(to)?)
+    }
+}
+
+fn basename(name: &str) -> Result<CString> {
+    if name.contains('/') || matches!(name, "" | "." | "..") {
+        return Err("invalid");
+    }
+    CString::new(name).map_err(|_| "invalid")
+}
+
+pub fn request(dir: &Path, req: &Value, available: impl Fn(&str) -> bool) -> Result<Value> {
+    transact(dir, req, available, || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .map_err(|_| IO)
+    })
+}
+
+fn transact(
+    dir: &Path,
+    req: &Value,
+    available: impl Fn(&str) -> bool,
+    clock: impl FnOnce() -> Result<f64>,
+) -> Result<Value> {
+    let command = match req.get("op").and_then(Value::as_str) {
+        Some("state") => None,
+        Some("control") if req.get("action").is_some() => {
+            Some(id(req.get("client").ok_or("invalid")?)?)
+        }
+        _ => return Err("invalid"),
+    };
+    let store = Store::lock(dir)?;
+    // Even if a reader obtained the catalog file during the last rename,
+    // it cannot initialize, advance or expire the room before commit.
+    match private_file(&store.dir, c".mpx-bootstrap", 0) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        _ => return Err("changed"),
+    }
+    let saved = store.load()?;
+    let new = saved.is_none();
+    if new {
+        // The former empty initialized marker predates eager room creation.
+        // A committed two-file transaction, however, can never lack its room.
+        match private_file(&store.dir, c".mpx-rust-initialized", 0) {
+            Ok(marker) if marker.metadata().map_err(|_| IO)?.len() == 0 => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err("changed"),
+        }
+    }
+    let mut room = saved.unwrap_or_default();
+    // Read the clock under lock: a waiting process must not appear to predate
+    // the heartbeat just written by another process.
+    let now = clock()?;
+    let poller = req
+        .get("client")
+        .and_then(Value::as_str)
+        .filter(|_| command.is_none());
+    if room.lease(poller, now)? || (new && command.is_none()) {
+        // An expired lease stays expired even if a command is stale or invalid.
+        store.save(&room, DATA, new)?;
+    }
+    if let Some(client) = command {
+        room.control(req, client, now, available)?;
+        store.save(&room, DATA, new)?;
+    }
+    Ok(room.value(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::fs;
+    use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Fixture(PathBuf);
+
+    fn import(dir: &Path, state: &Value) -> Result<()> {
+        let room = Room::decode(state)?;
+        Store::lock(dir)?.save(&room, DATA, true)
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "mpx-room-{}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+
+        fn run(&self, now: f64, req: Value) -> Result<Value> {
+            transact(&self.0, &req, |s| s != "absent", || Ok(now))
+        }
+
+        fn state(&self, now: f64, client: &str) -> Value {
+            let req = object([("op", "state".into()), ("client", client.into())]);
+            let state = self.run(now, req).unwrap();
+            assert!(state.get("heartbeat").is_none());
+            state
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn command<const N: usize>(
+        rev: u64,
+        client: &str,
+        action: &str,
+        fields: [(&str, Value); N],
+    ) -> Value {
+        let mut req = object([
+            ("op", "control".into()),
+            ("rev", rev.into()),
+            ("client", client.into()),
+            ("action", action.into()),
+        ]);
+        if let Value::Object(map) = &mut req {
+            map.extend(fields.into_iter().map(|(k, v)| (k.to_owned(), v)));
+        }
+        req
+    }
+
+    fn queue(items: &[&str]) -> Value {
+        Value::Array(items.iter().copied().map(Value::from).collect())
+    }
+
+    #[test]
+    fn lease_refresh_expiration_and_clock_reversal() {
+        let dir = Fixture::new();
+        let start = dir
+            .run(10., command(0, "one", "select", [("track", "a".into())]))
+            .unwrap();
+        assert_eq!(start.get("owner"), Some(&"one".into()));
+        assert!(start.get("heartbeat").is_none());
+        dir.run(11., command(1, "two", "enqueue", [("track", "b".into())]))
+            .unwrap();
+        dir.state(12.99, "one");
+        let heartbeat = || {
+            Store::lock(&dir.0)
+                .unwrap()
+                .load()
+                .unwrap()
+                .unwrap()
+                .heartbeat
+        };
+        assert_eq!(heartbeat(), Some(10.));
+        dir.state(13., "one");
+        assert_eq!(heartbeat(), Some(13.));
+        assert_eq!(dir.state(27.99, "two").get("rev"), Some(&2usize.into()));
+        assert_eq!(dir.run(28., command(2, "one", "play", [])), Err("changed"));
+        assert_eq!(
+            dir.state(28., "one"),
+            object([
+                ("rev", 3usize.into()),
+                ("owner", Value::Null),
+                ("track", "a".into()),
+                ("playing", false.into()),
+                ("queue", queue(&["b"])),
+                ("occurrence", 1usize.into())
+            ])
+        );
+        let resumed = dir.run(29., command(3, "two", "play", [])).unwrap();
+        assert_eq!(resumed.get("owner"), Some(&"two".into()));
+        assert_eq!(dir.state(28., "two").get("rev"), Some(&5usize.into()));
+        assert_eq!(dir.state(28., "two").get("playing"), Some(&false.into()));
+    }
+
+    #[test]
+    fn sequence_and_edits_preserve_repeated_occurrences_and_ownership() {
+        let dir = Fixture::new();
+        let run = |req| dir.run(100., req).unwrap();
+        run(command(0, "one", "select", [("track", "a".into())]));
+        run(command(1, "two", "enqueue", [("track", "old".into())]));
+        let seq = command(
+            2,
+            "two",
+            "sequence",
+            [
+                ("tracks", queue(&["a", "b", "a", "a"])),
+                ("here", false.into()),
+            ],
+        );
+        let checks = Cell::new(0);
+        let started = transact(
+            &dir.0,
+            &seq,
+            |_| {
+                checks.set(checks.get() + 1);
+                true
+            },
+            || Ok(100.),
+        )
+        .unwrap();
+        assert_eq!(checks.get(), 2);
+        assert_eq!(started.get("queue"), Some(&queue(&["b", "a", "a"])));
+        assert_eq!(started.get("playlist"), Some(&true.into()));
+        for (req, expected) in [
+            (
+                command(3, "two", "prepend", [("track", "a".into())]),
+                queue(&["a", "b", "a", "a"]),
+            ),
+            (
+                command(
+                    4,
+                    "two",
+                    "move",
+                    [("index", 1usize.into()), ("to", 3usize.into())],
+                ),
+                queue(&["a", "a", "a", "b"]),
+            ),
+            (
+                command(
+                    5,
+                    "two",
+                    "move",
+                    [("index", 3usize.into()), ("to", 0usize.into())],
+                ),
+                queue(&["b", "a", "a", "a"]),
+            ),
+            (
+                command(6, "two", "remove", [("index", 1usize.into())]),
+                queue(&["b", "a", "a"]),
+            ),
+        ] {
+            let state = run(req);
+            assert_eq!(state.get("queue"), Some(&expected));
+            assert_eq!(state.get("occurrence"), Some(&2usize.into()));
+            assert_eq!(state.get("owner"), Some(&"one".into()));
+        }
+        let repeat = run(command(
+            7,
+            "two",
+            "sequence",
+            [("tracks", queue(&["a", "a"])), ("here", true.into())],
+        ));
+        assert_eq!(repeat.get("owner"), Some(&"two".into()));
+        let single = run(command(8, "one", "select", [("track", "a".into())]));
+        assert!(single.get("playlist").is_none());
+        assert_eq!(single.get("queue"), Some(&queue(&["a"])));
+        assert_eq!(single.get("occurrence"), Some(&4usize.into()));
+        run(command(9, "one", "pause", []));
+        let taken = run(command(10, "one", "take", []));
+        assert_eq!(taken.get("playing"), Some(&false.into()));
+        assert_eq!(taken.get("owner"), Some(&"one".into()));
+        run(command(11, "one", "clear", []));
+        let stopped = run(command(12, "one", "next", []));
+        assert_eq!(stopped.get("occurrence"), Some(&4usize.into()));
+        assert_eq!(stopped, dir.state(100., "one"));
+    }
+
+    #[test]
+    fn legacy_import_is_create_only_and_next_skips_unavailable_prefixes() {
+        let dir = Fixture::new();
+        let legacy = object([
+            ("rev", 9usize.into()),
+            ("owner", Value::Null),
+            ("track", "a".into()),
+            ("playing", false.into()),
+            ("queue", queue(&["absent", "absent", "a", "absent"])),
+        ]);
+        import(&dir.0, &legacy).unwrap();
+        let played = dir.run(100., command(9, "one", "play", [])).unwrap();
+        assert_eq!(played.get("occurrence"), Some(&0usize.into()));
+        assert_eq!(import(&dir.0, &legacy), Err("changed"));
+        let next = dir.run(100., command(10, "two", "next", [])).unwrap();
+        assert_eq!(next.get("queue"), Some(&queue(&["absent"])));
+        assert_eq!(next.get("playing"), Some(&true.into()));
+        let end = dir.run(100., command(11, "two", "next", [])).unwrap();
+        assert_eq!(end.get("queue"), Some(&queue(&[])));
+        assert_eq!(end.get("owner"), Some(&"one".into()));
+        assert_eq!(end.get("track"), Some(&"a".into()));
+        assert_eq!(end.get("occurrence"), Some(&1usize.into()));
+        assert_eq!(end.get("playing"), Some(&false.into()));
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn import_validates_state_and_preserves_private_lease_and_counters() {
+        let dir = Fixture::new();
+        let mut legacy = Room {
+            owner: Some("x".into()),
+            track: Some("a".into()),
+            playing: true,
+            playlist: Some(true),
+            heartbeat: Some(10.25),
+            occurrence: u64::MAX,
+            rev: 6,
+            queue: vec!["bad/id".into()],
+        };
+        assert_eq!(import(&dir.0, &legacy.value(true)), Err("invalid"));
+        legacy.queue = vec!["b".into()];
+        import(&dir.0, &legacy.value(true)).unwrap();
+        assert_eq!(dir.state(24.99, "y"), legacy.value(false));
+        assert_eq!(dir.run(25., command(6, "x", "next", [])), Err("range"));
+        assert_eq!(dir.state(25., "y"), legacy.value(false));
+        let expired = dir.state(25.25, "y");
+        assert_eq!(expired.get("rev"), Some(&7usize.into()));
+        assert_eq!(expired.get("owner"), Some(&Value::Null));
+        assert_eq!(expired.get("playlist"), Some(&true.into()));
+        assert_eq!(expired.get("queue"), Some(&queue(&["b"])));
+    }
+
+    #[test]
+    fn invalid_or_stale_requests_never_commit_partial_edits() {
+        let dir = Fixture::new();
+        let run = |req| dir.run(1., req);
+        for action in ["play", "pause", "take", "other"] {
+            assert_eq!(run(command(0, "x", action, [])), Err("invalid"));
+        }
+        let before = run(command(
+            0,
+            "x",
+            "sequence",
+            [("tracks", queue(&["a", "a", "a"]))],
+        ))
+        .unwrap();
+        for rev in [
+            0usize.into(),
+            true.into(),
+            Value::Num("1.0".into()),
+            "1".into(),
+        ] {
+            assert_eq!(
+                run(command(
+                    1,
+                    "x",
+                    "remove",
+                    [("rev", rev), ("index", 0usize.into())]
+                )),
+                Err("changed")
+            );
+        }
+        for index in [
+            Value::Num("-1".into()),
+            2usize.into(),
+            Value::Num("0.0".into()),
+            false.into(),
+            Value::Null,
+            "1".into(),
+        ] {
+            assert_eq!(
+                run(command(1, "x", "remove", [("index", index.clone())])),
+                Err("invalid")
+            );
+            assert_eq!(
+                run(command(
+                    1,
+                    "x",
+                    "move",
+                    [("index", 0usize.into()), ("to", index)]
+                )),
+                Err("invalid")
+            );
+        }
+        for tracks in [
+            queue(&[]),
+            queue(&["a"; 501]),
+            queue(&[&"x".repeat(65)]),
+            "x".into(),
+            Value::Array(vec!["absent".into(), false.into()]),
+        ] {
+            assert_eq!(
+                run(command(1, "x", "sequence", [("tracks", tracks)])),
+                Err("invalid")
+            );
+        }
+        for invalid in [
+            command(
+                1,
+                "x",
+                "select",
+                [("track", "a".into()), ("here", 1usize.into())],
+            ),
+            command(1, "x", "prepend", [("track", "a/b".into())]),
+            command(1, "a_b", "clear", []),
+        ] {
+            assert_eq!(run(invalid), Err("invalid"));
+        }
+        assert_eq!(
+            run(command(
+                1,
+                "x",
+                "sequence",
+                [("tracks", queue(&["b", "absent"]))]
+            )),
+            Err("missing")
+        );
+        assert_eq!(
+            run(command(1, "x", "select", [("track", "absent".into())])),
+            Err("missing")
+        );
+        assert_eq!(dir.state(1., "x"), before);
+        let id = "a".repeat(64);
+        run(command(
+            1,
+            "x",
+            "sequence",
+            [("tracks", queue(&[id.as_str(); 500]))],
+        ))
+        .unwrap();
+        let full = run(command(2, "x", "enqueue", [("track", id.into())])).unwrap();
+        assert_eq!(
+            run(command(3, "x", "prepend", [("track", "a".into())])),
+            Err("invalid")
+        );
+        assert_eq!(dir.state(1., "x"), full);
+    }
+
+    #[test]
+    fn guards_private_state_and_refuses_corruption() {
+        let dir = Fixture::new();
+        let req = object([("op", "state".into())]);
+        let poll = |path: &Path| request(path, &req, |_| false);
+        assert_eq!(poll(&dir.0).unwrap(), Room::default().value(false));
+        let alias = dir.0.join("alias");
+        symlink(&dir.0, &alias).unwrap();
+        assert_eq!(poll(&alias), Err(IO));
+        fs::remove_file(&alias).unwrap();
+        for name in ["room.lock", "room.json"] {
+            let path = dir.0.join(name);
+            let meta = path.metadata().unwrap();
+            assert_eq!(meta.mode() & 0o777, 0o600);
+            assert_eq!(meta.nlink(), 1);
+            fs::hard_link(&path, &alias).unwrap();
+            assert_eq!(poll(&dir.0), Err(IO));
+            fs::remove_file(&alias).unwrap();
+            fs::rename(&path, &alias).unwrap();
+            symlink(&alias, &path).unwrap();
+            assert_eq!(poll(&dir.0), Err(IO));
+            fs::remove_file(&path).unwrap();
+            fs::rename(&alias, &path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+            assert_eq!(poll(&dir.0), Err(IO));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let path = dir.0.join("room.json");
+        for bad in [
+            b"{".to_vec(),
+            b"{}".to_vec(),
+            vec![0xff],
+            vec![b' '; MAX_BYTES as usize + 1],
+        ] {
+            fs::write(&path, &bad).unwrap();
+            assert_eq!(poll(&dir.0), Err(IO));
+            assert_eq!(fs::read(&path).unwrap(), bad);
+        }
+    }
+
+    #[test]
+    fn simultaneous_controls_have_only_one_winner() {
+        let dir = Fixture::new();
+        let barrier = std::sync::Barrier::new(8);
+        let req = command(0, "x", "enqueue", [("track", "a".into())]);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        request(&dir.0, &req, |_| true)
+                    })
+                })
+                .collect();
+            let mut wins = 0;
+            for handle in handles {
+                match handle.join().unwrap() {
+                    Ok(_) => wins += 1,
+                    Err(error) => assert_eq!(error, "changed"),
+                }
+            }
+            assert_eq!(wins, 1);
+        });
+        assert_eq!(dir.state(5., "x").get("queue"), Some(&queue(&["a"])));
+    }
+}

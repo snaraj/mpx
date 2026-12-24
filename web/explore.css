@@ -1,4 +1,4 @@
-/* Keep the enlarged folio and typography confined to these three dialog views. */
+/* Keep the enlarged folio and typography confined to the exploration views. */
 #panel:has(.explore) {
   width:min(94vw,660px);
   max-height:90vh;
@@ -134,6 +134,9 @@
 .explore .artist-album strong,.explore .artist-entry strong {font-size:17px;letter-spacing:-.025em;font-weight:600}
 .explore .artist-album small,.explore .artist-entry small {display:block;font-size:13px;color:var(--muted);margin-top:3px}
 .explore .artist-sleeve {
+  display:block;
+  width:100%;
+  min-width:0;
   aspect-ratio:1;
   border-radius:3px;
   background:radial-gradient(circle,#fcf8e9 2%,transparent 3%,transparent 29%,#22231e69 30%,transparent 31%),
@@ -181,4 +184,283 @@
 @media (prefers-reduced-motion:no-preference) {
   .explore .lyrics-lines {scroll-behavior:smooth}
   .explore .lyric-line {transition:color .16s,background-color .16s}
+}
+
+/* Recording and artist folios share a sleeve, a reading column and a release index. */
+#panel:has(.explore:is([data-explore=recording],[data-explore=artist])) {
+  width:min(95vw,1030px);
+  max-width:100%;
+  max-height:92vh;
+  max-height:92dvh;
+  padding:clamp(18px,3.8vw,46px);
+  padding-top:clamp(16px,2.5vw,30px);
+  scrollbar-color:#b7b2a5 var(--paper);
+  scroll-padding-block:54px 24px;
+  box-shadow:0 22px 90px #20160842;
+}
+#panel:has(.explore:is([data-explore=recording],[data-explore=artist])) #body>h2 {
+  display:flex;
+  align-items:center;
+  gap:18px;
+  margin:9px 54px 24px 0;
+}
+#panel:has(.folio-hero) #body>h2::after {
+  content:'';
+  height:1px;
+  background:var(--line);
+  flex:1;
+}
+#panel:has(.explore) button[aria-label=Close] {width:38px;height:38px;border-radius:50%}
+#panel:has(.explore) button[aria-label=Close]:hover {background:#eae8e0}
+#panel:has(.explore) :is(button,input,summary):focus-visible {outline:2px solid var(--orange);outline-offset:3px}
+.explore:is([data-explore=recording],[data-explore=artist]) {
+  --muted:#635f56;
+  --orange:#a63b1a;
+  --gutter:clamp(20px,3.5vw,44px);
+  clear:both;
+}
+.explore .folio-hero {
+  display:grid;
+  grid-template-columns:min(29%,245px) minmax(0,1fr);
+  gap:var(--gutter);
+  align-items:center;
+  padding:2px 0 clamp(26px,3.5vw,40px);
+  border-bottom:1px solid var(--ink);
+}
+.explore .folio-sleeve {
+  width:100%;
+  min-width:0;
+  aspect-ratio:1;
+  align-self:start;
+  display:block;
+  position:relative;
+  overflow:hidden;
+  border-radius:3px;
+  background:
+    radial-gradient(circle at 57% 50%,var(--paper) 0 1.5%,#b64723 1.7% 15%,transparent 15.4%),
+    repeating-radial-gradient(circle at 57% 50%,#241f191a 0 1px,transparent 1px 4px),
+    linear-gradient(126deg,#2f322a 0 20%,#d59367 20% 42%,#e9d8b8 42% 76%,#3e4841 76%);
+  box-shadow:0 2px 4px #35291430,3px 11px 20px #41290724;
+}
+.explore .folio-sleeve::after {
+  content:'';
+  position:absolute;
+  inset:0;
+  pointer-events:none;
+  background:linear-gradient(90deg,#0002,#fff4 1.2%,#0002 1.8%,transparent 3%);
+  box-shadow:inset 0 0 0 1px #0002;
+}
+.explore .folio-sleeve img {display:block;width:100%;height:100%;object-fit:cover}
+.explore .folio-byline .explore-title {
+  margin:0;
+  font-size:clamp(36px,5.4vw,68px);
+  line-height:1.02;
+  letter-spacing:-.048em;
+  text-wrap:balance;
+}
+.explore .folio-album {
+  font:italic clamp(21px,2.6vw,30px)/1.2 var(--book);
+  letter-spacing:-.02em;
+  margin-top:8px;
+  color:var(--muted);
+}
+.explore .folio-stats {
+  display:flex;
+  gap:12px clamp(18px,2.4vw,36px);
+  flex-wrap:wrap;
+  margin:21px 0 15px;
+  font-variant-numeric:tabular-nums;
+}
+.explore .folio-stats>div {min-width:0}
+.explore .folio-stats dt,.explore .folio-kicker {
+  color:var(--orange);
+  font:650 11px/1.5 var(--mono);
+  text-transform:uppercase;
+  letter-spacing:.12em;
+}
+.explore .folio-stats dd {margin:3px 0 0;font-size:15px;font-weight:560}
+.explore .folio-caption {display:block;color:var(--muted);font-size:13px;margin-bottom:12px}
+.explore .folio-actions {display:flex;align-items:center;gap:6px 18px;flex-wrap:wrap}
+.explore .folio-actions .explore-chip {padding:8px 18px;border-color:#aba79d}
+.explore .folio-artist,.explore .folio-related {
+  min-height:40px;
+  padding:5px 0;
+  font-size:16px;
+  font-weight:600;
+  text-align:start;
+  letter-spacing:-.015em;
+}
+.explore .folio-artist span,.explore .folio-related strong {min-width:0}
+.explore .folio-artist::after,.explore .folio-related::after {
+  content:'';
+  flex:none;
+  width:6px;
+  height:6px;
+  border:solid var(--orange);
+  border-width:1.5px 1.5px 0 0;
+  transform:rotate(45deg);
+  margin:0 5px 0 1px;
+}
+.explore .folio-artist:hover,.explore .folio-related:hover strong {text-decoration:underline;text-underline-offset:4px}
+.explore .folio-grid {
+  display:grid;
+  grid-template-columns:minmax(0,1fr) minmax(260px,35%);
+  gap:var(--gutter);
+  padding-block:clamp(22px,3vw,36px);
+  align-items:start;
+}
+.explore .folio-rail {
+  padding-left:clamp(18px,2.6vw,32px);
+  border-left:1px solid var(--line);
+}
+.explore .folio-grid :is(.folio-reading,.folio-rail,.folio-passage,.folio-connections,.folio-tracks)>.explore-heading:first-child {
+  margin-top:0;
+}
+.explore .folio-note+.folio-note,.explore .folio-note+.folio-passage,.explore .folio-connections {
+  margin-top:28px;
+  padding-top:24px;
+  border-top:1px solid var(--line);
+}
+.explore .folio-passage+.folio-passage {margin-top:24px}
+.explore .folio-headline,.explore .folio-release-name {
+  font:500 clamp(27px,3.1vw,38px)/1.12 var(--book);
+  letter-spacing:-.033em;
+  text-wrap:balance;
+  margin:9px 0 16px;
+}
+.explore .folio-prose {
+  margin:0;
+  max-width:64ch;
+  font:clamp(18px,1.84vw,21px)/1.58 var(--book);
+  letter-spacing:-.008em;
+  white-space:pre-line;
+  text-wrap:pretty;
+  font-variant-numeric:oldstyle-nums;
+}
+.explore .folio-source,.explore .folio-copy {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:4px 14px;
+  font-size:13px;
+  color:var(--muted);
+}
+.explore .folio-source {margin-top:14px}
+.explore .folio-source cite {font-style:normal;font-weight:600}
+.explore .folio-copy {min-width:0}
+.explore .folio-copy .explore-chip {
+  border:none;
+  padding:6px 0;
+  min-height:36px;
+  color:var(--orange);
+  text-decoration:underline;
+  text-underline-offset:3px;
+}
+.explore .folio-copy .explore-message {margin:0}
+.explore .folio-copy input {margin:0;font:14px/1.5 var(--mono)}
+.explore .folio-related {margin-top:10px}
+.explore .folio-related span {flex:none;color:var(--muted);font-size:14px}
+.explore .folio-grid .artist-facts {
+  margin:0;
+  border:none;
+  padding:4px 0;
+  grid-template-columns:minmax(84px,24%) minmax(0,1fr);
+  gap:11px 18px;
+}
+.explore .folio-grid .artist-facts dt {text-transform:none;line-height:1.65}
+.explore .folio-grid .artist-facts dd {max-height:none;overflow:visible}
+.explore .folio-release-name {font-size:24px;margin:8px 0 0}
+.explore .folio-tracks .folio-kicker {margin:18px 0 6px}
+.explore .folio-track {
+  width:100%;
+  display:grid;
+  align-items:baseline;
+  grid-template-columns:minmax(20px,auto) minmax(0,1fr) auto;
+  gap:10px;
+  min-height:44px;
+  padding:12px 5px;
+  border-radius:0;
+  border-top:1px solid var(--line);
+  font-size:14px;
+  text-align:start;
+}
+.explore .folio-track>small,.explore .folio-track time {
+  color:var(--muted);
+  font:12px/1.45 var(--mono);
+  font-variant-numeric:tabular-nums;
+}
+.explore .folio-track span small {display:block;color:var(--muted);font-size:13px;margin-top:3px}
+.explore .folio-track[aria-current] {color:var(--orange);font-weight:650;border-top-color:var(--orange)}
+.explore .folio-track[aria-current]>small {color:inherit}
+.explore .folio-track:hover,.explore .folio-connections .artist-album:hover {background:var(--wash)}
+.explore .folio-connections .artist-album {padding:9px 0;grid-template-columns:52px minmax(0,1fr)}
+.explore .folio-rail .artist-album {grid-template-columns:48px minmax(0,1fr);gap:12px}
+.explore .folio-rail .artist-album strong {font-size:15px}
+.explore .folio-rail .artist-tracks {margin:5px 0 0 60px}
+.explore .folio-rail .artist-tracks summary {min-height:36px;padding-block:8px}
+.explore .folio-rail .artist-track {grid-template-columns:24px minmax(0,1fr) auto}
+.explore .folio-technical {border-top:1px solid var(--ink)}
+.explore .folio-technical summary {
+  padding:18px 0 10px;
+  cursor:pointer;
+  color:var(--muted);
+  font-size:14px;
+  font-weight:600;
+}
+.explore .folio-technical summary:hover,.explore .folio-technical[open] summary {color:var(--orange)}
+.explore .folio-format {margin:8px 0;font:600 13px/1.6 var(--mono)}
+.explore .folio-tags {grid-template-columns:minmax(0,26%) minmax(0,1fr);margin:18px 0 0;gap:0 16px}
+.explore .folio-tags :is(dt,dd) {border-top:1px solid var(--line);padding:9px 0;white-space:pre-wrap}
+.explore .folio-tags dt {text-transform:none;font:12px/1.6 var(--mono)}
+
+@media (max-width:800px) {
+  .explore .folio-grid {grid-template-columns:minmax(0,1fr);gap:28px}
+  .explore .folio-rail {border:0;border-top:1px solid var(--line);padding:23px 0 0}
+  .explore .folio-hero {grid-template-columns:28% minmax(0,1fr)}
+  .explore .folio-stats {margin:15px 0 11px}
+  .explore .folio-source .explore-chip {min-height:42px}
+}
+@media (max-width:540px) {
+  .explore .folio-hero {grid-template-columns:minmax(0,1fr);gap:19px;text-align:center}
+  .explore .folio-sleeve {width:min(48vw,165px);justify-self:center}
+  .explore .folio-byline .explore-title {font-size:clamp(32px,9.5vw,44px)}
+  .explore .folio-byline .folio-actions,.explore .folio-stats {justify-content:center}
+  .explore .folio-actions button,.explore .artist-back {min-height:44px}
+  .explore .folio-copy input,.explore .artist-research input {font-size:16px}
+  .explore .folio-grid .artist-facts {gap:8px 12px}
+  .explore .folio-tags {display:block}
+  .explore .folio-tags dt {padding-bottom:0}
+  .explore .folio-tags dd {border:0;padding-top:5px}
+  .explore .folio-rail .artist-tracks {margin-left:0}
+}
+
+/* Keep page navigation next to the collection filters, above the long window. */
+.collection-pages {
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  flex-wrap:wrap;
+  column-gap:10px;
+  row-gap:6px;
+  padding:12px 0;
+  margin-bottom:20px;
+  border-block:1px solid var(--line);
+  scroll-margin-top:8px;
+  color:var(--muted);
+  font-size:14px;
+  font-variant-numeric:tabular-nums;
+}
+.collection-pages button,.collection-pages input {
+  background:transparent;
+  border:1px solid #c3bfb3;
+  padding:8px 14px;
+  border-radius:24px;
+  min-height:40px;
+  color:var(--ink);
+}
+.collection-pages input {width:5.5em;padding:6px 8px;text-align:center;font-size:16px}
+.collection-pages button:enabled:hover {color:var(--orange);border-color:currentColor}
+@media (max-width:520px) {
+  .collection-pages {column-gap:7px}
+  .collection-pages button:first-child,.collection-pages button:last-child {order:1;flex:1 1 42%}
 }

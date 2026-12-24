@@ -16,22 +16,26 @@ ROOT = Path(__file__).resolve().parents[1]
 # private runtime data into the scan. Update this list when adding source.
 PUBLIC = {
     "": ("Makefile", "MPX.command", "MPX.cmd", "README.md", ".gitignore", ".gitattributes"),
-    "docs": ("architecture.md", "portable.md", "storage.md", "ci.md", "listening-research.md",
+    "docs": ("architecture.md", "organizing.md", "portable.md", "storage.md", "ci.md", "listening-research.md",
              "macos.md", "ownership.md", "transfer.md", "verification.md", "cluster.md", "container.md", "threat-model.md"),
+    "src": ("catalog.rs", "catalog_tests.rs", "codec.rs", "desktop.rs", "extra.rs", "flac.rs", "json.rs", "mac.rs", "main.rs", "organize.rs", "probe.rs", "room.rs", "runtime.rs", "scale_tests.rs", "storage.rs"),
+    "src/mac": ("assets.rs", "bridge.rs", "native.rs", "objc.rs", "tasks.rs"),
+    "src/probe": ("aac.rs", "aiff.rs", "ape.rs", "asf.rs", "flac.rs", "mp3.rs", "mp4.rs", "ogg.rs", "tests.rs", "wave.rs"),
+    "src/runtime": ("activity.rs", "bootstrap.rs", "linux.rs", "proxy.rs", "tests.rs"),
     "mpx": ("__init__.py", "__main__.py", "catalog.py", "probe.py",
             "service.py", "sleeves.py", "runtime.py"),
-    "tests": ("__init__.py", "test_folder.py", "collection.cjs", "slow.cjs", "lyric-versions.cjs", "portable.cjs", "test_portable.py", "player.cjs", "test_probe.py", "test_server.py",
+    "tests": ("__init__.py", "large.cjs", "organize.cjs", "test_folder.py", "collection.cjs", "slow.cjs", "lyric-versions.cjs", "portable.cjs", "test_portable.py", "player.cjs", "test_probe.py", "test_server.py",
               "test_transfer.py", "test_runtime.py", "test_reconcile.py", "test_image.py", "recovery.cjs"),
-    "tools": ("portable.py", "bundle.py", "bench.py", "check.py", "delivery.sh", "client.cjs", "demo.py", "play", "play-cluster",
+    "tools": ("migrate.py", "portable.py", "bundle.py", "bench.py", "check.py", "delivery.sh", "client.cjs", "demo.py", "play", "play-cluster",
               "transfer.py", "verify_audio.py"),
-    "packaging/macos": ("Info.plist", "folder.py", "Mark.m", "MPX.m", "desktop.cjs", "build.sh"),
+    "packaging/macos": ("Info.plist", "folder.py", "Mark.m", "MPX.m", "native.sh", "desktop.cjs", "build.sh"),
     "packaging": ("build.py", "verify.py", "smoke.sh"),
     "deploy": ("namespace.yaml", "verify-storage.sh", "verify.sh", "library.json", "reconcile.py"),
     "deploy/mpx-storage": ("values.schema.json", "Chart.yaml", "values.yaml"),
     "deploy/mpx-storage/templates": ("_helpers.tpl", "claims.yaml"),
     "deploy/mpx": ("values.schema.json", "Chart.yaml", "values.yaml"),
     "deploy/mpx/templates": ("_helpers.tpl", "deployment.yaml", "networkpolicy.yaml"),
-    "web": ("app.js", "lists.js", "lists.css", "explore.js", "explore.css", "sources.js", "portable.js", "index.html", "local.js", "style.css"),
+    "web": ("app.js", "organize.js", "organize.css", "lists.js", "lists.css", "explore.js", "explore.css", "sources.js", "portable.js", "index.html", "local.js", "style.css"),
 }
 
 
@@ -45,7 +49,7 @@ def snapshot(dest):
         if folder:
             for entry in source.iterdir():
                 if (entry.name not in names and not entry.name.startswith(".")
-                        and entry.suffix in {".py", ".js", ".mjs", ".cjs", ".sh"}):
+                        and entry.suffix in {".py", ".rs", ".js", ".mjs", ".cjs", ".sh"}):
                     raise SystemExit(f"Review new source in {folder}/ and update PUBLIC")
         (dest / folder).mkdir(parents=True, exist_ok=True)
         for name in names:
@@ -62,6 +66,30 @@ def snapshot(dest):
     return paths
 
 
+def native(work, env, test=False):
+    compiler = shutil.which("rustc")
+    if not compiler:
+        raise SystemExit("Install rustc 1.84 or newer")
+    # Resolve rustup before entering the throwaway HOME. The proxy otherwise
+    # tries to install a toolchain in the empty directory.
+    root = subprocess.check_output([compiler, "--print", "sysroot"], text=True,
+                                   env={**os.environ, "RUSTUP_AUTO_INSTALL": "0"}).strip()
+    if (Path(root) / "bin/rustc").is_file():
+        compiler = Path(root) / "bin/rustc"
+    out = work / ("native-tests" if test else "mpx-player")
+    flags = ["--test"] if test else ["-C", "panic=abort", "-C", "strip=symbols"]
+    build_env = dict(env)
+    if sys.platform == "darwin":
+        build_env["DYLD_LIBRARY_PATH"] = str(Path(root) / "lib")
+    subprocess.run([compiler, "--edition=2021", "-C", "opt-level=3", "-Dwarnings", *flags,
+                    "src/main.rs", "-o", out], cwd=work, env=build_env, check=True)
+    if test:
+        subprocess.run([out, "--quiet"], cwd=work, env=env, check=True)
+        subprocess.run([out, "--ignored", "--nocapture", "synthetic_100k"], cwd=work, env=env, check=True)
+        subprocess.run([out, "--ignored", "--nocapture", "full_catalog_100k"], cwd=work, env=env, check=True)
+    return out
+
+
 def run_gate(work, env):
     paths = snapshot(work)
     if (ROOT / ".git").exists():
@@ -74,6 +102,7 @@ def run_gate(work, env):
                     "--no-color", "--ignore-gitleaks-allow", "."],
                    cwd=work, env=env, check=True)
 
+    native(work, env, test=True)
     for rel in paths:
         if rel.suffix == ".py":
             compile((work / rel).read_bytes(), str(rel), "exec", dont_inherit=True)
@@ -82,7 +111,7 @@ def run_gate(work, env):
             print(f"Checking {rel}", flush=True)
             subprocess.run(["node", "--check", f"--input-type={mode}"],
                            input=(work / rel).read_bytes(), cwd=work, env=env, check=True)
-    subprocess.run(["shellcheck", "--norc", "MPX.command", "packaging/macos/build.sh", "deploy/verify-storage.sh", "tools/play", "tools/play-cluster", "deploy/verify.sh", "tools/delivery.sh", "packaging/smoke.sh"], cwd=work, env=env, check=True)
+    subprocess.run(["shellcheck", "--norc", "MPX.command", "packaging/macos/build.sh", "packaging/macos/native.sh", "deploy/verify-storage.sh", "tools/play", "tools/play-cluster", "deploy/verify.sh", "tools/delivery.sh", "packaging/smoke.sh"], cwd=work, env=env, check=True)
     subprocess.run([sys.executable, "-B", "-m", "unittest", "discover",
                     "-s", "tests", "-t", ".", "-v"], cwd=work, env=env, check=True)
 
@@ -102,18 +131,22 @@ def integration(work, env):
     (local / "demo").symlink_to(demo, target_is_directory=True)
     subprocess.run([sys.executable, "-IB", "tools/bundle.py"], cwd=ROOT, env=env, check=True)
     subprocess.run(["node", "tests/portable.cjs"], cwd=ROOT, env=env, check=True, timeout=120)
-    server = [sys.executable, "-B", "-m", "mpx", "--db", str(local / "test.sqlite")]
-    subprocess.run([*server, "scan", demo], cwd=ROOT, env=env, check=True)
-    folder = [*server[:-1], str(local / 'folder.sqlite')]
-    subprocess.run([*folder, "scan", "--defer-hash", demo], cwd=ROOT, env=env, check=True)
-    queue = [*server[:-1], str(local / 'queue.sqlite')]
-    subprocess.run([*queue, "scan", demo], cwd=ROOT, env=env, check=True)
-    slow = [*server[:-1], str(local / 'slow.sqlite')]
-    subprocess.run([*slow, "scan", "--defer-hash", demo], cwd=ROOT, env=env, check=True)
-    subprocess.run(["node", ROOT / "tests/collection.cjs", *folder, "serve", "--hosted",
-                    *server, "serve", "--queue", *queue, "serve", "--slow", *slow, "serve"],
+    snapshot(work)
+    binary = native(work, env)
+    def new(name, deferred=False):
+        dst = local / name
+        subprocess.run([binary,"index",demo,dst,*(["--defer-hash"] if deferred else [])],
+                       cwd=work,env=env,check=True)
+        return [binary,"serve",dst]
+    server, folder = new("server"), new("folder", True)
+    queue, slow = new("queue"), new("slow", True)
+    subprocess.run(["node", ROOT / "tests/large.cjs"], cwd=work,env=env,check=True,timeout=150)
+    subprocess.run(["node", ROOT / "tests/organize.cjs", *new("organizer")],
+                   cwd=work,env=env,check=True,timeout=90)
+    subprocess.run(["node", ROOT / "tests/collection.cjs", *folder, "--hosted",
+                    *server, "--queue", *queue, "--slow", *slow],
                    cwd=work, env=env, check=True, timeout=100)
-    subprocess.run(["node", ROOT / "tests/player.cjs", *server, "serve"],
+    subprocess.run(["node", ROOT / "tests/player.cjs", *server],
                    cwd=work, env=env, check=True, timeout=120)
 
 
@@ -126,7 +159,7 @@ def main():
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="mpx-check-") as tmp:
         work = Path(tmp).resolve()
-        env = dict(PATH=os.environ["PATH"], HOME=str(work), PYTHONNOUSERSITE="1",
+        env = dict(PATH=os.environ["PATH"], HOME=str(work), RUSTUP_AUTO_INSTALL="0", PYTHONNOUSERSITE="1",
                    PYTHONDONTWRITEBYTECODE="1", TZ="UTC")
         if args.integration:
             for key in ("HOME", "NODE_PATH", "PLAYWRIGHT_BROWSERS_PATH", "XDG_CACHE_HOME"):
