@@ -120,10 +120,29 @@ async function run(){
     assert.match(await p.innerText('#format'),/24 BIT.*48 kHz/i);
     await p.locator('#tracks .track button:last-child').click();
     console.log('Native FLAC, MP3, WAV playback, pause, seek, manual and automatic queue progression passed');
-    await choose('#openFiles',[song]);
+    // Hold the first FLAC read so the old queue can be opened mid-import.
+    await p.evaluate(()=>{
+      const read=Blob.prototype.arrayBuffer;
+      Blob.prototype.arrayBuffer=function(...args){
+        Blob.prototype.arrayBuffer=read;
+        return new Promise(resolve=>{window.resumeImport=()=>resolve(read.apply(this,args));});
+      };
+    });
+    await p.locator('#files').setInputFiles(song);
+    await p.waitForFunction(()=>typeof window.resumeImport==='function');
+    await p.click('#queue');
+    assert.equal(await p.locator('dialog li').count(),1);
+    await p.evaluate(()=>window.resumeImport());
     await p.waitForFunction(()=>document.querySelector('#status').textContent==='1 release · 1 track');
     assert.equal(await p.innerText('#count'),'');
     assert.ok(await p.evaluate(()=>document.querySelector('audio').paused&&!document.querySelector('audio').hasAttribute('src')));
+    assert.equal(await p.locator('dialog[open]').count(),0,'Previous queue still open after replacement');
+    assert.equal(await p.locator('dialog li').count(),0,'Stale queue actions still attached');
+    await p.click('#play');
+    await p.waitForFunction(playback);
+    assert.equal(await p.innerText('#song'),'Light Between Islands');
+    await p.click('#toggle');
+    console.log('Opening the previous queue during replacement left only the new selection playable');
     await p.locator('#hero img').evaluate(img=>img.decode());
     assert.equal(await p.innerText('#artist'),'Iona Lume');
     await choose('#openFiles',[bare]);
