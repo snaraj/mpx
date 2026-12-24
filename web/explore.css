@@ -464,3 +464,18 @@
   .collection-pages {column-gap:7px}
   .collection-pages button:first-child,.collection-pages button:last-child {order:1;flex:1 1 42%}
 }
+
+.explore .folio-edited {
+  color:var(--muted);
+  font:12px/1.65 var(--mono);
+  margin:0 0 22px;
+  padding:8px 12px;
+  border-inline-start:2px solid var(--orange);
+  background:var(--wash);
+}
+.explore .lyric-line.active .lyric-part.sounding {
+  text-decoration:underline;
+  text-decoration-color:var(--orange);
+  text-decoration-thickness:.11em;
+  text-underline-offset:.19em;
+}

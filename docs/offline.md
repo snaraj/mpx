@@ -1,0 +1,57 @@
+# Offline copies
+
+In the Mac player or browser, open a recording and choose **Save offline**.
+**Save album** saves the whole release, including tracks hidden by a search.
+Wait for the collection to finish loading first. Open a playlist and choose
+**Save playlist offline** to save the recordings in its current revision.
+Repeated tracks need only one copy. Saving leaves playback, the queue and
+the playlist unchanged.
+
+Downloads run one recording at a time. **Cancel download** stops the batch.
+Completed copies stay available in **Offline**. Use **Incomplete downloads**
+to **Resume** the interrupted recording or **Discard** its stored ranges.
+To finish a batch after a cancellation, error or app restart, save the album
+or playlist again. Existing versions keep their local edits. A changed source
+requires a new download. Discard its old incomplete version to reclaim space.
+
+In **Offline**, choose **Edit copy** to change a title locally. For FLAC this
+also replaces the title in the playable copy's Vorbis comments. To delete the
+selected version and its edits, choose **Remove copy**, then **Remove from
+device**. Other versions, shared covers still in use and source files remain
+intact.
+
+## Storage and verification
+
+- Copies belong to the current device, profile and source origin. Clearing
+  website data or storage eviction can remove them. Private windows may
+  discard data on exit. Keep the source library backed up.
+- IndexedDB upgrades existing single-Blob copies in place. Close older player
+  windows and reload if they block an upgrade. On a quota error, free device
+  storage, discard unwanted partial copies and retry.
+- A checkpoint advances in the same transaction as its 512 KiB range.
+  Responses must match the requested range, total length, media type and
+  byte count. A new writer takes over the exact track and SHA-256 version.
+  A stale response cannot advance or publish its replacement.
+- Every completion reads the stored ranges in order and checks the entire
+  recording against the source SHA-256, including any resumed prefix. A bad
+  digest discards the partial audio. A failed cover check leaves the audio
+  unpublished for retry. The catalog, audio descriptor and verified cover
+  become visible together.
+- The Mac scheme and browser use the same incremental verifier even where
+  WebCrypto is unavailable. Download and verification buffers are bounded
+  independently of track size. Artwork is limited to 8 MiB. Playback composes
+  a Blob on demand. Browser Blob backing, playback memory and available
+  storage depend on the engine and device. The Mac playback fallback also
+  requires a complete, natively verified response Blob.
+
+## Targeted checks
+
+Run `node tests/offline.cjs --hash-only` to compare SHA-256 padding and the
+512 MiB bit-length boundary with Node using one reusable block.
+
+For the graphical test, run `node tests/offline.cjs BINARY serve INDEX`
+with the QA Playwright environment and a disposable, fully indexed demo.
+The test uses the existing intercepted player routes and local child-process
+pipes. It drives the app without starting playback, checks interruption and
+resume, corrupt data, stale writes, local edits, cancellation, album and
+playlist saves, and confirmed removal. It uses a read-only playlist fixture.

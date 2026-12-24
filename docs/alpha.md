@@ -1,0 +1,24 @@
+# MPX 0.2.0 listening and recovery checks
+
+Start with an indexed folder or a connected private library. Keep the server and controllers on the same version. Back up the catalog before changing versions. A 0.1 controller cannot manage shared lists or seek another player. Old lists remain private and existing offline copies upgrade on opening the player. Close other windows during the upgrade. A previous client may be unable to open the upgraded device store.
+
+## Listen on two screens
+
+1. On one controller start a recording, seek into it and queue the same track twice. Open **Playback** on the second controller. Check that the first keeps playing.
+2. Choose **Take over here**. Check that the old output stops and the new output resumes from the last reported position. Pause and transfer back. Paused playback should stay paused. See [position sampling and lease expiry](continuity.md).
+3. Create a playlist with **Sync with this library** selected. Reopen Playlists on the second controller. Reorder and save on one side, then try to save an older revision on the other. Reopen after a conflict. Check the original edit and both duplicates survive.
+4. Clear the sync checkbox for a device-only list. **Copy to library** makes a separate shared list. Shared edits require a connection. Everyone controlling the same library can see and change shared lists. Each playlist holds up to 500 entries. Reopening refreshes the list.
+5. [Save an album or playlist](offline.md), interrupt the transfer, resume and disconnect. Play a saved copy, edit its title and compare the source. Saving snapshots the recordings. Adding an entry later does not automatically download it.
+6. Try [Gapless](gapless.md) with consecutive compatible FLAC tracks. Check the joins and stop the selection before testing ordinary queue controls. Inspect the release, credits, local lyrics and [artist and metadata views](organizing.md). Missing credits or lyrics require a source.
+
+## Phone playback and Windows updates
+
+The [portable player](portable.md) can play selected files entirely on the phone. A compatible browser can remember them on that device. It has no transport to the hosted library. A device needs an authorized connected player for server streaming and handoff. Browser emulation cannot establish performance on a physical phone.
+
+Use the [incremental watcher](transfer.md#incremental-import) for a verified read-only music share. Disconnect the share during import and restore it. Check that completed copies survive, conflicts remain untouched and the importer retries unpublished batches.
+
+## Deployment and recovery
+
+Run [the independent delivery checks](ci.md) before selecting an image. Keep one writer. [Local reconciliation](cluster.md) and [Flux](flux.md) are mutually exclusive. Flux requires an existing approved source, staging and service account. Offline evidence checks cannot activate a controller or prove cluster recovery.
+
+[Back up and rehearse recovery](recovery.md) into empty private storage. Check the manifest independently, then validate a fresh index and playback before switching. Rolling back an image cannot recover missing media or reverse an incompatible catalog migration. Keep the previous volume intact.

@@ -1,4 +1,4 @@
-// Playlists belong to this browser profile. Only the playing queue is shared.
+// Legacy and explicitly private playlists stay on this device. Shared lists live in the active library.
 const LIMIT=500;
 const validId=id=>typeof id==='string' && /^[a-zA-Z0-9-]{1,64}$/.test(id);
 const source=t=>t && !t.sourceId && validId(t.id);
@@ -39,7 +39,7 @@ async function readLists(){
 
 // Check the visible revision under the same writer lock as put/delete.
 // A play request only checks freshness and never modifies the stored list.
-function commit(before,after){
+function localCommit(before,after){
   return storage(after===undefined?'readonly':'readwrite',(store,done)=>{
     if(!before){
       store.add(after);
@@ -56,7 +56,33 @@ function commit(before,after){
   });
 }
 
-export function lists({panel,button,el,notify,command,track,remote,getState,getItems,lyrics,artist}){
+export function lists({saveList,call,panel,button,el,notify,command,track,remote,getState,getItems,lyrics,artist}){
+  // A connection failure must never turn a library change into a device edit.
+  async function commit(before,after){
+    const item=before||after;
+    if(!item.shared)return localCommit(before,after);
+    const args={id:item.id,expected:before?.rev??null,
+      action:after===undefined?'check':after===null?'delete':'put'};
+    if(after){
+      const {id,name,rev,tracks}=after;
+      args.list={id,name,rev,tracks};
+    }
+    try{
+      const response=await call('playlists',args);
+      return response?.[after===undefined?'current':'saved']===true;
+    }catch(error){
+      if(error?.code==='changed')return false;
+      if(error?.code==='duplicate')throw new DOMException('Duplicate name','ConstraintError');
+      throw error;
+    }
+  }
+  async function publish(list,p){
+    const shared={...list,shared:true,id:crypto.randomUUID(),rev:0};
+    if(!await commit(list,undefined))return catalog(null,'Device playlist changed. Try again.');
+    if(!p.live())return;
+    if(!await commit(null,shared))return catalog(null,'Library changed. Check the latest playlists.');
+    if(p.live())return detail(shared,'Copied to this library. The device version is independent.');
+  }
   function page(title,view){
     const body=panel(title),dialog=body.closest('dialog');
     const root=el('div',null,'mpx-lists'),status=el('p',null,'ml-status');
@@ -80,7 +106,7 @@ export function lists({panel,button,el,notify,command,track,remote,getState,getI
       catch(error){
         message(error?.name==='ConstraintError'?'That name is already in use. Choose another.':
           error?.name==='QuotaExceededError'?'Device storage is full. Free some space and retry.':
-          'Could not access playlists on this device. Reopen Playlists to retry.');
+          'Check the library connection and track availability. Reopen Playlists to check the last change.');
       }finally{root.removeAttribute('aria-busy');}
     }
     function action(key,text,work,style=''){
@@ -115,11 +141,22 @@ export function lists({panel,button,el,notify,command,track,remote,getState,getI
   function catalog(t=null,note=''){
     const p=page(t?'Add to playlist':'Playlists',t?'add':'playlists');
     if(t)p.root.append(summary(t));
-    const line=el('div','On this device','ml-label');
-    p.root.append(bar(line,p.action('create','New playlist',()=>editor(null,t),'ml-primary')));
+    const line=el('div','This device','ml-label');
+    let shared=false;
+    p.root.append(bar(line,p.action('create','New playlist',()=>editor(null,t,shared),'ml-primary')));
     p.message(note||'Loading playlists…');
     return p.run(async()=>{
-      const data=await readLists();
+      const [local,remoteLists]=await Promise.allSettled([
+        readLists(),call('playlists',{action:'list'})
+      ]);
+      const lists=remoteLists.value?.lists;
+      shared=Array.isArray(lists)&&lists.every(validList);
+      if(!shared&&!local.value)throw Error('Unavailable');
+      const data=[...(shared?lists.map(l=>({...l,shared:true})):[]),
+        ...(local.value||[]).map(l=>({...l,shared:false}))];
+      data.sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}));
+      line.textContent=shared?'Library playlists':'This device · library sync unavailable';
+      if(!local.value)note=note||'Device playlists unavailable.';
       if(!p.live())return;
       p.message(note);
       if(!data.length){
@@ -138,7 +175,7 @@ export function lists({panel,button,el,notify,command,track,remote,getState,getI
         b.disabled=!!full;
         const icon=el('span',t?'+':'›','ml-mark');
         icon.setAttribute('aria-hidden','true');
-        b.append(el('strong',list.name),el('small',full?'Full · 500 tracks':count(list.tracks.length)),icon);
+        b.append(el('strong',list.name),el('small',(list.shared?'Library · ':'Device · ')+(full?'Full · 500 tracks':count(list.tracks.length))),icon);
         choices.append(b);
       }
       p.root.append(choices);
@@ -149,11 +186,11 @@ export function lists({panel,button,el,notify,command,track,remote,getState,getI
     const next=changes&&{...list,...changes,rev:list.rev+1};
     const ok=await commit(list,next);
     if(!p.live())return;
-    if(!ok)return catalog(t,'Playlist changed in another window. Review the latest version and try again.');
+    if(!ok)return catalog(t,'Playlist changed on another player. Review the latest version and try again.');
     success(next);
   }
 
-  function editor(list,t){
+  function editor(list,t,shared=false){
     const p=page(list?'Rename playlist':'New playlist',list?'rename':'new');
     if(t)p.root.append(summary(t));
     const form=el('form',null,'ml-form'),label=el('label','Playlist name','ml-label');
@@ -161,6 +198,13 @@ export function lists({panel,button,el,notify,command,track,remote,getState,getI
     input.type='text';input.name='playlist';input.maxLength=80;
     input.autocomplete='off';input.value=list?.name||'';
     label.append(input);
+    let scope;
+    if(!list&&shared){
+      scope=el('input');scope.type='checkbox';scope.checked=true;
+      const label=el('label',null,'ml-label');
+      label.append(scope,' Sync with this library and its connected players');
+      form.append(label);
+    }
     const submit=p.action('save',list?'Save changes':t?'Create and add':'Create playlist',null,'ml-primary');
     form.onsubmit=event=>{
       event.preventDefault();
@@ -171,8 +215,8 @@ export function lists({panel,button,el,notify,command,track,remote,getState,getI
           input.focus();return;
         }
         if(list)return edit(p,list,{name},next=>detail(next,'Playlist renamed.'));
-        const next={id:crypto.randomUUID(),rev:0,name,tracks:t?[t.id]:[]};
-        await commit(null,next);
+        const next={id:crypto.randomUUID(),rev:0,name,tracks:t?[t.id]:[],shared:!!scope?.checked};
+        if(!await commit(null,next))return catalog(t,'Library changed. Reopen the playlist.');
         if(!p.live())return;
         if(t)p.finish('Added to '+name);
         else detail(next);
@@ -185,7 +229,7 @@ export function lists({panel,button,el,notify,command,track,remote,getState,getI
 
   function confirmDelete(list){
     const p=page('Delete playlist?','delete');
-    p.root.append(el('p','“'+list.name+'” will be removed from this device. Your music and queue will stay intact.'),
+    p.root.append(el('p','“'+list.name+'” will be removed from '+(list.shared?'this library and all connected players':'this device')+'. Your music and queue will stay intact.'),
       bar(p.action('cancel','Cancel',()=>detail(list)),
           p.action('confirm-delete','Delete playlist',()=>edit(p,list,null,()=>catalog(null,'Playlist deleted.')),'ml-danger')));
   }
@@ -258,7 +302,7 @@ export function lists({panel,button,el,notify,command,track,remote,getState,getI
     const play=p.action('play','Play playlist',async()=>{
       const snap=snapshot();
       if(!await commit(list,undefined)){
-        if(p.live())return catalog(null,'Playlist changed in another window. Review it before playing.');
+        if(p.live())return catalog(null,'Playlist changed on another player. Review it before playing.');
         return;
       }
       if(!p.live())return;
@@ -268,9 +312,21 @@ export function lists({panel,button,el,notify,command,track,remote,getState,getI
       else p.message('Could not start this playlist. Check the connection and track availability, then retry.');
     },'ml-primary');
     play.disabled=!list.tracks.length;
+    const offline=p.action('offline','Save playlist offline',async()=>{
+      if(!await commit(list,undefined)){
+        if(p.live())return catalog(null,'Playlist changed. Review the latest version before saving.');
+        return;
+      }
+      if(!p.live())return;
+      p.root.closest('dialog')?.close();
+      void saveList(list.tracks.slice());
+    });
+    offline.disabled=!saveList||!list.tracks.length;
     p.root.append(bar(p.action('back','‹ Playlists',()=>catalog(),'ml-link'),
       el('span',count(list.tracks.length),'ml-label')),
-      bar(play,p.action('rename','Rename',()=>editor(list)),p.action('delete','Delete',()=>confirmDelete(list),'ml-danger')));
+      bar(play,offline,p.action('rename','Rename',()=>editor(list)),p.action('delete','Delete',()=>confirmDelete(list),'ml-danger')));
+    p.root.append(el('small',list.shared?'Synced with this library':'Only on this device','ml-hint'));
+    if(!list.shared)p.root.append(p.action('publish','Copy to library',()=>publish(list,p)));
     if(!list.tracks.length){
       p.root.append(el('p','Choose Add to playlist on a track in your collection to fill this playlist.','ml-empty'));
       return;

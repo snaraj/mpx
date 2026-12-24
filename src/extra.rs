@@ -93,7 +93,54 @@ fn decode_sidecar(bytes: &[u8]) -> Option<String> {
     (!text.contains('\0') && !text.trim_matches(space).is_empty()).then_some(text)
 }
 
-pub fn lyrics(tags: &Value, sidecar: impl FnOnce() -> Result<Option<Vec<u8>>>) -> Result<Value> {
+// Recognize the line markers understood by Explore. Preserve the original
+// text (including headers, offsets, inline timing and translations) verbatim.
+fn timed(text: &str) -> bool {
+    for raw in text.split(['\n', '\r']) {
+        let line = raw.trim().trim_start_matches('\u{feff}').trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((stamp, body)) = line.strip_prefix('[').and_then(|s| s.split_once(']')) else {
+            return false;
+        };
+        let Some((minutes, rest)) = stamp.split_once(':') else {
+            return false;
+        };
+        if matches!(
+            minutes.to_ascii_lowercase().as_str(),
+            "ar" | "al" | "ti" | "au" | "by" | "re" | "ve" | "length" | "offset" | "la"
+        ) {
+            continue;
+        }
+        let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        let (sec, fraction) = rest
+            .split_once(['.', ':'])
+            .map_or((rest, None), |(s, f)| (s, Some(f)));
+        if !(1..=5).contains(&minutes.len())
+            || !digits(minutes)
+            || sec.len() != 2
+            || !digits(sec)
+            || sec >= "60"
+            || fraction.is_some_and(|f| !(1..=3).contains(&f.len()) || !digits(f))
+        {
+            return false;
+        }
+        if !body.trim().is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn lyrics(
+    tags: &Value,
+    prefer_timed: bool,
+    sidecar: impl FnOnce() -> Result<Option<Vec<u8>>>,
+) -> Result<Value> {
+    let reply =
+        |text: &str, source: &str| object([("text", text.into()), ("source", source.into())]);
+    let mut plain = None;
     for (key, values) in fields(tags) {
         if matches!(
             key.as_str(),
@@ -101,24 +148,62 @@ pub fn lyrics(tags: &Value, sidecar: impl FnOnce() -> Result<Option<Vec<u8>>>) -
                 | "uslt"
                 | "unsyncedlyrics"
                 | "unsynchronizedlyrics"
+                | "unsynchronisedlyrics"
                 | "syncedlyrics"
                 | "synchronizedlyrics"
+                | "synchronisedlyrics"
                 | "lrc"
                 | "©lyr"
         ) {
-            if let Some(text) = strings(values).find(|s| s.len() <= MAX_LYRICS && !s.contains('\0'))
-            {
-                return Ok(object([
-                    ("text", text.into()),
-                    ("source", "embedded".into()),
-                ]));
+            for text in strings(values).filter(|s| s.len() <= MAX_LYRICS && !s.contains('\0')) {
+                if !prefer_timed || timed(text) {
+                    return Ok(reply(text, "embedded"));
+                }
+                plain.get_or_insert(text);
             }
         }
     }
-    Ok(match sidecar()?.as_deref().and_then(decode_sidecar) {
-        Some(text) => object([("text", text.into()), ("source", "sidecar".into())]),
-        None => object([("text", "".into()), ("source", "none".into())]),
-    })
+    // Only consult the sibling when requested or when no embedded text
+    // exists. A missing or unreadable optional file cannot hide local tags.
+    let side = match sidecar() {
+        Ok(bytes) => bytes.as_deref().and_then(decode_sidecar),
+        Err(_) if plain.is_some() => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(text) = side.filter(|s| plain.is_none() || timed(s)) {
+        return Ok(reply(&text, "sidecar"));
+    }
+    Ok(plain.map_or_else(|| reply("", "none"), |s| reply(s, "embedded")))
+}
+
+// Album-scoped text may be present on only one copy in a release. Keep
+// comments, biographies and track descriptions private to their own fields.
+pub fn album_notes(tags: &Value, out: &mut Vec<Value>) {
+    for (key, values) in fields(tags) {
+        if !matches!(
+            key.as_str(),
+            "albumdescription"
+                | "albumnotes"
+                | "linernotes"
+                | "albumreview"
+                | "albumcomment"
+                | "releasenotes"
+        ) {
+            continue;
+        }
+        for raw in strings(values) {
+            if out.len() == 4 {
+                return;
+            }
+            let text = raw.trim();
+            if text.len() <= 8192
+                && !text.contains('\0')
+                && !out.iter().any(|s| s.as_str() == Some(text))
+            {
+                out.push(text.into());
+            }
+        }
+    }
 }
 
 fn ip_literal(host: &str) -> bool {
@@ -254,6 +339,9 @@ pub fn artist(name: &str, records: impl Iterator<Item = Value>) -> Result<Value>
     let mut labels = First::<64>::default();
     let mut credits = First::<64>::default();
     let mut links = First::<16>::default();
+    let mut notes = First::<4>::default();
+    let mut aliases = First::<16>::default();
+    let mut origins = First::<16>::default();
     let mut bio: Option<(Position, String)> = None;
 
     for record in records {
@@ -305,12 +393,19 @@ pub fn artist(name: &str, records: impl Iterator<Item = Value>) -> Result<Value>
                             bio = Some((at.clone(), value.chars().take(8192).collect()));
                         }
                     }
+                    "artistnotes" | "artistdescription" | "artistcomment"
+                        if value.len() <= 8192 && !value.contains('\0') =>
+                    {
+                        notes.add(&at, value);
+                    }
                     "artisturl" | "artistwebsite" | "website" | "url" | "woar" | "www" => {
                         if web_link(value) {
                             links.add(&at, value);
                         }
                     }
                     _ if value.chars().nth(256).is_some() => {}
+                    "artistalias" | "artistaliases" | "artistaka" => aliases.add(&at, value),
+                    "artistcountry" | "artistorigin" | "artistlocation" => origins.add(&at, value),
                     "genre" => genres.add(&at, value),
                     "label" | "recordlabel" | "organization" | "publisher" => {
                         labels.add(&at, value)
@@ -325,7 +420,7 @@ pub fn artist(name: &str, records: impl Iterator<Item = Value>) -> Result<Value>
             }
         }
     }
-    Ok(object([
+    let mut result = object([
         ("name", name.into()),
         ("tracks", tracks.into()),
         ("releases", releases.len().into()),
@@ -338,7 +433,19 @@ pub fn artist(name: &str, records: impl Iterator<Item = Value>) -> Result<Value>
         ("credits", credits.sorted()),
         ("bio", bio.map(|(_, text)| text).unwrap_or_default().into()),
         ("links", links.sorted()),
-    ]))
+    ]);
+    if let Value::Object(fields) = &mut result {
+        for (name, values) in [
+            ("artist_notes", notes.sorted()),
+            ("aliases", aliases.sorted()),
+            ("origins", origins.sorted()),
+        ] {
+            if values.as_array().is_some_and(|a| !a.is_empty()) {
+                fields.insert(name.into(), values);
+            }
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -367,7 +474,7 @@ mod tests {
         ] {
             let tags = object([(key, list(&["   ", "bad\0text", raw]))]);
             assert_eq!(
-                lyrics(&tags, || Err("changed")),
+                lyrics(&tags, false, || Err("changed")),
                 Ok(object([
                     ("text", raw.into()),
                     ("source", "embedded".into())
@@ -377,7 +484,9 @@ mod tests {
         let at_limit = "é".repeat(MAX_LYRICS / 2);
         let tags = object([("lyrics", list(&[&at_limit]))]);
         assert_eq!(
-            lyrics(&tags, || Err("missing")).unwrap().get("source"),
+            lyrics(&tags, false, || Err("missing"))
+                .unwrap()
+                .get("source"),
             Some(&"embedded".into())
         );
     }
@@ -403,13 +512,16 @@ mod tests {
                 .collect(),
         ] {
             assert_eq!(
-                lyrics(&tags, || Ok(Some(bytes))),
+                lyrics(&tags, false, || Ok(Some(bytes))),
                 Ok(object([("text", raw.into()), ("source", "sidecar".into())]))
             );
         }
-        assert_eq!(lyrics(&tags, || Err("unavailable")), Err("unavailable"));
+        assert_eq!(
+            lyrics(&tags, false, || Err("unavailable")),
+            Err("unavailable")
+        );
         let none = object([("text", "".into()), ("source", "none".into())]);
-        assert_eq!(lyrics(&tags, || Ok(None)), Ok(none.clone()));
+        assert_eq!(lyrics(&tags, false, || Ok(None)), Ok(none.clone()));
         for bytes in [
             vec![],
             vec![0xff],
@@ -419,7 +531,7 @@ mod tests {
             b"\n \t".to_vec(),
             vec![b'X'; MAX_LYRICS + 1],
         ] {
-            assert_eq!(lyrics(&tags, || Ok(Some(bytes))), Ok(none.clone()));
+            assert_eq!(lyrics(&tags, false, || Ok(Some(bytes))), Ok(none.clone()));
         }
     }
 

@@ -177,7 +177,7 @@ mod daemon {
                         request.get("op"),
                         &[
                             "search", "detail", "lyrics", "artist", "cover", "previews", "read",
-                            "state", "control",
+                            "state", "control", "playlists", "organize",
                         ],
                     )
                 };

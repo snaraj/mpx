@@ -343,7 +343,7 @@ class Budget:
     def __init__(self, root, capacity_mib):
         self.block = max(os.fstatvfs(root).f_frsize, 4096)
         self.remaining = capacity_mib * MIB - RESERVE
-        self.entries = MAX_ENTRIES
+        self.entries = self.remaining // self.block  # capacity bounds the complete inventory
         self.inventory(root, 0)
 
     def allocation(self, size):
@@ -498,9 +498,11 @@ def copy(root, items, command, report, timeout=120):
             os.set_blocking(proc.stdin.fileno(), False)
             outbound = Pipe(proc.stdin, timeout, writing=True)
             inbound = Pipe(proc.stdout, timeout)
+            outcomes = []
             for item in items:
                 check(item.size <= MAX_FILE)
                 result = offer(root, item, outbound, inbound)
+                outcomes.append(result)
                 report[result] += 1
                 if result == "copied":
                     report["copied_bytes"] += item.size
@@ -508,6 +510,7 @@ def copy(root, items, command, report, timeout=120):
             check(read(inbound) == "done")
             proc.stdin.close()
             check(proc.wait(timeout=10) == 0)
+            return outcomes
         finally:
             # Prompt EOF lets the peer clean up an interrupted file.
             try:

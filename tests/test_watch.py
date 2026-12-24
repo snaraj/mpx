@@ -1,0 +1,70 @@
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from tools import transfer, watch
+from tests.test_transfer import fixture, CLI
+
+
+class WatchTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.music = self.root / "music"
+        self.music.mkdir()
+        self.dest = self.root / "received"
+        self.state = self.root / "state"
+        self.verify = Mock()
+        self.publish = Mock()
+        self.receiver = CLI + ["receive", str(self.dest)]
+
+    def cycle(self):
+        return watch.cycle(self.music, self.state, self.verify, self.receiver,
+                           self.publish, batch_size=2)
+
+    def test_quiet_partial_add_conflict_sidecar_and_disconnection(self):
+        track = fixture(self.music / "A" / "1.flac", b"fLaCfixture")
+        fixture(self.music / "A" / "wait.mp3", age=0)
+        fixture(self.music / "A" / "other.lrc")
+        fixture(self.music / "B" / "bad.flac", b"bad")
+        (self.music / "redirect").symlink_to(self.root)
+        result = self.cycle()
+        self.assertEqual([result[k] for k in ("copied","deferred","rejected")], [1,1,1])
+        self.assertEqual(self.cycle()["unchanged"], 1)
+        self.publish.assert_called_once()
+        fixture(self.music / "A" / "1.lrc")
+        self.assertEqual(self.cycle()["copied"], 1)
+        fixture(track, b"fLaCother")
+        self.assertEqual(self.cycle()["conflicts"], 1)
+        track.unlink()
+        self.cycle()
+        self.assertEqual((self.dest / "A/1.flac").read_bytes(), b"fLaCfixture")
+        self.verify.side_effect = RuntimeError()
+        with self.assertRaises(RuntimeError):
+            self.cycle()
+
+    def test_resume_after_lost_publication(self):
+        fixture(self.music / "1.mp3")
+        self.publish.side_effect = RuntimeError()
+        with self.assertRaises(RuntimeError):
+            self.cycle()
+        self.publish.side_effect = None
+        result = self.cycle()
+        self.assertEqual((result["published"],result["skipped"]), (1,1))
+        self.assertEqual(self.cycle()["unchanged"], 1)
+
+    def test_batch_budget_is_not_a_library_limit(self):
+        for i in range(9):
+            fixture(self.music / str(i) / "1.mp3")
+        with patch.object(transfer, "MAX_ENTRIES", 3):
+            self.assertEqual(self.cycle()["published"], 9)
+        self.assertEqual(self.publish.call_count, 5)
+
+    def test_deny_insecure_checkpoint(self):
+        self.state.mkdir()
+        os.chmod(self.state, 0o755)
+        with self.assertRaises(transfer.Invalid):
+            self.cycle()

@@ -21,7 +21,8 @@ async function command(page,action,selector){
     const data=r.request().postDataJSON();
     return data.op==='control'&&data.action===action;
   });
-  await page.locator(selector).click();
+  if(typeof selector==='function')await selector();
+  else await page.locator(selector).click();
   const reply=await (await response).json();
   assert.ok(reply.ok,JSON.stringify(reply));
   return reply.result;
@@ -29,6 +30,15 @@ async function command(page,action,selector){
 async function observed(page,rev){
   await page.waitForResponse(async r=>r.url().endsWith('/api')&&r.ok()&&
     r.request().postDataJSON().op==='state'&&(await r.json()).result.rev===rev);
+}
+async function remoteSeek(page,seconds){
+  return command(page,'seek',()=>page.locator('#seek').evaluate((bar,seconds)=>{
+    if(bar.disabled)throw Error('Remote seek unavailable');
+    const parts=document.querySelector('#duration').textContent.split(':').map(Number);
+    bar.value=100*seconds/(parts[0]*60+parts[1]);
+    bar.dispatchEvent(new Event('input',{bubbles:true}));
+    bar.dispatchEvent(new Event('change',{bubbles:true}));
+  },seconds));
 }
 async function bufferingHandoff(p,q,second){
   // Hold the new owner's first media bytes while the old owner takes it back.
@@ -121,21 +131,66 @@ async function transportRecovery(p,q,bridge,second){
   }
   console.log('queue edits preserve position and both repeated occurrences restart');
 
-  // Both clients already hold this occurrence. Explicit take must start at zero.
+  // Both clients hold the same repeated occurrence. Checkpoint progress can
+  // advance the other controller's timeline without invalidating queue edits.
   await seek();
+  await q.waitForFunction(()=>Number(document.querySelector('#elapsed').textContent.split(':')[1])>=9);
+  const atNine=await state();
+  assert.ok(atNine.position_ms>=9000&&atNine.position_seq>0);
+  const jumped=await remoteSeek(q,5);
+  assert.equal(jumped.owner,before.owner);
+  assert.equal(jumped.occurrence,atNine.occurrence);
+  assert.equal(jumped.seek_rev,jumped.rev);
+  assert.equal(jumped.rev,atNine.rev+1);
+  assert.ok(jumped.position_ms>=4900&&jumped.position_ms<6000);
+  await p.waitForFunction(ms=>{
+    const a=document.querySelector('audio');
+    return !a.paused&&!a.seeking&&a.currentTime>=ms/1000-0.1&&a.currentTime<8;
+  },jumped.position_ms);
+  assert.ok(await q.evaluate(()=>document.querySelector('audio').paused));
+  const late=await bridge.call({op:'control',action:'position',client:atNine.owner,
+    rev:atNine.rev,track:atNine.track,occurrence:atNine.occurrence,
+    position_seq:atNine.position_seq,position_ms:atNine.position_ms+1000});
+  assert.deepEqual(late,{ok:false,error:'changed'});
   await q.locator('#device').click();
   const moved=await command(q,'take','dialog button.action:first-of-type');
-  await q.waitForFunction(audioPlaying);
+  assert.equal(moved.occurrence,jumped.occurrence);
+  assert.ok(moved.position_ms>=jumped.position_ms);
+  await q.waitForFunction(ms=>{
+    const a=document.querySelector('audio');
+    return !a.paused&&!a.seeking&&a.currentTime>=ms/1000-0.1;
+  },moved.position_ms);
   await observed(p,moved.rev);
   await p.waitForFunction(()=>document.querySelector('audio').paused);
+  const stale=await bridge.call({op:'control',action:'position',client:before.owner,
+    track:moved.track,occurrence:moved.occurrence,rev:moved.rev,
+    position_seq:moved.position_seq,position_ms:moved.position_ms+1000});
+  assert.deepEqual(stale,{ok:false,error:'changed'});
+
+  const pausedThere=await command(p,'pause','#toggle');
+  await observed(q,pausedThere.rev);
+  await q.waitForFunction(()=>document.querySelector('audio').paused);
+  const pausedSeek=await remoteSeek(p,7);
+  assert.equal(pausedSeek.playing,false);
+  await q.waitForFunction(ms=>{
+    const a=document.querySelector('audio');
+    return a.paused&&!a.seeking&&Math.abs(a.currentTime-ms/1000)<0.15;
+  },pausedSeek.position_ms);
+  const attempts=await p.evaluate(()=>window.playAttempts);
   await p.locator('#device').click();
   const returned=await command(p,'take','dialog button.action:first-of-type');
   assert.equal(returned.occurrence,moved.occurrence);
-  await p.waitForFunction(audioPlaying);
-  assert.ok(await p.evaluate(()=>document.querySelector('audio').currentTime<4),
-    'retaking the same occurrence resumed stale position');
+  assert.equal(returned.position_ms,pausedSeek.position_ms);
+  assert.equal(returned.playing,false);
+  await observed(p,returned.rev);
+  assert.equal(await p.evaluate(()=>window.playAttempts),attempts,'paused takeover tried to play');
+  await command(p,'play','#toggle');
+  await p.waitForFunction(ms=>{
+    const a=document.querySelector('audio');
+    return !a.paused&&!a.seeking&&a.currentTime>=ms/1000-0.1;
+  },returned.position_ms);
   await q.waitForFunction(()=>document.querySelector('audio').paused);
-  console.log('same occurrence retaken from the start by the original owner');
+  console.log('owner checkpoints, remote seeks, stale reports and playing/paused handoffs passed');
   await bufferingHandoff(p,q,second);
 
   // Limit q's search so the handoff target is absent from its metadata cache.

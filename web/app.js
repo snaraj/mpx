@@ -1,4 +1,5 @@
-import {savedItems,localAudio,localCover,audioUrl,save,rename} from './local.js';
+import {installGapless} from './gapless.js';
+import {savedItems,localAudio,localCover,audioUrl,save,rename,offlineControls} from './local.js';
 import {sleeve,dropSleeve,resetSleeves,labels,restored,saveLabels,shelfHint,primeShelf} from './visual.js';
 import {organize} from './organize.js';
 import {lists} from './lists.js';
@@ -29,15 +30,72 @@ const ownsTurn=()=>!isLocal&&state.owner===id&&state.playing&&!pendingPause;
 const loadedTurn=()=>current?.id===state.track&&loadedOccurrence===state.occurrence;
 const awaitingStart=()=>ownsTurn()&&(!loadedTurn()||!!preparing||!!pendingEnd);
 const remote=()=>state.owner&&state.owner!==id&&!isLocal;
-const collection=lists({panel,button,el,notify,command,track,remote,getState:()=>state,getItems:()=>items,
+const ownsSource=()=>!isLocal&&state.owner===id&&loadedTurn();
+const checkpoint=()=>state.position_ms??0;
+const cursorFields=()=>({track:state.track,occurrence:state.occurrence});
+let lastReport=-Infinity,alignment=null,alignedSource='',scrub=null,scrubTimer;
+const transfers=offlineControls({
+  button,el,panel,notify,selected:()=>selected,offline:()=>view==='saved',
+  album:()=>libraryComplete&&selected?albumTracks(selected,false):null,
+  busy:value=>{
+    busy=value;
+    if(busy)$('download').disabled=true;
+    else updateControls();
+  },
+  detail:async(item,signal)=>{
+    if(typeof item!=='string')return verifiedDetail(item,signal);
+    const pinned=cache.get(item);
+    if(pinned)return verifiedDetail(pinned,signal);
+    const record=await call('detail',{track:item,prepare:true},signal);
+    if(record.id!==item)throw Error('Recording changed. Refresh the library and try again.');
+    return record;
+  },
+  refresh:async removed=>{
+    if(removed&&isLocal&&current?.id===removed.id){
+      ++loading;
+      audio.pause();
+      if(audio.src.startsWith('blob:'))URL.revokeObjectURL(audio.src);
+      audio.removeAttribute('src');
+      audio.load();
+      current=null;
+      $('song').textContent='Ready to play';
+      $('by').textContent=$('format').textContent='';
+      $('thumb').replaceChildren();
+      delete $('thumb').dataset.key;
+    }
+    saved=await savedItems();
+    if(removed?.cover&&!saved.some(t=>t.cover===removed.cover)&&artUrls.has(removed.cover)){
+      URL.revokeObjectURL(artUrls.get(removed.cover));
+      artUrls.delete(removed.cover);
+    }
+    if(view==='saved')await browse();
+    updateControls();
+  },
+});
+const collection=lists({saveList:transfers.batch,call,panel,button,el,notify,command,track,remote,getState:()=>state,getItems:()=>items,
   lyrics:t=>details.lyrics(t),artist:t=>details.artist(t)});
 const details=explore({panel,el,button,call,audio,select,items:()=>items,current:()=>current,remote,
   localCover,format,partial:()=>!libraryComplete});
+const gapless=installGapless({
+  audio,call,audioUrl,panel,button,el,attr,icon,time,now,notify,updateControls,
+  state:()=>state,selected:()=>selected,libraryView:()=>view==='library',
+  album:()=>selected&&view==='library'?albumTracks(selected,false):[],
+  ready:()=>view==='library'&&libraryComplete&&online&&!changing&&!busy&&!scrub&&
+    !pendingPause&&!pendingEnd&&!preparing&&audio.paused&&!state.playing&&
+    (!state.owner||state.owner===id)&&(isLocal||state.rev===appliedRev),
+  invalidate:()=>{loading++;cancelScrub();},
+  restore:()=>{
+    if(current||selected)now(current||selected);
+    $('elapsed').textContent='0:00';$('seek').value=0;
+    paintPosition();
+  }
+});
 function notify(msg) {
   clearTimeout(timer); $('notice').hidden=false; $('notice').textContent=msg;
   timer=setTimeout(()=>$('notice').hidden=true,4000);
 }
 function connected(value) {
+  if(!value)gapless.revoke();
   if (value&&!online) $('notice').hidden=true;
   online=value;
   $('connection').classList.toggle('online',value);
@@ -95,6 +153,7 @@ function trackRow(track,list=false) {
   return row;
 }
 function updateControls(){
+  transfers.update();
   const active=(isLocal?current?.id:state.track)===selected?.id&&isLocal===(view==='saved');
   const playing=remote()?state.playing:!audio.paused||awaitingStart();
   const play=active&&playing;
@@ -106,7 +165,7 @@ function updateControls(){
   $('lyrics').disabled=!current&&!selected;
   $('queueCount').textContent=state.queue.length||'';
   for(const name of ['volume','mute','repeat','shuffle'])$(name).disabled=Boolean(remote());
-  $('seek').disabled=Boolean(remote())||!current;
+  $('seek').disabled=!current||(!isLocal&&(!loadedTurn()||!trackDuration()));
   const offline=view==='saved';
   $('addlist').hidden=offline;
   $('playlists').hidden=offline;
@@ -118,6 +177,7 @@ function updateControls(){
     icon($('download'),has?'check':'save');
     $('download').querySelector('span').textContent=offline?'Edit copy':outdated?'Save new version':has?'Saved':'Save offline';
   }
+  gapless.controls();
 }
 // Keep small collections intact. Large collections use a fixed window, even
 // when the user visits every page or a single release contains thousands of rows.
@@ -151,7 +211,7 @@ function select(t) {
   showTracks(tracks,Math.floor(Math.max(0,index)/windowSize)*windowSize);
   document.querySelectorAll('.tile').forEach(tile=>attr(tile,'current',tile.dataset.release===t.release));
   document.querySelectorAll('#collection .track').forEach(row=>row.classList.toggle('active',row.dataset.track===t.id));
-  if(!current)now(t);
+  if(!current&&!gapless.active)now(t);
 }
 function now(t) {
   $('song').textContent=t.title;$('by').textContent=t.artist;cover($('thumb'),t);
@@ -382,6 +442,7 @@ function search(){
   },180);
 }
 async function browse(){
+  gapless.revoke();
   // A reconnect can replace saved copies with library rows while a folio is open.
   if($('panel').open&&$('panel').querySelector('[data-explore]:not([data-explore=lyrics]),.artist-back'))$('panel').close();
   const tick=++serial;
@@ -447,14 +508,15 @@ function sameVersion(t,record){
 }
 // A folder scan may have pinned a file signature instead of reading the bytes.
 // Prepare only at the point of use. Never accept an unpinned replacement.
-async function verifiedDetail(t){
+async function verifiedDetail(t,signal){
   const deferred=t.sha256==='';
   const key=JSON.stringify([t.id,t.version]);
-  if(deferred&&!preparations.has(key)){
+  if(!signal&&deferred&&!preparations.has(key)){
     const request=call('detail',{track:t.id,prepare:true}).finally(()=>preparations.delete(key));
     preparations.set(key,request);
   }
-  const record=await (deferred?preparations.get(key):call('detail',{track:t.id}));
+  const record=await (signal?call('detail',{track:t.id,prepare:deferred},signal):
+    deferred?preparations.get(key):call('detail',{track:t.id}));
   if(record.id!==t.id||typeof record.sha256!=='string'||!record.sha256||
       !(deferred?sameVersion(t,record):t.sha256===record.sha256))
     throw Error('Recording changed. Refresh the library and try again.');
@@ -477,7 +539,9 @@ async function preparePlayback(t){
   if(preparing===job)void sync();
 }
 async function load(t,local) {
+  gapless.revoke();
   const tick=++loading;
+  alignment=null;alignedSource='';cancelScrub();
   if(local){pendingEnd=null;preparing=null;}
   audio.pause();
   if(audio.src.startsWith('blob:'))URL.revokeObjectURL(audio.src);
@@ -490,7 +554,104 @@ async function load(t,local) {
   current=t;isLocal=local;now(t);$('elapsed').textContent='0:00';$('seek').value=0;
   return true;
 }
+
+// Only the output device has a running media clock. Other controllers show
+// acknowledged samples and never advance the playhead on a wall clock.
+function trackDuration(){
+  const seconds=(isLocal||ownsSource())&&Number.isFinite(audio.duration)&&audio.duration>0?
+    audio.duration:current?.audio.duration;
+  return Number.isFinite(seconds)&&seconds>0?seconds:0;
+}
+function playhead(){
+  if(scrub)return scrub.ms/1000;
+  if(isLocal||(ownsSource()&&!alignment&&audio.readyState))return audio.currentTime;
+  return checkpoint()/1000;
+}
+function paintPosition(){
+  if(gapless.active)return;
+  if(!current||(!isLocal&&!loadedTurn()))return;
+  const length=trackDuration(),seconds=playhead();
+  $('elapsed').textContent=time(seconds);
+  if(length)$('seek').value=Math.min(100,seconds*100/length);
+}
+function alignPosition(){
+  if(!ownsSource()||!current.sha256)return;
+  alignedSource=audio.src;
+  const target=checkpoint()/1000;
+  const length=trackDuration();
+  const seconds=length?Math.min(target,Math.max(0,length-0.001)):target;
+  // HTML media has a default playback start position before metadata. Some
+  // engines need a second assignment once the time range becomes available.
+  alignment=audio.readyState?null:{tick:loading,turn:state};
+  if(seconds||audio.currentTime){
+    try{audio.currentTime=seconds;}
+    catch{if(audio.readyState)notify('Seeking is unavailable for this recording.');}
+  }
+}
+audio.onloadedmetadata=()=>{
+  const pending=alignment;
+  if(pending&&pending.tick===loading&&sameTurn(pending.turn,state)&&ownsSource())alignPosition();
+  paintPosition();
+};
+function sampleMs(){
+  if(gapless.active)return null;
+  if(!ownsSource()||!current.sha256||alignment||preparing||pendingEnd||
+     audio.ended||audio.seeking||!audio.readyState||!Number.isFinite(audio.currentTime))return null;
+  const ms=Math.round(audio.currentTime*1000);
+  return ms>=0&&ms<=0xffffffff?ms:null;
+}
+async function pollRoom(){
+  const ms=sampleMs();
+  if(ownsTurn()&&!audio.paused&&!changing&&!scrub&&ms!==null&&ms>checkpoint()&&
+      performance.now()-lastReport>=1000){
+    lastReport=performance.now();
+    try{
+      return await call('control',{client:id,action:'position',rev:state.rev,...cursorFields(),
+        position_seq:state.position_seq??0,position_ms:ms});
+    }catch(e){
+      // A simultaneous seek, edit or handoff wins. Read the new snapshot
+      // without retrying the old sample against a different revision.
+      if(!e.code)throw e;
+    }
+  }
+  return call('state',{client:isLocal?null:id});
+}
+function cancelScrub(){
+  clearTimeout(scrubTimer);
+  scrub=null;
+}
+function commitSeek(){
+  const target=scrub;
+  cancelScrub();
+  if(!target||isLocal||!loadedTurn()||!sameTurn(target.turn,state)||target.turn.rev!==state.rev)return;
+  if(!online||changing){
+    paintPosition();
+    notify(online?'Playback changed. Try seeking again.':'Reconnect to seek.');
+    return;
+  }
+  void command('seek',{...cursorFields(),position_ms:target.ms}).then(ok=>{
+    if(!ok)paintPosition();
+  });
+}
+function seekTo(seconds){
+  const duration=trackDuration();
+  if(!duration||!Number.isFinite(seconds)||(!isLocal&&!loadedTurn()))return;
+  seconds=Math.max(0,Math.min(duration,seconds));
+  if(isLocal){audio.currentTime=seconds;return;}
+  // Coalesce slider and held-key events without replaying a gesture on a
+  // newer queue occurrence. The owner also waits for an accepted seek.
+  const ms=Math.min(0xffffffff,Math.round(seconds*1000));
+  scrub={turn:scrub?.turn??state,ms};
+  paintPosition();
+  clearTimeout(scrubTimer);
+  scrubTimer=setTimeout(commitSeek,140);
+}
 async function play(){
+  if(gapless.active)return;
+  if(!isLocal){
+    if(!ownsTurn()||!loadedTurn()||pendingEnd)return;
+    if(audio.src!==alignedSource)alignPosition(); // verified native Blob fallback
+  }
   try{await audio.play();}catch(e){if(e.name!=='AbortError')notify('Press Play here to enable audio, or check codec support.');}
 }
 function rememberEnd(){
@@ -503,12 +664,29 @@ function settle(){
   if(pendingPause)void command('pause');
   else if(pendingEnd&&ownsTurn()&&sameTurn(pendingEnd,state))void adjacent(1,true);
 }
-async function apply(nextState,force=false){
-  if(nextState.rev<state.rev||(nextState.rev===appliedRev&&!force))return;
+async function apply(nextState,force=false,explicitPlay=false){
+  if(nextState.rev<state.rev||
+     (nextState.rev===state.rev&&(nextState.position_seq??0)<(state.position_seq??0)))return;
+  gapless.observe(nextState);
+  if(nextState.rev===appliedRev&&!force){
+    // A report can arrive after a later poll. It only advances the displayed
+    // cursor. It never reloads a source, issues a seek or calls play().
+    if(sameTurn(nextState,state)&&(nextState.position_seq??0)>(state.position_seq??0)){
+      state.position_seq=nextState.position_seq;
+      state.position_ms=nextState.position_ms;
+      if(!isLocal)paintPosition();
+    }
+    return;
+  }
   rememberEnd();
+  const previous=state;
   state=nextState;
+  const newTurn=!sameTurn(previous,state);
+  const seek=(state.seek_rev??0)>(previous.seek_rev??0);
+  const restartAfterSeek=seek&&!!pendingEnd;
+  if(!isLocal&&(newTurn||seek||!state.playing))cancelScrub();
   if(pendingPause&&(!state.playing||!sameTurn(pendingPause,state)))pendingPause=null;
-  if(pendingEnd&&(!ownsTurn()||!sameTurn(pendingEnd,state)))pendingEnd=null;
+  if(pendingEnd&&(seek||!ownsTurn()||!sameTurn(pendingEnd,state)))pendingEnd=null;
   if(preparing&&(!ownsTurn()||!sameTurn(preparing.turn,state)))preparing=null;
   if(isLocal&&!force)return;
   const replace=force||isLocal||!loadedTurn();
@@ -522,23 +700,31 @@ async function apply(nextState,force=false){
     if(state!==nextState||isLocal)return;
     loadedOccurrence=state.occurrence;
   }
+  if(!ownsSource())alignment=null;
+  else if(replace||newTurn||seek)alignPosition();
+  paintPosition();
   if(state.track&&ownsTurn()&&!pendingEnd){
     // play() can wait indefinitely for media. Keep controls and polls live so
     // a newer pause or handoff can cancel the pending start via audio.pause().
     if(current.sha256===''){
       if(!preparing)void preparePlayback(current);
-    }else if(audio.paused)void play();
+    }else if(audio.paused&&(replace||newTurn||!previous.playing||explicitPlay||restartAfterSeek))void play();
   }else audio.pause();
   if(state!==nextState)return;
   appliedRev=state.rev;
   updateControls();
 }
 async function command(action,params={}) {
+  gapless.revoke();
   if(changing)return false;
   const advancing=pendingEnd&&['select','next'].includes(action)?pendingEnd:null;
   changing=true;
   let result;
   try{
+    if(action==='pause'&&state.playing){
+      const ms=sampleMs();
+      if(ms!==null&&ms>checkpoint())params={...params,...cursorFields(),position_ms:ms};
+    }
     result=await call('control',{action,client:id,rev:state.rev,...params});
   }catch(e){
     // A conflict or a lost reply is ambiguous. Only a later state poll may
@@ -556,22 +742,25 @@ async function command(action,params={}) {
     return false;
   }
   finally{changing=false;}
-  void apply(result,action==='select'||action==='take'||action==='sequence')
+  void apply(result,action==='select'||action==='take'||action==='sequence',action==='play')
     .catch(e=>notify(e.message));
   settle();
   return true;
 }
 async function start(t,local=view==='saved') {
+  gapless.revoke();
   if(!t)return;
   if(local) {
     recoverLibrary=false;
     if(online&&state.owner===id&&state.playing)await command('pause');
-    if(await load(t,true)){void play();updateControls();}
+    try{if(await load(t,true)){void play();updateControls();}}
+    catch{notify('Offline copy unavailable. Reopen Offline to refresh.');}
   }else await command('select',{track:t.id,here:!remote()});
 }
 async function toggle(){
+  if(gapless.active)return gapless.toggle();
   if(remote()&&!online)return notify('Reconnect to control the other player.');
-  if(!current&&!state.track)return start(selected);
+  if(!current&&(isLocal||!state.track))return start(selected);
   if(isLocal){
     if(audio.paused)await play();else audio.pause();
   }else if(state.owner===id&&(!audio.paused||awaitingStart())){
@@ -600,6 +789,7 @@ function albumSequence(){
   return shuffled.map(key=>byId.get(key)).filter(Boolean);
 }
 function adjacent(step,ended=false){
+  if(gapless.active)return gapless.step(step);
   if(step===1&&!isLocal&&state.queue.length&&!(ended&&repeat==='one'))return command('next');
   if(!current)return start(selected);
   if(ended&&repeat==='one')return start(current,isLocal);
@@ -625,7 +815,7 @@ function adjacent(step,ended=false){
 async function sync(){
   const ready=preparing?.record?preparing:null;
   try{
-    const fresh=await call('state',{client:isLocal?null:id});connected(true);
+    const fresh=await pollRoom();connected(true);
     if(!changing&&fresh.rev>=state.rev) {
       try {await apply(fresh);}
       catch {notify('The active recording is unavailable. Choose another track.');}
@@ -666,22 +856,28 @@ function edit(t) {
   });
   body.append(name,submit,msg);name.focus();
 }
-$('download').onclick=async()=>{
+$('download').onclick=()=>{
+  if(!selected||busy)return;
   if(view==='saved')return edit(selected);
-  const t=selected;
-  busy=true;$('download').disabled=true;
-  try{
-    const record=await verifiedDetail(t);
-    await save(record,p=>$('download').querySelector('span').textContent=p+'%');
-    saved=await savedItems();notify('Saved and verified on this device');
-  }catch(e){notify(e.message||'Could not save this copy.');}
-  finally{busy=false;updateControls();}
+  void transfers.batch([selected]);
 };
 $('info').onclick=()=>details.recording(selected,view==='saved');
 $('device').onclick=()=>{
   const body=panel('Playback');
+  if(gapless.active){
+    body.append(el('p','Gapless listening on this device. Shared playback is paused.'),
+      button('Stop gapless',()=>{gapless.revoke();$('panel').close();}));
+    return;
+  }
   body.append(el('p',isLocal?'Offline copy on this device':remote()?'Controlling the other player':current?'Playing on this device':'Select a track to start playing.'));
-  if(remote())body.append(button('Play here from the start',()=>{command('take');$('panel').close();}));
+  if(remote()){
+    const turn=state;
+    body.append(button('Take over here',()=>{
+      if(!sameTurn(turn,state)||isLocal)notify('Playback changed. Open Playback again.');
+      else void command('take',cursorFields());
+      $('panel').close();
+    }));
+  }
   body.append(button('Open a second controller',()=>{window.open('/?controller','_blank','noopener');$('panel').close();}));
 };
 $('queue').onclick=()=>collection.queue();
@@ -744,7 +940,8 @@ document.addEventListener('keydown',event=>{
   else if(key==='arrowleft'||key==='arrowright'){
     const step=key==='arrowleft'?-1:1;
     if(event.shiftKey){if(!event.repeat)adjacent(step);}
-    else if(!remote()&&Number.isFinite(audio.duration))audio.currentTime=Math.max(0,Math.min(audio.duration,audio.currentTime+5*step));
+    else if(gapless.active)gapless.skip(5*step);
+    else seekTo(playhead()+5*step);
   }else if(key==='arrowup'||key==='arrowdown'){
     if(!remote())setVolume(audio.volume+(key==='arrowup'?0.05:-0.05));
   }else if(Object.hasOwn(actions,key)){
@@ -755,18 +952,27 @@ document.addEventListener('keydown',event=>{
 });
 $('shortcuts').onclick=shortcuts;
 $('toggle').onclick=toggle;
-$('play').onclick=()=>current?.id===selected?.id&&isLocal===(view==='saved')?toggle():start(selected);
+$('play').onclick=()=>gapless.active?(gapless.track?.release===selected?.release?gapless.toggle():start(selected)):current?.id===selected?.id&&isLocal===(view==='saved')?toggle():start(selected);
 $('prev').onclick=()=>adjacent(-1);
 $('next').onclick=()=>adjacent(1);
-$('seek').oninput=()=>{if(Number.isFinite(audio.duration))audio.currentTime=audio.duration*Number($('seek').value)/100;};
+$('seek').oninput=()=>{
+  const fraction=Number($('seek').value)/100;
+  if(gapless.active)gapless.seek(fraction);
+  else seekTo(trackDuration()*fraction);
+};
+$('seek').onchange=commitSeek;
 audio.ontimeupdate=()=>{
-  if(Number.isFinite(audio.duration)&&!remote()){
-    $('elapsed').textContent=time(audio.currentTime);
-    $('seek').value=audio.currentTime*100/audio.duration;
-  }
+  if(isLocal||ownsSource())paintPosition();
+};
+audio.onseeked=()=>{
+  // A local timed-lyric jump can bypass the slider. Explicitly serialize
+  // a backwards jump so a subsequent progress report cannot be rejected.
+  const ms=sampleMs();
+  if(!changing&&!scrub&&ms!==null&&ms+100<checkpoint())seekTo(ms/1000);
 };
 audio.onpause=audio.onplay=updateControls;
 audio.onended=()=>{
+  if(gapless.active)return;
   if(isLocal){if(audio.ended)adjacent(1,true);return;}
   rememberEnd();
   settle();

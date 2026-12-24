@@ -59,7 +59,7 @@ impl Command {
         match value.get("op").and_then(Value::as_str) {
             Some(
                 "state" | "control" | "search" | "previews" | "detail" | "lyrics" | "artist"
-                | "organize",
+                | "organize" | "playlists",
             ) => Ok(Self::Api(value)),
             _ => Err("invalid"),
         }

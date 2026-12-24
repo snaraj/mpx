@@ -108,7 +108,8 @@ The tool validates the strict pin, source archive and revision, smoke marker,
 OCI descriptors, input hashes, layer and static ARM64 executable. It uses
 the existing offline verifier without rebuilding or running the image.
 [The static template](../deploy/flux/library.yaml.in) substitutes only the
-verified digest. Its output must hash identically to the signed Helm render.
+verified digest and the two release annotations from the verified image.
+Its output must hash identically to the signed Helm render.
 A chart contract change requires independent review of the template and
 its checksum. The generated tree contains exactly three files.
 
@@ -171,7 +172,8 @@ python3 -IBS tools/flux_plan.py "${inputs[@]}" "${check[@]}" --rollout "$ROLLOUT
 `ROLLOUT` contains `controller` (resumed Kustomization with status),
 `deployment` (metadata and status), `replicaSets` and `pods` arrays with
 ownership metadata, integer `healthExit` and the decoded `proxy` response.
-Preserve any ReplicaSet deletion timestamp. The owning ReplicaSet must be
+Include the observed `mpx.local/version` annotation on both Deployment
+and pod. Preserve any ReplicaSet deletion timestamp. The owning ReplicaSet must be
 live. Include pod `spec.nodeName` using the same alias as the approved
 `evidence.storage.node`, plus pod phase, conditions and container statuses.
 The pod must be Running with exactly one `Ready` condition set to `"True"`
@@ -188,3 +190,49 @@ edits or reverses a migration. To return to local operation, first retire
 Flux reconciliation without pruning and verify it cannot resume. Require
 a separately reviewed ownership transfer satisfying `reconcile.py`'s strict
 `owner()` checks before restarting any local writer.
+
+## Verified rollback
+
+Use a fresh approval for the previously successful signed release. Keep
+the same controller and both existing Flux-managed resources. Suspend and
+drain reconciliation, fence all other writers and stop the workload under
+the approved maintenance procedure. Keep enforcement and retained bindings
+intact. Capture the **current** library and perform the [isolated recovery
+rehearsal](recovery.md). Verify the target binary against a second copy.
+Stop on incompatible state, including unsupported playlist or cursor data.
+The release numbers alone establish no downgrade compatibility.
+
+Recheck the target's signatures, Helm output, admission, local image import,
+CRI residency and exact bindings as above. Under separate authorization
+while suspended, pin the dedicated source back to the approved bundle and
+verify its artifact. Set `inputs` and `check` above to this **target**, with
+its fresh approval and source status. Keep the current suspended controller
+observation from before changing its path. Obtain independent approval of
+the SHA-256 of a private JSON decision with exactly these fields.
+
+| Field | Required evidence |
+| --- | --- |
+| `format`, `approvalSha256` | `MPXROLLBACK1` and the fresh target approval digest |
+| `knownGood` | Previously verified `revision` (full bundle commit), `pinCommit`, `image` (full digest reference), `version` and `manifest` (Helm SHA-256) |
+| `storage` | Independently reobserved storage profile matching the target approval, including node, roots and binding identities |
+| `suspended` | Current Kustomization API version, kind, metadata name, namespace, deletion timestamp if present and four MPX annotations, complete suspended spec, status conditions and `lastAttemptedRevision` (`sha1:<commit>`) |
+| `drained`, `compatible` | Both true only after independent drain and target compatibility checks |
+| `backupSha256` | Independently retained current backup manifest digest, for the suspended release version |
+
+The controller must be idle and unchanged except for the different release
+path and annotations. An unsuccessful release need never have been Ready.
+Use the complete decision digest from the independent review.
+
+```bash
+rollback=(--rollback "$DECISION" --rollback-sha256 "$DECISION_SHA256"
+          --backup "$BACKUP" --restored "$REHEARSAL")
+python3 -IBS tools/flux_plan.py "${inputs[@]}" "${check[@]}" "${rollback[@]}"
+```
+
+This check reads the retained backup and compares the pristine restore.
+It cannot suspend, apply, resume or restore live data. On success follow
+the separately authorized handoff and readiness procedure above. Retain
+the original decision and repeat the same command with `--rollout "$ROLLOUT"`
+and fresh source and rollout observations. Failure at any gate requires
+stopping and preserving evidence. Never use a second writer to force a
+rollback.

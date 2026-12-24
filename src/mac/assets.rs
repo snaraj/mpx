@@ -44,11 +44,12 @@ pub(super) fn get(
         "organize.css" => (CSS, Cow::Borrowed(include_str!("../../web/organize.css"))),
         "lists.js" => (JS, Cow::Borrowed(include_str!("../../web/lists.js"))),
         "explore.js" => (JS, Cow::Borrowed(include_str!("../../web/explore.js"))),
+        "gapless.js" => (JS, Cow::Borrowed(include_str!("../../web/gapless.js"))),
         "organize.js" => (JS, Cow::Borrowed(include_str!("../../web/organize.js"))),
         "bridge.js" => (JS, Cow::Borrowed(BRIDGE)),
         "app.js" => (JS, Cow::Owned(player()?)),
         "visual.js" => (JS, Cow::Borrowed(include_str!("../../web/visual.js"))),
-        "local.js" => (JS, Cow::Owned(storage()?)),
+        "local.js" => (JS, Cow::Owned(storage())),
         "sources.js" if sources => {
             let mut script = SOURCES
                 .replace(
@@ -147,47 +148,30 @@ const BRIDGE: &str = r#"
 })();
 "#;
 
-// Save still publishes all three records in the original transaction. The
-// verified route and full cover route hash the payloads before completing;
-// this also works without crypto.subtle or a second full-sized arrayBuffer.
-const SAVE: &str = r#"
+// Offline saves use the same checked ranges, persisted chunks and full digest
+// in both clients. Only playback fallback needs this native-only URL. The
+// scheme handler withholds the final block until its streaming SHA-256 matches.
+const VERIFIED_AUDIO: &str = r#"
 export async function verifiedAudio(item,progress,signal) {
-  if(!/^[a-f0-9]{32}$/.test(item.id) || !/^[a-f0-9]{64}$/.test(item.sha256))
-    throw Error('Recording changed. Refresh the library and try again.');
-  if (!Number.isSafeInteger(item.size) || item.size<1 || item.size>512*1024*1024)
-    throw Error('Recording too large for a device copy.');
+  validate(item);
   const res=await fetch(audioUrl(item)+'/verified',{signal});
-  if(!res.ok || !res.body)throw Error('Source unavailable. Try again when connected.');
-  let n=0, last=-1;
-  const stream=res.body.pipeThrough(new TransformStream({transform(value,target) {
-    n+=value.byteLength;
-    if(n>item.size)throw Error('File changed. Download cancelled.');
-    const percent=Math.floor(n/item.size*100);
-    if(last!==percent){last=percent;progress(percent);}
-    target.enqueue(value);
-  }}));
-  const blob=await new Response(stream,{headers:{'Content-Type':res.headers.get('Content-Type')}}).blob();
-  if(n!==item.size || blob.size!==n)throw Error('Incomplete download');
+  if(res.status!==200 || !res.body || res.headers.get('Content-Type')!==item.mime ||
+      res.headers.get('Content-Length')!==String(item.size)){
+    res.body?.cancel().catch(()=>{});
+    throw Error('Source unavailable. Try again when connected.');
+  }
+  // Give WebKit ownership of the response Blob. Do not mirror the entire
+  // stream into a second JS response, or publish it as an offline copy.
+  const blob=await res.blob();
+  check(signal);
+  if(blob.size!==item.size)throw Error('Incomplete download');
+  progress(100);
   return blob;
 }
-export async function save(item,progress) {
-  const audio=await verifiedAudio(item,progress);
-  let cover;
-  if(item.cover) {
-    if(!/^[a-f0-9]{64}$/.test(item.cover))throw Error('Artwork unavailable. Try again.');
-    const res=await fetch('/art/'+item.cover);
-    if(!res.ok)throw Error('Artwork unavailable. Try again.');
-    cover=await res.blob();
-  }
 "#;
 
-fn storage() -> Result<String> {
-    let (before, rest) = LOCAL
-        .split_once("async function sha256(blob)")
-        .ok_or("invalid")?;
-    let tx = "  const tx=(await db).transaction(['audio','covers','catalog']";
-    let (_, after) = rest.split_once(tx).ok_or("invalid")?;
-    Ok(format!("{before}{SAVE}{tx}{after}"))
+fn storage() -> String {
+    format!("{LOCAL}{VERIFIED_AUDIO}")
 }
 
 // Some WebKit/AVFoundation combinations won't open custom-scheme audio.
@@ -300,10 +284,14 @@ mod tests {
         assert!(app.contains("postMessage('controller')"));
         assert!(!app.contains("window.open("));
         assert!(app.contains("fallback?.abort()"));
-        let local = storage().unwrap();
+        let local = storage();
         assert!(local.contains("export async function verifiedAudio"));
         assert!(local.contains("audioUrl(item)+'/verified'"));
-        assert!(local.contains("transaction(['audio','covers','catalog'],'readwrite')"));
+        assert!(local.starts_with(LOCAL));
+        assert!(local.contains("owned(job,['audio','covers','catalog']"));
+        assert!(local.contains("await verify(job,signal)"));
+        assert!(local.contains("Content-Range"));
+        assert!(!local.contains("512*1024*1024"));
         assert!(local.contains("export async function rename("));
         assert!(!local.contains("crypto.subtle"));
         for path in [

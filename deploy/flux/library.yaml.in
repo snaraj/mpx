@@ -25,7 +25,7 @@ metadata:
   name: library-mpx
   namespace: "mpx"
   annotations:
-    mpx.local/version: "0.1.0"
+    mpx.local/version: "0.2.0"
   labels:
     app.kubernetes.io/name: mpx
     app.kubernetes.io/instance: "library"
@@ -41,7 +41,7 @@ spec:
   template:
     metadata:
       annotations:
-        mpx.local/version: "0.1.0"
+        mpx.local/version: "0.2.0"
       labels:
         app.kubernetes.io/name: mpx
         app.kubernetes.io/instance: "library"

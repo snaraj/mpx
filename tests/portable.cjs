@@ -167,6 +167,153 @@ async function run(){
     assert.match(await p.innerText('#tracks'),/<em>Title/);
     assert.equal(await p.locator('#tracks em').count(),0);
     assert.equal(await p.innerText('#artist'),'Artist');
+    // Device-local reload and mobile controls, still on the single offline file.
+    // Capture the handlers without changing real system playback or permissions.
+    await p.addInitScript(()=>{
+      const actions=Object.create(null);
+      window.mobileAction=(action,details={})=>actions[action](details);
+      Object.defineProperty(navigator,'mediaSession',{value:{
+        setActionHandler(name,handler){actions[name]=handler;},
+        setPositionState(value){window.position=value;}
+      }});
+    });
+    const ready=()=>p.waitForFunction(()=>!document.querySelector('#openFiles').disabled);
+    const saved=()=>p.waitForFunction(()=>document.querySelector('#localState').textContent==='Saved in this browser');
+    const press=name=>p.getByRole('button',{name,exact:true}).click();
+    const action=(name,args)=>p.evaluate(([name,args])=>window.mobileAction(name,args),[name,args]);
+    const reload=async()=>{await p.reload();await ready();};
+    const checkPhone=async width=>{
+      await p.setViewportSize({width,height:740});
+      assert.ok(await p.evaluate(()=>{
+        const controls=['prev','toggle','next','queue','seek','manage'].map(id=>
+          document.getElementById(id).getBoundingClientRect());
+        return document.documentElement.scrollWidth<=innerWidth&&controls.every(r=>
+          r.left>=0&&r.right<=innerWidth&&r.height>=40&&r.width>=40);
+      }),'Phone layout broke at '+width);
+    };
+    await reload();
+    assert.ok(await p.isVisible('#welcome'));
+    const temporary=fs.mkdtempSync(path.join(root,'.local','portable-test-'));
+    const copies=[song,bare,path.join(first,'cover.jpg')].map(f=>path.join(temporary,path.basename(f)));
+    try{
+      [song,bare,path.join(first,'cover.jpg')].forEach((f,i)=>fs.copyFileSync(f,copies[i]));
+      await choose('#openFiles',copies);
+      assert.equal(await p.innerText('#localState'),'Session only');
+      for(const width of [320,360,390,430])await checkPhone(width);
+      await p.click('#manage');
+      await p.keyboard.press('Escape');
+      await reload();
+      assert.ok(await p.isVisible('#welcome'),'Opening the prompt saved without consent');
+      await choose('#openFiles',copies);
+      await p.click('#play');
+      await p.waitForFunction(playback);
+      await action('pause');
+      await action('seekto',{seekTime:5});
+      await p.waitForFunction(()=>document.querySelector('audio').currentTime>=4.9);
+      await press('Queue Light Between Islands');
+      await press('Queue Low Sun Choir');
+      await press('Queue Low Sun Choir');
+      await p.click('#queue');
+      await press('Move down Light Between Islands');
+      assert.match(await p.locator('dialog li').first().innerText(),/Low Sun Choir/);
+      await p.keyboard.press('Escape');
+      await p.click('#manage');
+      await press('Save on this device');
+      await saved();
+    }finally{
+      // Only the fixture copies under the disposable test directory.
+      for(const file of copies)fs.rmSync(file,{force:true});
+      fs.rmdirSync(temporary);
+    }
+    await reload();
+    await saved();
+    assert.equal(await p.innerText('#count'),'3');
+    assert.equal(await p.innerText('#song'),'Light Between Islands');
+    assert.ok(await p.evaluate(()=>document.querySelector('audio').paused));
+    await p.waitForFunction(()=>Math.abs(document.querySelector('audio').currentTime-5)<0.5);
+    await p.locator('#hero img').evaluate(img=>img.decode());
+    await action('play');
+    await p.waitForFunction(playback);
+    await action('nexttrack');
+    await p.waitForFunction(playback);
+    assert.equal(await p.innerText('#song'),'Low Sun Choir');
+    assert.equal(await p.innerText('#count'),'2');
+    await p.locator('#hero img').evaluate(img=>img.decode());
+    await action('pause');
+    await p.click('#queue');
+    await press('Remove Light Between Islands');
+    assert.equal(await p.locator('dialog li').count(),1);
+    await p.keyboard.press('Escape');
+    await reload();
+    await saved();
+    assert.equal(await p.innerText('#count'),'1');
+    assert.equal(await p.innerText('#song'),'Low Sun Choir');
+    // Reload in the same task as the edit, before IndexedDB can read its
+    // generation. Repeated restores must preserve duplicate queue entries.
+    for(const count of [2,1,2,1]){
+      const navigation=p.waitForEvent('load');
+      await p.evaluate(add=>{
+        if(add)document.querySelector('#tracks [aria-label="Queue Low Sun Choir"]').click();
+        else{
+          document.getElementById('queue').click();
+          document.querySelector('#panel [aria-label="Remove Low Sun Choir"]').click();
+        }
+        location.reload();
+      },count===2);
+      await navigation;
+      await ready();
+      await saved();
+      assert.equal(await p.innerText('#count'),String(count));
+    }
+    // Picking other files and a failed replacement both preserve the saved selection.
+    await choose('#openFiles',[song]);
+    assert.match(await p.innerText('#localState'),/Session only/);
+    await p.evaluate(()=>{
+      const put=IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put=function(value,key){
+        if(key==='state')throw new DOMException('Full','QuotaExceededError');
+        return put.apply(this,arguments);
+      };
+    });
+    await p.click('#manage');
+    await press('Replace saved copy');
+    await ready();
+    assert.match(await p.innerText('#localState'),/not saved/);
+    await reload();
+    await saved();
+    assert.equal(await p.innerText('#song'),'Low Sun Choir');
+    assert.equal(await p.innerText('#count'),'1');
+    const other=await ctx.newPage();
+    await other.goto(html);
+    await other.waitForSelector('#player');
+    await p.click('#manage');
+    await press('Delete offline copy');
+    await press('Cancel');
+    await saved();
+    await p.click('#manage');
+    await press('Delete offline copy');
+    await press('Delete now');
+    await ready();
+    assert.ok(await p.isVisible('#welcome'));
+    assert.equal(await p.locator('img,audio[src],dialog li').count(),0);
+    await other.getByRole('button',{name:'Queue Low Sun Choir'}).click();
+    await other.waitForFunction(()=>document.querySelector('#localState').textContent.includes('not saved'));
+    await other.close();
+    await reload();
+    assert.ok(await p.isVisible('#welcome'),'Stale queue writes recreated deleted music');
+    await p.addInitScript(()=>{
+      IDBFactory.prototype.open=()=>{throw new DOMException('Unavailable','SecurityError');};
+    });
+    await reload();
+    await choose('#openFiles',[song]);
+    await p.click('#manage');
+    await press('Save on this device');
+    await ready();
+    assert.match(await p.innerText('#localState'),/not saved/);
+    await p.click('#play');
+    await p.waitForFunction(playback);
+    await action('pause');
+    console.log('Phone layout, opt-in reload, media controls, queue, quota rollback, deletion and denied storage passed');
     assert.deepEqual(errors,[]);
     assert.deepEqual(external,[]);
     console.log('Individual files, embedded art, sidecar, missing art, fallback, replacement, reload and narrow layout passed');

@@ -1,6 +1,74 @@
 # Portable options
 
-For the single-file version run `make portable` and open `.local/MPX Portable.html` in a modern browser. Select local files for the current session. No installation or internet connection is needed for playback. Browser codec support varies. For a persistent Rust index and the full organizer use [native setup](../README.md).
+## One file for phones and computers
+
+Run `make portable` or `python3 -IB tools/bundle.py` from the project root.
+Transfer **only** the resulting `.local/MPX Portable.html` to the device.
+Open it in a browser that runs JavaScript in local files. Some file managers,
+mail previews and mobile web views only display a static preview. Use **Open
+with** and choose a browser if the buttons do nothing. The HTML includes its
+own player, styles and icons. It needs no server, network access or install.
+This build delivers a standalone HTML file. It has no Android APK.
+
+1. Tap **Choose files** and select audio already on the device. Include
+   `cover.jpg`, `folder.png` or a matching image if desired. **Open folder**
+   is available with a compatible picker. Select only the music folder.
+2. Browse by sleeve or track, or search for a title, artist or format.
+   Tap a sleeve to select the release. Tap a track or **Play** to listen.
+   Decoding depends on the browser and operating system.
+3. The bottom bar has previous, play/pause, next, seek and **Up next**.
+   Use **+** beside any song to queue it, including repeats. In **Up next**,
+   tap the arrows to reorder, **×** to remove or a title to play it now.
+   Queued songs take priority over normal track order.
+4. Browsers with Media Session support can show the title, artist and cover
+   on the lock screen. Supported actions include play, pause, stop, skip and
+   seek. The phone controls which actions appear and when to suspend playback.
+
+### Keep an offline copy
+
+The default is **Session only**. Closing or reloading discards the selection
+and queue. For a device you control, tap **Keep offline**, review the size
+and choose **Save on this device**. Wait for **Saved in this browser**.
+The browser keeps a separate copy of the audio, associated covers, names,
+relative folder labels and listening state in IndexedDB. No file permissions
+are retained. The original files and the HTML remain unchanged.
+
+Reopen the same HTML at the same location in the same browser profile.
+The player restores the queue and last track paused. Progress is saved
+periodically and on playback changes. Until a write finishes, the tab also
+keeps queue and track indices and the playback position in session storage
+for immediate reload. An abrupt close can lose recent progress. Use one
+active tab to avoid competing queue updates.
+
+Opening different files starts a temporary session. Tap **Saved copy** and
+**Replace saved copy** to change what reopens next time. The new selection and
+its queue commit together. A failed save leaves the previous copy intact.
+Some local-file browsers disable storage or cannot store large media. MPX
+reads the audio and artwork before saving. Selections up to 32 MiB also work
+in stores that support byte buffers but reject blobs. Try fewer tracks or stay in session mode if saving fails.
+
+To remove the copy, tap **Manage offline** or **Saved copy**, then **Delete
+offline copy** and **Delete now**. This removes saved audio, artwork and
+listening state and stops playback of the saved collection in that tab.
+Close any other open tabs holding copies in memory. Delete before moving or
+renaming the HTML. Removing the HTML alone leaves browser storage behind.
+
+Use a private profile and trusted local files. Browser storage has no separate
+MPX password or encryption. Other users of the profile or pages sharing the
+same browser origin may have access. Clearing browser data, storage pressure
+and private browsing can discard a copy. Keep the originals and a backup.
+
+### Verify offline operation
+
+With the [local browser test prerequisites](ci.md) and the existing demo
+fixtures, rebuild the HTML and run `node tests/portable.cjs`. The test runs
+offline and exercises touch layouts, queue changes, reload after removing
+temporary fixture copies, failed replacement and deletion. It invokes Media
+Session handlers directly. On each target phone, also test opening the HTML
+in airplane mode, reloading after closing the browser, seeking and skipping
+with the screen locked, and deleting the saved selection.
+
+For a persistent Rust index and the full organizer use [native setup](../README.md).
 
 ## Legacy desktop compatibility launcher
 
