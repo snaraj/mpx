@@ -172,6 +172,9 @@ def integration(work, env):
                    cwd=work, env=env, check=True, timeout=150)
     subprocess.run(["node", ROOT / "tests/copy-isolation.cjs", *new("isolation")],
                    cwd=work, env=env, check=True, timeout=150)
+    if sys.platform == "darwin":
+        subprocess.run(["node", ROOT / "tests/copy-isolation.cjs", "--webkit", *new("webkit-isolation")],
+                       cwd=work, env=env, check=True, timeout=150)
     subprocess.run(["node", ROOT / "tests/player.cjs", *server],
                    cwd=work, env=env, check=True, timeout=120)
 

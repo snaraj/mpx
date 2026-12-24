@@ -25,6 +25,10 @@ intact.
 - Copies belong to the current device, profile and source origin. Clearing
   website data or storage eviction can remove them. Private windows may
   discard data on exit. Keep the source library backed up.
+- The Mac player and Apple browsers store new chunks as byte arrays.
+  WebKit can accept Blob writes yet return truncated audio after a restart.
+  An older incomplete copy may need removal and a fresh download. Check
+  local title changes before removing it. Automatic repair is unavailable.
 - IndexedDB upgrades existing single-Blob copies in place. Close older player
   windows and reload if they block an upgrade. On a quota error, free device
   storage, discard unwanted partial copies and retry.
@@ -71,7 +75,10 @@ under the workspace's `.local` directory. The test checks the build location,
 demo binding, eight-track index and idle room before launching the server.
 Never point it at a personal collection.
 
-The test saves one FLAC through the player, restarts Chromium, edits the
+On macOS the same test also runs with `--webkit` before the binary path,
+using a phone-sized WebKit viewport. A physical device is a separate test.
+
+The test saves one FLAC through the player, restarts the browser, edits the
 copy and disconnects. A second disposable profile sees the original title
 and has no offline data. The first profile reopens offline, verifies the
 edited FLAC title and unchanged audio frames, removes the copy and restarts

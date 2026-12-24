@@ -112,7 +112,13 @@ async function change(names,signal,work){
 const asBlob=data=>data instanceof Blob?data:new Blob([data.bytes],{type:data.mime});
 let blobSupport;
 function supportsBlobs(){
-  // Some ephemeral WebKit stores accept ArrayBuffers but reject Blob writes.
+  // A persistent WebKit store can accept and verify Blob chunks, yet
+  // compose a shorter recording after a process restart. Use bounded
+  // ArrayBuffers on Apple browsers and the embedded Mac player. Continue
+  // to read both representations, including mixed resumed checkpoints.
+  if(globalThis.location?.protocol==='mpx:'||globalThis.navigator?.vendor==='Apple Computer, Inc.')
+    return false;
+  // Other ephemeral stores may also reject Blob writes.
   return blobSupport??=change(['chunks'],null,store=>{
     store('chunks').put(new Blob(['x']),'probe');
     store('chunks').delete('probe');
@@ -349,6 +355,7 @@ async function audioSlice(id,first=0,last=Infinity,original=false){
         }
         if(pos<end)throw Error('Incomplete offline copy.');
         const data=new Blob(parts,{type:mime});
+        if(data.size!==pos-start)throw Error('Incomplete offline copy. Remove and download again.');
         if(original)result=data.slice(first-start,end-start);
         else result=edit?new Blob([data.slice(0,edit.start),edit.bytes,data.slice(edit.end)],{type:mime}):data;
       });

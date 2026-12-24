@@ -44,7 +44,8 @@ Use only the already generated eight-track **synthetic** library described in
 the [README](../README.md). Keep it in a real directory at `.local/demo`.
 This target never generates music or downloads dependencies. It also requires
 FFmpeg, FFprobe, locally installed Playwright and its matching sandboxed
-Chromium headless shell. If necessary set `NODE_PATH` to an existing trusted
+Chromium headless shell. On macOS the device storage checks also require
+the matching WebKit browser for persistent profile restarts. If necessary set `NODE_PATH` to an existing trusted
 absolute module directory and `PLAYWRIGHT_BROWSERS_PATH` to the local cache.
 
 A fresh temporary index and queue serve two local clients over stdio. Browser

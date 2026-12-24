@@ -188,19 +188,24 @@ async function empty(page){
 }
 
 async function run(){
-  const args=process.argv.slice(2),initial=fixture(args),t=initial.target;
+  const args=process.argv.slice(2),mobile=args[0]==='--webkit';
+  if(mobile)args.shift();
+  const initial=fixture(args),t=initial.target;
   phase='source baseline';
   const before=await snapshot(args,initial);
   phase='browser setup';
-  const {chromium}=require('playwright');
+  const engine=require('playwright')[mobile?'webkit':'chromium'];
   const tmp=fs.mkdtempSync(path.join(process.cwd(),'copy-profiles-'));
   const a=path.join(tmp,'first'),b=path.join(tmp,'second');
   async function visit(profile,offline,exercise){
     const reader=new Reader(args,initial,offline);
-    const ctx=await chromium.launchPersistentContext(profile,{
-      headless:true,chromiumSandbox:true,serviceWorkers:'block',env:{...childEnv(),HOME:tmp},
+    const options=mobile?{viewport:{width:390,height:844},hasTouch:true,isMobile:true}:{
+      chromiumSandbox:true,
       args:['--mute-audio','--disable-background-networking','--disable-sync','--no-first-run',
         '--host-resolver-rules=MAP * ~NOTFOUND']
+    };
+    const ctx=await engine.launchPersistentContext(profile,{
+      headless:true,serviceWorkers:'block',env:{...childEnv(),HOME:tmp},...options
     });
     let failed=false;
     try{
@@ -275,5 +280,5 @@ async function run(){
   }finally{fs.rmSync(tmp,{recursive:true,force:true});}
 }
 
-run().then(()=>console.log('Offline copy isolation passed with two profiles, durable edits, removal and unchanged source.'))
+run().then(()=>console.log(process.argv[2]==='--webkit'?'WebKit':'Chromium','Offline copy isolation passed with two profiles, durable edits, removal and unchanged source.'))
   .catch(()=>{console.error('Offline copy isolation failed during '+phase+'.');process.exitCode=1;});
