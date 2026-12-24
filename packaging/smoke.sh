@@ -28,4 +28,18 @@ assert run("check",p)==1 and run("serve",p)==1
 assert run("check",p)==0
 out=subprocess.check_output(["/usr/bin/python3","-m","mpx.runtime","serve"],input=b"{\"op\":\"search\"}\n")
 assert b"\"ok\":true" in out
+import time
+server=subprocess.Popen(["/usr/bin/python3","-m","mpx.runtime"])
+try:
+    for _ in range(50):
+        if server.poll() is not None: raise RuntimeError("daemon quit")
+        if run("health",p)==0: break
+        time.sleep(.1)
+    else: raise RuntimeError("daemon unavailable")
+    received=subprocess.check_output(["/usr/bin/python3","-m","mpx.runtime","proxy"],
+        input=b"{\"op\":\"search\"}\n",timeout=10)
+    assert received == out
+finally:
+    server.terminate()
+    assert server.wait(timeout=10)==0
 print("MPX_CONTAINER_OK")'

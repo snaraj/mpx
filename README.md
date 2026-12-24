@@ -2,6 +2,14 @@
 
 An early private player for music you own. Open a sleeve, choose an edition, send a song to the queue, or take a verified copy offline. The file server can run on a different machine from the player.
 
+## Connect to an installed private library
+
+Run `tools/play-cluster` with the existing authenticated transport configured as
+`MPX_TRANSPORT`. The player stays on this computer. A long-running server reads
+a dedicated read-only music volume and maintains a separate persistent catalog.
+See [installation and recovery](docs/cluster.md) and [signed delivery](docs/ci.md).
+A network listener, cloud account and hosted runner are unnecessary.
+
 ## Listen to the demo
 
 Use a trusted Python 3.12+ on macOS or Linux with SQLite FTS5. The desktop launcher needs Node and a locally available Playwright installation with its matching Chromium build. The generator uses local fonts, ImageMagick 7 and FFmpeg. It composes eight original recordings and six sleeves, including two distinct editions of *Soft Meridian*. It refuses to use a nonempty folder. Skip generation if the demo already exists.
@@ -36,7 +44,7 @@ The built-in readers support native FLAC, common RIFF/WAVE and a limited subset 
 
 ## Run a private server
 
-`python3 -m mpx serve` exchanges newline-delimited requests and responses over standard input and output. Use an already authenticated private pipe to a trusted machine. The launcher accepts a command and arguments that start the server at the other end. It serves the UI locally and passes only data requests across the pipe. No inbound listener, new network route, remote installed service or public endpoint is needed. Each connection starts a process and closing the last connection stops the active processes. The catalog and transport state persist in SQLite.
+`python3 -m mpx serve` exchanges newline-delimited requests and responses over standard input and output. Use an already authenticated private pipe to a trusted machine. The launcher accepts a command and arguments that start the server at the other end. It serves the UI locally and passes only data requests across the pipe. No inbound listener, new network route, remote installed service or public endpoint is needed. In standalone mode each connection starts a process and closing the last connection stops the active processes. The catalog and transport state persist in SQLite.
 
 Use the [incremental transfer guide](docs/transfer.md) to copy stable files to private storage, preview a sample and verify repeat copies. The server never needs credentials for the original source. Keep the sample and the synthetic library in separate directories and indexes.
 

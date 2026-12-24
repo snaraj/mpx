@@ -1,34 +1,70 @@
 # MPX on an offline node
 
-[The chart](../deploy/mpx) runs a disposable MPX workspace for a trusted operator.
-It renders one Deployment and one NetworkPolicy in the supplied release namespace.
-The namespace must already exist. There is no Service, listening port, public
-endpoint, RBAC grant, persistent volume or host mount.
+[The chart](../deploy/mpx) runs one MPX server for trusted operators. It renders
+one Deployment and one deny-all NetworkPolicy in an existing namespace. It
+creates no PV, PVC, Service, port, host mount, credential or RBAC grant.
+Playback uses the existing authorized exec path.
+
+## Select storage
+
+The chart accepts only `image` and `storage`. Omitting `storage` selects
+`disposable`. Set exactly `storage=library` to serve a persistent collection.
+Claim names and mount paths are fixed.
+
+| Volume | Container path | Default disposable trial | Library |
+| --- | --- | --- | --- |
+| `state` | `/var/lib/mpx` | Writable 512 MiB `emptyDir` | Writable existing claim `mpx-catalog` |
+| `media` | `/var/lib/mpx/media` | Subdirectory of `state` | Read-only existing claim `mpx-media` |
+| `tmp` | `/tmp` | Writable 64 MiB `emptyDir` | Writable 64 MiB `emptyDir` |
+
+In **disposable mode**, stage only expendable samples in the media directory.
+The files, catalog, artwork and playback state share the 512 MiB limit. They
+survive a container restart in the same pod. Pod replacement, eviction or
+removal discards them. Stage and scan again after replacement.
+
+In **library mode**, provision two distinct, bound claims in the release
+namespace before rollout. Both must be mountable on the same eligible node.
+
+- `mpx-catalog` holds `catalog.sqlite`, `transport.sqlite`, their sidecars and
+  other writable state directly under `/var/lib/mpx`. Use storage with SQLite
+  locking support and space for growth. Reserve an empty `media/` mount point.
+  Files already in that subdirectory are hidden while the media claim is mounted.
+  Keep a single writer. Never attach another MPX release to the same catalog.
+- `mpx-media` exposes the collection root directly at `/var/lib/mpx/media`.
+  The PVC reference and the container mount both specify `readOnly: true`.
+  Put recordings and artwork on that volume through the authorized external
+  library workflow. Do not run the transfer receiver against the read-only
+  mount. Rescan after changes.
+- Prepare ownership and permissions before mounting. UID/GID 65532 needs
+  write access to the catalog, directory traversal and read access to media.
+  The pod sets `fsGroup: 65532` and `fsGroupChangePolicy: OnRootMismatch`.
+  On volumes where the kubelet handles group ownership, matching root permissions
+  avoid a recursive change. A mismatch can trigger one. Confirm the storage
+  driver's behavior and prepare both roots before attaching a large collection.
+
+Claim contents survive pod replacement while the underlying storage remains
+available. Keep independent backups. Switching modes replaces the pod and
+does not copy, migrate or back up data. A missing claim prevents the library
+pod from mounting. There is no fallback to disposable storage.
 
 ## Image and lifecycle
 
-Build locally on the Pi from the local distribution's Python 3.12+ runtime,
-standard library and SQLite with FTS5. Place the `mpx/` package under `/app`.
-The image must provide `/usr/bin/python3` and `mpx.runtime`. It needs no shell,
-package installation at startup, personal media or credentials. Only native
-MPX readers are available with this image. External probing and thumbnail tools
-are outside this build.
+Use a verified local image containing the distribution Python runtime, SQLite
+with FTS5, and MPX under `/app`. The image must support `health`, `scan` and
+`proxy`. External probing and thumbnail tools are outside this build.
 
-The only chart value is `image`. Supply the exact registry-qualified repository
-and lowercase SHA-256 **manifest digest** registered in the node's container
-runtime, for example `localhost/mpx@sha256:<64 lowercase hex digits>`. A local
-tag or image configuration ID alone is insufficient. With `imagePullPolicy: Never`,
-a node missing the exact reference cannot start the pod. Make the image available
-on every eligible node or constrain placement externally. Keep previous digests
-locally if rollback is needed.
+Supply the exact registry-qualified repository and lowercase SHA-256 **manifest
+digest** registered in the node runtime, for example
+`localhost/mpx@sha256:<64 lowercase hex digits>`. A tag or configuration ID
+alone is insufficient. With `imagePullPolicy: Never`, every eligible node needs
+the exact image locally. Retain the preceding verified digest for rollback.
 
-The Deployment requests one replica with a Recreate update strategy. An update
-interrupts connections while the old pod is replaced. PID 1 runs
-`/usr/bin/python3 -m mpx.runtime` in `/app` and must stay alive without stdin.
-Kubernetes runs `/usr/bin/python3 -m mpx.runtime check` every 15 seconds with
-a five-second timeout. A failing readiness check marks the pod unready after
-three consecutive failures. It does not restart the process. Container restarts
-follow process exit. Readiness alone proves neither playable media nor audio fidelity.
+The Deployment uses one replica and the Recreate strategy. Updates interrupt
+connections. PID 1 runs `/usr/bin/python3 -m mpx.runtime` in `/app` without
+stdin. Readiness runs `/usr/bin/python3 -m mpx.runtime health` every 15 seconds
+with a five-second timeout. Three consecutive failures mark the pod unready.
+This probe does not restart the process or establish media availability or
+audio fidelity.
 
 | Resource | Request | Limit |
 | --- | ---: | ---: |
@@ -36,88 +72,83 @@ follow process exit. Readiness alone proves neither playable media nor audio fid
 | Memory | 64 MiB | 256 MiB |
 | Local ephemeral storage | 64 MiB | 768 MiB |
 
-The container runs as UID and GID 65532 with filesystem group 65532, runtime
-default seccomp, all capabilities dropped, privilege escalation disabled and a
-read-only root filesystem. Service account token automount is disabled.
-Two disk-backed `emptyDir` mounts provide writable application storage.
+The container runs as UID and GID 65532 with runtime default seccomp, all
+capabilities dropped, privilege escalation disabled and a read-only root
+filesystem. Service account token automount and service links are disabled.
+Temporary files and logs consume ephemeral storage in both modes.
 
-- `/var/lib/mpx` has a 512 MiB limit shared by staged copies, the catalog,
-  SQLite sidecars, artwork and playback state. Keep the index outside the
-  staged media subdirectory.
-- `/tmp` has a 64 MiB limit for temporary files. Logs also count toward local
-  ephemeral storage. Leave headroom for scans and database growth.
+## Render and roll out
 
-These volumes survive a container restart within the same pod. **Pod replacement,
-eviction or removal discards the workspace.** Size limits do not reserve space.
-Keep originals elsewhere and stage only small expendable samples. A fresh pod
-has no baked-in collection. Re-stage and scan after replacement. Never treat
-an image rollback as a data restore.
+Set `NAMESPACE` to the dedicated existing namespace and `IMAGE` to the verified
+reference. Choose one render for the example release `trial`. Rendering alone
+makes no cluster changes.
 
-## Trusted pipe
+```sh
+# Disposable trial, the default
+helm template trial deploy/mpx --namespace "$NAMESPACE" --set-string "image=$IMAGE"
 
-The policy selects only this release's pods and grants no ingress or egress,
-including DNS. Isolation requires a policy-enforcing CNI and no overlapping
-policies granting traffic. Check the namespace for automatic sidecar injection
-and other admission changes before use. NetworkPolicy does not restrict
-Kubernetes API access to exec.
+# Persistent catalog and read-only media
+helm template trial deploy/mpx --namespace "$NAMESPACE" --set-string "image=$IMAGE" \
+  --set-string storage=library
+```
 
-Use only the existing trusted host and its authorized `kubectl exec -i` path.
-Each connection launches a separate `mpx.runtime serve` process inside the pod.
-Use stdin without a TTY so newline-delimited JSON stays intact. The Deployment's
-main process remains independent of the connection. Anyone with exec access
-can run other commands in the container and access the workspace. Keep that
-permission limited to trusted operators.
+1. Verify restricted namespace labels against `deploy/namespace.yaml`, image
+   architecture, node placement and storage prerequisites. Check for conflicting
+   resources, injected sidecars or overlapping policies that grant traffic.
+2. Run strict server-side dry runs for the selected resources. Compare admitted
+   fields to the rendered chart. Stop on rejection or unexpected changes.
+   Keep admission, network and credential boundaries intact.
+3. Apply the deny-all policy first, inspect its selector and rules, then apply
+   the Deployment. The policy selects only this release's pods and grants no
+   ingress or egress, including DNS. Confirm enforcement separately. A policy
+   object alone cannot prove data-plane isolation.
+4. Verify rollout, actual image identity, security settings, absence of a token,
+   readiness and the expected mounts. In library mode confirm the media mount
+   is read-only without attempting writes to the collection. Verify a known
+   recording after scanning. Check catalog continuity on the next pod replacement.
+5. For rollback validate the preceding reviewed digest and chart against the
+   same storage mode and catalog format before rollout. Leave the policy intact.
+   Image rollback cannot restore data or undo a database migration.
 
-For example, after staging and indexing a sample, the following is the transport
-command for release `trial`. Supply the existing namespace. Readiness, scan and
-serve must use the same runtime entry point, with `catalog.sqlite` and
-`transport.sqlite` under `/var/lib/mpx`.
+## Rescan and playback
+
+For the example release `trial`, run a rescan after staging a disposable sample
+or updating the pre-provisioned collection. Both modes use the same paths.
+
+```sh
+kubectl -n "$NAMESPACE" exec deployment/trial-mpx -c mpx -- \
+  /usr/bin/python3 -m mpx.runtime scan
+```
+
+Use this playback transport from the existing trusted host. Each client runs
+`proxy` to reach the server managed by PID 1. Pass stdin without a TTY to
+preserve newline-delimited JSON.
 
 ```sh
 kubectl -n "$NAMESPACE" exec -i deployment/trial-mpx -c mpx -- \
-  /usr/bin/python3 -m mpx.runtime serve
+  /usr/bin/python3 -m mpx.runtime proxy
 ```
 
-## Restricted development procedure
-
-1. Confirm a dedicated namespace, authority to run the disposable application,
-   matching architecture, and no existing conflicting objects or injected
-   sidecars. Check the restricted labels in `deploy/namespace.yaml` with strict
-   server-side dry run before applying. Avoid adopting another namespace.
-2. Verify the private image and check the digest with the local runtime.
-   Register that digest in the node runtime without a registry pull.
-   Render `helm template trial deploy/mpx --namespace mpx --set-string "image=$IMAGE"`.
-   Run strict server-side dry runs in the target namespace for each object.
-   Compare admitted fields against the chart. Stop on rejection or unexpected
-   changes. Do not loosen admission, network or credential boundaries.
-3. Apply the deny-all policy first. Inspect its selector and rules before
-   applying the Deployment. Verify rollout, live pod security fields,
-   image identity, token absence and readiness. A policy object alone
-   cannot prove data-plane enforcement.
-4. Use the [container commands](container.md) to stage a small generated
-   sample, scan it and serve the browser tests via the trusted pipe. Confirm
-   that a repeat copy transfers no media. Keep original recordings elsewhere.
-5. For an approved rollback, render and validate the preceding reviewed
-   digest and chart, repeat the same order and re-stage the sample. For an
-   initial failed rollout leave the workload stopped and the policy intact.
-   Pod recreation removes all disposable test state.
+NetworkPolicy does not restrict API access to exec. Keep that permission with
+trusted operators because it also permits other commands inside the container.
 
 ## Offline verification
 
-From the project root, use Bash, Helm, Mike Farah's yq v4 and jq.
+Run from the project root with Bash, Helm, Mike Farah's yq v4 and jq.
 
 ```sh
-deploy/verify.sh
+bash deploy/verify.sh
 ```
 
-The script lints and renders with synthetic digests, checks the resulting
-resources and rejects missing, malformed, tagged and unrecognized inputs.
-For strict Kubernetes schema validation, set `KUBECONFORM_SCHEMA_DIR` to the
-absolute local path of the target version's standalone-strict JSON schemas
-and rerun with kubeconform installed. Without a configured directory the
-script reports a skip for development. `make delivery` requires all schemas. A configured directory with missing schemas fails.
-No registry, schema download or cluster connection is required.
+The script runs strict Helm lint and checks the complete rendered contracts
+for the default and library variants. It compares explicit disposable mode to
+the default and rejects missing or malformed image digests, unsupported modes,
+arbitrary claim names and other overrides.
 
-These checks exercise chart rendering only. They do not establish node image
-availability, admission, runtime compatibility, policy enforcement, a successful
-rollout or an end-to-end playback session.
+For strict Kubernetes schema checks, set `KUBECONFORM_SCHEMA_DIR` to an absolute
+path containing the target version's trusted standalone-strict schemas and
+run `MPX_REQUIRE_SCHEMA=1 bash deploy/verify.sh` with kubeconform installed.
+The script checks the namespace and both variants offline. Missing schemas
+fail the required gate. Development runs without a configured directory report
+the skip. These checks cannot establish live admission, successful volume
+mounts, policy enforcement, readiness or end-to-end playback.

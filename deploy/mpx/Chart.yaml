@@ -1,5 +1,5 @@
 apiVersion: v2
 name: mpx
-description: Ephemeral private MPX runtime for trusted stdio sessions
+description: Private MPX runtime with disposable or pre-provisioned library storage
 type: application
-version: 0.1.0
+version: 0.2.0

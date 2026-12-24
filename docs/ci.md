@@ -96,3 +96,35 @@ Check that the reviewed source matches the intended PR revision before and
 after the run. Publish the results manually for that revision only. Record
 each command, exit status, tool versions, test count and skips. Report an
 unrun integration separately. Keep local paths and raw logs private.
+
+## Private development delivery from Git
+
+1. Run the delivery gate on a clean signed source commit. The build verifies
+   the exact archive, starts the image's resident server and checks a request
+   through the socket proxy. Keep the staged directory private.
+2. Record that full source commit, the verified image reference, the SHA-256
+   of the image tar and the SHA-256 of the unmodified Helm output in
+   `deploy/library.json` as `source`, `image`, `archive` and `manifest`.
+   Render with `helm template library deploy/mpx --namespace mpx --set-string storage=library --set-string image="$IMAGE"`.
+   Sign the pin as a separate commit changing just that file. Review both commits.
+   Run `make ci` again on the pin. A source change requires a new build and pin.
+3. Set `MPX_HEAD` to the approved signed **pin commit**. The checked-out tree
+   must be identical, including after a merge. Retain the trusted signer and
+   transport variables. Run `make admission` to verify signatures, bindings,
+   ownership and server-side dry runs. Use `make deploy-library` to promote
+   the exact verified archive, apply and verify the policy before the Deployment,
+   wait for rollout and check the resident server. Promotion needs the existing
+   noninteractive containerd operator. No image is pushed to a registry.
+4. `make reconcile` repeats this process without importing an image.
+   `make watch` repeats reconciliation every two minutes while the operator
+   keeps it running. It exits on failures or checkout changes. This is a
+   private development workflow driven by an approved local Git tree. It never
+   pulls or executes remote branches. It is independent of hosted CI and
+   does not install or take ownership from Flux. Production Flux activation
+   needs an independently reviewed source accessible without credentials.
+
+Before an upgrade, use SQLite's online backup API on each catalog and transport
+database to a private destination, check integrity and rehearse restoration on
+copies. Keep the original image and pin. Roll back with the preceding approved
+checkout and pin only if schema compatible. Otherwise stop the rollout and
+restore to separate claims. Never delete the retained files as a rollback step.

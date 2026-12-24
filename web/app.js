@@ -182,7 +182,9 @@ async function apply(nextState,force=false){
     loadedOccurrence=state.occurrence;
   }
   if(state.track&&state.owner===id&&state.playing&&!pendingPause){
-    if(audio.paused)await play();
+    // play() can wait indefinitely for media. Keep controls and polls live so
+    // a newer pause or handoff can cancel the pending start via audio.pause().
+    if(audio.paused)void play();
   }else audio.pause();
   if(state!==nextState)return;
   appliedRev=state.rev;

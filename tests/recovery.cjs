@@ -30,7 +30,42 @@ async function observed(page,rev){
   await page.waitForResponse(async r=>r.url().endsWith('/api')&&r.ok()&&
     r.request().postDataJSON().op==='state'&&(await r.json()).result.rev===rev);
 }
-async function transportRecovery(p,q,bridge){
+async function bufferingHandoff(p,q,second){
+  // Hold the new owner's first media bytes while the old owner takes it back.
+  // Stall one response only, so the same bridge can still serve both players.
+  const original=second.call;
+  let release,held=false;
+  const gate=new Promise(resolve=>{release=resolve;});
+  second.call=async req=>{
+    const response=original.call(second,req);
+    if(!held&&req.op==='read'&&req.offset===0){
+      held=true;
+      await gate;
+    }
+    return response;
+  };
+  try{
+    await q.locator('#device').click();
+    const moved=await command(q,'take','dialog button.action:first-of-type');
+    await q.waitForFunction(()=>{
+      const a=document.querySelector('audio');
+      return !a.paused&&a.readyState===0;
+    });
+    await p.waitForSelector('#device.remote');
+    await p.locator('#device').click();
+    const back=await command(p,'take','dialog button.action:first-of-type');
+    assert.equal(back.occurrence,moved.occurrence);
+    await p.waitForFunction(audioPlaying);
+    assert.ok(held,'expected a stalled media request');
+    await q.waitForFunction(()=>document.querySelector('#device.remote')&&document.querySelector('audio').paused,
+      null,{timeout:3500});
+  }finally{
+    second.call=original;
+    release();
+  }
+  console.log('buffering player yielded ownership before its first media bytes arrived');
+}
+async function transportRecovery(p,q,bridge,second){
   // The owner is playing Low Sun Choir, and the controller has a paused source.
   const state=async()=>(await bridge.call({op:'state'})).result;
   const before=await state();
@@ -101,6 +136,7 @@ async function transportRecovery(p,q,bridge){
     'retaking the same occurrence resumed stale position');
   await q.waitForFunction(()=>document.querySelector('audio').paused);
   console.log('same occurrence retaken from the start by the original owner');
+  await bufferingHandoff(p,q,second);
 
   // Limit q's search so the handoff target is absent from its metadata cache.
   const first=(await bridge.call({op:'search'})).result.items[0];
