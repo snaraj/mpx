@@ -180,16 +180,23 @@ async function explicitCopy(browser,fixture){
 }
 
 async function boundaryControls(browser,fixture){
-  for(const action of ['pause','next','interrupt']){
+  for(const loss of ['none','after','edited','before'])for(const action of ['pause','next','interrupt']){
+    if(loss==='before'&&action!=='next')continue;
     const bridge=fixtureBridge(fixture),{room,rows:[a,b],controls,call}=bridge;
-    room.queue=[b.id,a.id];
-    let release,started;
+    room.queue=[b.id,a.id,b.id,b.id];
+    let release,started,waiting=true;
     const pending=new Promise(resolve=>{started=resolve;});
     const hold=new Promise(resolve=>{release=resolve;});
     bridge.call=async r=>{
       if(r.op==='search')return {ok:true,result:{items:[a,{...b,sha256:''}],next:null}};
-      const result=await call(r);
-      if(r.action==='next'&&room.occurrence===2){started();await hold;}
+      if(r.action!=='next'||!waiting)return call(r);
+      waiting=false;
+      const result=loss==='before'?null:await call(r);
+      started();
+      await hold;
+      if(loss==='edited')assert((await call({op:'control',action:'move',client:'peer',
+        rev:room.rev,index:1,to:2})).ok);
+      if(loss!=='none')throw Error('Lost response');
       return result;
     };
     await withPlayer(browser,bridge,async page=>{
@@ -220,7 +227,7 @@ async function boundaryControls(browser,fixture){
       }
     });
   }
-  console.log('Pause, skip and interruption during a delayed deferred-track acknowledgement passed');
+  console.log('Pause, skip and interruption survived delayed replies, lost acknowledgements and queue edits');
 }
 async function rejectedAudio(browser,fixture){
   for(const damage of ['digest','crc']){

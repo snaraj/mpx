@@ -930,10 +930,17 @@ async function apply(nextState,stamp,force=false,explicitPlay=false){
   if(!isLocal||force)confirmOutput(nextState,stamp);
   if(!isLocal||force)outputSettings();
   if(joining?.uncertain&&sameTurn(nextState,joining.turn)){
-    const pause=joining.pause;
-    stopOutput();
-    if(pause)pendingPause=state;
-    else pendingEnd=state;
+    // No commit was observed. Hold a manual skip through one retry of
+    // the same boundary. A pause takes priority and cancels that retry.
+    if(joining.skip&&!joining.pause&&!joining.retried&&nextState.playing){
+      joining.uncertain=false;
+      joining.retried=true;
+    }else{
+      const pause=joining.pause;
+      stopOutput();
+      if(pause)pendingPause=state;
+      else pendingEnd=state;
+    }
   }
   if(nextState.rev===appliedRev&&!force){
     // A report can arrive after a later poll. It only advances the displayed
@@ -956,8 +963,12 @@ async function apply(nextState,stamp,force=false,explicitPlay=false){
   if(pendingEnd&&(seek||!ownsTurn()||!sameTurn(pendingEnd,state)))pendingEnd=null;
   if(preparing&&(!ownsTurn()||!sameTurn(preparing.turn,state)))cancelPreparation();
   if(isLocal&&!force)return;
-  if(joining&&!isLocal&&ownsTurn()&&state.track===joining.track.id&&
-    !seek&&state.rev===joining.turn.rev+1&&state.occurrence===joining.turn.occurrence+1){
+  // Queue edits can advance the revision after a lost reply. The confirmed
+  // occurrence and owner identify the transition independently of whether
+  // its original audio context survived.
+  let requestedStep=0;
+  if(joining&&ownsTurn()&&state.track===joining.track.id&&state.owner===joining.turn.owner&&
+    state.rev>joining.turn.rev&&state.occurrence===joining.turn.occurrence+1){
     const job=joining;
     loadedOccurrence=state.occurrence;
     if(job.pause){
@@ -965,11 +976,11 @@ async function apply(nextState,stamp,force=false,explicitPlay=false){
       // to the new room occurrence before any load can restart it.
       pendingPause=state;
       stopOutput();
-    }else if(adopt(job.track)){
+    }else if(!seek&&adopt(job.track)){
       appliedRev=state.rev;
       if(job.skip)void adjacent(job.skip);
       return;
-    }
+    }else requestedStep=job.skip;
     loadedOccurrence=undefined;
   }
   const replace=force||isLocal||!loadedTurn();
@@ -987,6 +998,12 @@ async function apply(nextState,stamp,force=false,explicitPlay=false){
     await load(t,false);
     if(state!==nextState||isLocal)return;
     loadedOccurrence=state.occurrence;
+  }
+  if(requestedStep&&ownsTurn()&&loadedTurn()){
+    appliedRev=state.rev;
+    updateControls();
+    void adjacent(requestedStep);
+    return;
   }
   if(!ownsSource())alignment=null;
   else if(replace||newTurn||seek)alignPosition();
