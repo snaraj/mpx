@@ -180,15 +180,28 @@ async function explicitCopy(browser,fixture){
 }
 
 async function boundaryControls(browser,fixture){
-  for(const loss of ['none','after','edited','before'])for(const action of ['pause','next','interrupt']){
-    if(loss==='before'&&action!=='next')continue;
+  for(const loss of ['none','after','edited','before','stale','second'])for(const action of ['pause','next','interrupt']){
+    if(['before','second'].includes(loss)&&action!=='next'||loss==='stale'&&action!=='pause')continue;
     const bridge=fixtureBridge(fixture),{room,rows:[a,b],controls,call}=bridge;
     room.queue=[b.id,a.id,b.id,b.id];
-    let release,started,waiting=true;
+    let release,started,waiting=true,holdState=false,staleStarted,releaseStale,secondFailed=false;
+    const stale=new Promise(resolve=>{staleStarted=resolve;});
+    const staleHold=new Promise(resolve=>{releaseStale=resolve;});
     const pending=new Promise(resolve=>{started=resolve;});
     const hold=new Promise(resolve=>{release=resolve;});
     bridge.call=async r=>{
       if(r.op==='search')return {ok:true,result:{items:[a,{...b,sha256:''}],next:null}};
+      if(holdState&&r.op==='state'){
+        holdState=false;
+        const prior=await call(r);
+        staleStarted();
+        await staleHold;
+        return prior;
+      }
+      if(loss==='second'&&!waiting&&r.action==='next'){
+        secondFailed=true;
+        throw Error('Skip unavailable');
+      }
       if(r.action!=='next'||!waiting)return call(r);
       waiting=false;
       const result=loss==='before'?null:await call(r);
@@ -203,6 +216,10 @@ async function boundaryControls(browser,fixture){
       await command(page,'select','#play');
       await playing(page,a.title);
       await prepareJoin(page,a,94);
+      if(loss==='stale'){
+        holdState=true;
+        await Promise.race([stale,delay(5000).then(()=>{throw Error('missing stale read');})]);
+      }
       await page.evaluate(()=>graph.advance(join.next.at+.1));
       await Promise.race([pending,delay(5000).then(()=>{throw Error('missing advance');})]);
       try{
@@ -210,7 +227,18 @@ async function boundaryControls(browser,fixture){
         else await page.click(action==='pause'?'#toggle':'#next');
         if(action!=='next')assert(await page.evaluate(()=>graph.state==='closed'));
       }finally{release();}
+      if(loss==='stale'){
+        await page.waitForFunction(()=>!document.getElementById('notice').hidden);
+        releaseStale();
+      }
       const deadline=Date.now()+6500;
+      if(loss==='second'){
+        while(!secondFailed&&Date.now()<deadline)await delay(25);
+        assert(secondFailed);
+        await playing(page,b.title);
+        assert(room.playing&&room.track===b.id&&room.occurrence===2);
+        return;
+      }
       while((action==='next'?room.occurrence!==3:room.playing)&&Date.now()<deadline)await delay(25);
       if(action==='next'){
         assert.equal(room.occurrence,3);

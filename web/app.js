@@ -44,7 +44,8 @@ let lastReport=-Infinity,alignment=null,alignedSource='',scrub=null,scrubTimer;
 // The room expires after 15 s and can coalesce 3 s of heartbeats. Leave
 // another 2 s of margin. Count time in flight, including a stalled poll.
 const outputLeaseMs=10000;
-const requestTime=()=>({mono:performance.now(),wall:Date.now()});
+let requestNumber=0,reconcileAfter=0;
+const requestTime=()=>({mono:performance.now(),wall:Date.now(),number:++requestNumber});
 let outputLease=null,outputTimer;
 function remaining(stamp){
   return outputLeaseMs-Math.max(performance.now()-stamp.mono,Date.now()-stamp.wall);
@@ -242,6 +243,8 @@ async function settleJoin(job){
   if(!ok&&joining===job){
     // The request may have reached the room. Keep this job until a fresh
     // state read resolves it, including any Pause or skip during the wait.
+    // Only a request begun after the failure can establish its outcome.
+    reconcileAfter=requestNumber;
     job.uncertain=true;
     output.stop();
     temporary.warm(null);
@@ -924,7 +927,7 @@ function settle(){
   else if(pendingEnd&&ownsTurn()&&sameTurn(pendingEnd,state))void adjacent(1,true);
 }
 async function apply(nextState,stamp,force=false,explicitPlay=false){
-  if(nextState.rev<state.rev||
+  if(stamp.number<=reconcileAfter||nextState.rev<state.rev||
      (nextState.rev===state.rev&&(nextState.position_seq??0)<(state.position_seq??0)))return;
   if(remaining(stamp)<=0){checkOutput();return;}
   if(!isLocal||force)confirmOutput(nextState,stamp);
@@ -1002,7 +1005,16 @@ async function apply(nextState,stamp,force=false,explicitPlay=false){
   if(requestedStep&&ownsTurn()&&loadedTurn()){
     appliedRev=state.rev;
     updateControls();
-    void adjacent(requestedStep);
+    // The recovered join no longer has a running clock. A failed Skip
+    // needs a fresh read even when the room revision has not changed.
+    const tick=loading;
+    if(!await adjacent(requestedStep)&&tick===loading&&ownsTurn()&&sameTurn(nextState,state)){
+      reconcileAfter=requestNumber;
+      loadedOccurrence=undefined;
+      appliedRev=-1;
+      updateControls();
+      void sync();
+    }
     return;
   }
   if(!ownsSource())alignment=null;
@@ -1064,7 +1076,7 @@ async function start(t,local=view==='saved') {
     if(online&&state.owner===id&&state.playing)await command('pause');
     try{if(await load(t,true)){void play();updateControls();}}
     catch{notify('Offline copy unavailable. Reopen Offline to refresh.');}
-  }else await command('select',{track:t.id,here:!remote()});
+  }else return command('select',{track:t.id,here:!remote()});
 }
 function syncBoundary(){
   if(!joining&&output.transitioning)output.refresh();
@@ -1143,7 +1155,7 @@ async function sync(){
     const fresh=await pollRoom();
     if(remaining(stamp)<=0){checkOutput();return;}
     connected(true);
-    if(!changing&&fresh.rev>=state.rev) {
+    if(!changing&&stamp.number>reconcileAfter&&fresh.rev>=state.rev) {
       try {await apply(fresh,stamp);}
       catch {notify('The active recording is unavailable. Choose another track.');}
       if(ready&&ready===preparing&&!changing&&ownsTurn()&&sameTurn(ready.turn,fresh)&&loadedTurn()){
