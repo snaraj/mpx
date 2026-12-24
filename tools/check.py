@@ -92,6 +92,15 @@ def native(work, env, test=False):
                     "src/main.rs", "-o", out], cwd=work, env=build_env, check=True)
     if test:
         subprocess.run([out, "--quiet"], cwd=work, env=env, check=True)
+        if sys.platform == "darwin":
+            # Keep subprocesses out of parallel tests that depend on pipe EOF.
+            syntax = subprocess.run(
+                [out, "--ignored", "--exact", "mac::assets::tests::embedded_player_javascript_parses"],
+                cwd=work, env=env, stdout=subprocess.PIPE, text=True)
+            print(syntax.stdout, end="")
+            syntax.check_returncode()
+            if "1 passed;" not in syntax.stdout:
+                raise SystemExit("Missing Mac embedded player syntax check")
         subprocess.run([out, "--ignored", "--nocapture", "synthetic_100k"], cwd=work, env=env, check=True)
         subprocess.run([out, "--ignored", "--nocapture", "full_catalog_100k"], cwd=work, env=env, check=True)
     return out

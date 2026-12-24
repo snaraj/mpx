@@ -521,22 +521,32 @@ async function failures(continuous){
 async function legacyPartition(queuePlan,blocks){
   const t=row('legacy',64,44100,1);
   const header=t.file.subarray(0,50);
-  async function decode(partitionOrder,damage=false){
+  async function decode(partitionOrder,damage=false,fixed=false){
     const bits=[];
     const put=(width,value)=>{for(let i=width-1;i>=0;i--)bits.push((value>>>i)&1);};
-    put(8,126); // LPC order 32
-    for(let i=0;i<32;i++)put(16,0);
-    put(4,0);put(5,0); // one-bit coefficients, no shift
-    for(let i=0;i<32;i++)put(1,0);
-    put(2,0);put(4,partitionOrder);
-    put(4,6); // read even though there are no residuals in the first partition
-    // Include every parameter even for the invalid shorter partition.
-    // Rejection must come from the span guard, not a truncated payload.
-    if(partitionOrder===2)put(4,0);
-    put(4,0);
-    for(let i=0;i<16;i++)put(1,1);
-    if(partitionOrder===2)put(4,0);
-    for(let i=0;i<16;i++)put(1,1);
+    if(fixed){
+      put(8,24); // FIXED order 4, sixteen partitions of four
+      for(let i=0;i<4;i++)put(16,0);
+      put(2,0);put(4,partitionOrder);
+      for(let part=0;part<16;part++){
+        put(4,0);
+        if(part)put(4,15);
+      }
+    }else{
+      put(8,126); // LPC order 32
+      for(let i=0;i<32;i++)put(16,0);
+      put(4,0);put(5,0); // one-bit coefficients, no shift
+      for(let i=0;i<32;i++)put(1,0);
+      put(2,0);put(4,partitionOrder);
+      put(4,6); // read even though there are no residuals in the first partition
+      // Include every parameter even for the invalid shorter partition.
+      // Rejection must come from the span guard, not a truncated payload.
+      if(partitionOrder===2)put(4,0);
+      put(4,0);
+      for(let i=0;i<16;i++)put(1,1);
+      if(partitionOrder===2)put(4,0);
+      for(let i=0;i<16;i++)put(1,1);
+    }
     const bytes=Buffer.alloc(Math.ceil(bits.length/8)+2);
     bits.forEach((b,i)=>{bytes[i>>3]|=b<<(7-(i&7));});
     const data=Buffer.concat([header,bytes]);
@@ -553,6 +563,7 @@ async function legacyPartition(queuePlan,blocks){
   assert.equal(await decode(1),64);
   await assert.rejects(decode(1,true),/Invalid/);
   await assert.rejects(decode(2),/Invalid/);
+  await assert.rejects(decode(4,false,true),/Invalid/);
 }
 async function run(){
   const source=fs.readFileSync(path.join(__dirname,'../web/gapless.js'),'utf8');
