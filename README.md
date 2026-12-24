@@ -1,4 +1,4 @@
-# MPX 0.2.0
+# MPX 0.3.0
 
 MPX is a private music player for collections you own. Pick a sleeve, compare editions, follow the credits, build a playlist or take a verified copy offline. The same Rust program indexes a local folder and serves a private hosted library.
 
@@ -30,13 +30,13 @@ This returns real catalog data. Keep output private. See [Mac application setup]
 
 ## Playback and operations
 
-- [Continuous FLAC](docs/continuous.md) describes the gapless PCM writer. [Core Audio](docs/device.md) covers the opt-in macOS commands and how to check the current output.
+- [Automatic playback](docs/gapless.md) covers album and queue transitions. [Continuous FLAC](docs/continuous.md) describes the gapless PCM writer. [Core Audio](docs/device.md) covers the opt-in macOS commands and how to check the current output.
 - [Gallery delivery](docs/gallery.md) explains optional host-generated sleeves, responsive loading and cache fallback.
 - [Playback validation](docs/playback-validation.md) covers load, interruption and physical-device checks. [Flux handoff](docs/flux.md) describes the gated alternative to local reconciliation.
 
 ## Listening and recovery
 
-Follow the [0.2.0 walkthrough](docs/alpha.md) for playlist sync, device handoff, gapless playback, portable listening, incremental imports and restore tests.
+Follow the [0.3.0 walkthrough](docs/alpha.md) for playlist sync, device handoff, gapless playback, portable listening, incremental imports and restore tests.
 
 ## Release versions
 

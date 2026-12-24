@@ -1,4 +1,4 @@
-# MPX 0.2.0 listening and recovery checks
+# MPX 0.3.0 listening and recovery checks
 
 Start with an indexed folder or a connected private library. Keep the server and controllers on the same version. Back up the catalog before changing versions. A 0.1 controller cannot manage shared lists or seek another player. Old lists remain private and existing offline copies upgrade on opening the player. Close other windows during the upgrade. A previous client may be unable to open the upgraded device store.
 
@@ -9,7 +9,7 @@ Start with an indexed folder or a connected private library. Keep the server and
 3. Create a playlist with **Sync with this library** selected. Reopen Playlists on the second controller. Reorder and save on one side, then try to save an older revision on the other. Reopen after a conflict. Check the original edit and both duplicates survive.
 4. Clear the sync checkbox for a device-only list. **Copy to library** makes a separate shared list. Shared edits require a connection. Everyone controlling the same library can see and change shared lists. Each playlist holds up to 500 entries. Reopening refreshes the list.
 5. [Save an album or playlist](offline.md), interrupt the transfer, resume and disconnect. Play a saved copy, edit its title and compare the source. Saving snapshots the recordings. Adding an entry later does not automatically download it.
-6. Try [Gapless](gapless.md) with consecutive compatible FLAC tracks. Check the joins and stop the selection before testing ordinary queue controls. Inspect the release, credits, local lyrics and [artist and metadata views](organizing.md). Missing credits or lyrics require a source.
+6. Press **Play** on an album with compatible FLAC tracks. Check [automatic joins](gapless.md) in album order and after changing the queue. Inspect the release, credits, local lyrics and [artist and metadata views](organizing.md). Missing credits or lyrics require a source.
 
 ## Phone playback and Windows updates
 

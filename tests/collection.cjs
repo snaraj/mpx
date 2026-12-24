@@ -295,8 +295,8 @@ async function run(){
     console.log('Independent profile playlist sync, ordering and stale mutation refusal passed');
 
     await action('play');
-    await p.waitForFunction(()=>document.querySelector('audio').currentTime>0);
-    await click('#toggle');await p.waitForFunction(()=>document.querySelector('audio').paused);
+    await p.waitForFunction(()=>Number(document.getElementById('seek').value)>0);
+    await click('#toggle');await p.waitForSelector('#toggle[aria-label="Play"]');
     await click('#tracks .track button:last-child');
     await p.waitForFunction(()=>document.getElementById('notice').textContent.includes('Added to queue'));
     await click('#queue');await p.waitForSelector('.ml-row:nth-child(2)');
@@ -330,6 +330,9 @@ async function run(){
     const races=new Bridge(args.slice(q+1,last));
     const test=await browser.newContext({serviceWorkers:'block'});
     try{
+      // queueRaces explicitly manipulates the HTML audio element and its
+      // ended events. Also exercise the Web Audio path in normal-play.cjs.
+      await test.addInitScript(()=>{window.AudioContext=undefined;});
       await attach(test,races);
       const page=await test.newPage();
       page.setDefaultTimeout(10000);

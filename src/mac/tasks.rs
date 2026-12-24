@@ -215,31 +215,42 @@ fn budget(queue: Queue, queued: Instant) -> Request {
 }
 
 unsafe fn submit(id: Ticket, source: Source, work: Work, tag: Option<u32>) {
-    if !enqueue(id, source, work, tag, Instant::now()) {
-        finish(id, false, None);
+    match enqueue(id, source, work, tag, Instant::now()) {
+        Ok(()) => {}
+        Err("busy") => finish(id, true, Some(&bridge::envelope(Err("busy")))),
+        Err(_) => finish(id, false, None),
     }
 }
 
-fn enqueue(id: Ticket, source: Source, work: Work, tag: Option<u32>, queued: Instant) -> bool {
+fn enqueue(
+    id: Ticket,
+    source: Source,
+    work: Work,
+    tag: Option<u32>,
+    queued: Instant,
+) -> Result<()> {
     let queue = work.queue();
     let request = budget(queue, queued);
     TASKS.with(|tasks| {
         let mut tasks = tasks.borrow_mut();
-        let Some(pending) = tasks.pending.get_mut(&id) else {
-            return false;
-        };
+        let pending = tasks.pending.get_mut(&id).ok_or("unavailable")?;
         pending.request = Some(request.clone());
         pending.tag = tag;
-        tasks.workers.get(&(source, queue)).is_some_and(|tx| {
-            tx.try_send(Job {
-                id,
-                source,
-                work,
-                queued,
-                request,
-            })
-            .is_ok()
-        })
+        let tx = tasks.workers.get(&(source, queue)).ok_or("unavailable")?;
+        let job = Job {
+            id,
+            source,
+            work,
+            queued,
+            request,
+        };
+        match tx.try_send(job) {
+            Ok(()) => Ok(()),
+            // Only a saturated read-only preparation is retryable. A closed
+            // worker or rejected mutation must never be automatically replayed.
+            Err(mpsc::TrySendError::Full(_)) if queue == Queue::Prepare => Err("busy"),
+            Err(_) => Err("unavailable"),
+        }
     })
 }
 
@@ -556,6 +567,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_full_preparation_queues_report_retryable_backpressure() {
+        let now = Instant::now();
+        for source in [Source::Folder, Source::Hosted] {
+            for (queue, body, error) in [
+                (
+                    Queue::Prepare,
+                    "/api\n{\"op\":\"detail\",\"prepare\":true}",
+                    "busy",
+                ),
+                (Queue::Control, "/api\n{\"op\":\"control\"}", "unavailable"),
+            ] {
+                let key = (source, queue);
+                let (tx, rx) = mpsc::sync_channel(2);
+                TASKS.with(|tasks| tasks.borrow_mut().workers.insert(key, tx));
+                let attempt = || {
+                    let item = Work::Command(Command::parse(source, body).unwrap());
+                    let id = insert(NIL, Target::Script(NIL));
+                    let result = enqueue(id, source, item, None, now);
+                    // Even cancelled preparations occupy a slot until drained.
+                    assert!(take(id).unwrap().1);
+                    result
+                };
+                assert_eq!(attempt(), Ok(()));
+                assert_eq!(attempt(), Ok(()));
+                assert_eq!(attempt(), Err(error));
+                assert!(rx.try_recv().unwrap().request.check().is_err());
+                assert_eq!(attempt(), Ok(()));
+                drop(rx);
+                assert_eq!(attempt(), Err("unavailable"));
+                TASKS.with(|tasks| tasks.borrow_mut().workers.remove(&key));
+            }
+        }
+        assert_eq!(
+            bridge::envelope(Err("busy")),
+            r#"{"error":"busy","ok":false}"#
+        );
+    }
+
+    #[test]
     fn admission_deadlines_and_view_scoped_cancellation_follow_queued_jobs() {
         // Handle only the queue and ticket store here. No ObjC callbacks.
         let (tx, rx) = mpsc::sync_channel(2);
@@ -568,8 +618,8 @@ mod tests {
             || Work::Command(Command::parse(Source::Hosted, "/api\n{\"op\":\"control\"}").unwrap());
         let first = insert(owner, Target::Script(NIL));
         let second = insert(other, Target::Script(NIL));
-        assert!(enqueue(first, key.0, work(), Some(1), now));
-        assert!(enqueue(second, key.0, work(), Some(1), now));
+        enqueue(first, key.0, work(), Some(1), now).unwrap();
+        enqueue(second, key.0, work(), Some(1), now).unwrap();
         let a = rx.try_recv().unwrap();
         let b = rx.try_recv().unwrap();
         assert_eq!(a.id, tagged(owner, 1).unwrap());
@@ -621,7 +671,7 @@ mod tests {
                 span,
                 mode,
             };
-            assert!(enqueue(id, source, work, None, Instant::now()));
+            enqueue(id, source, work, None, Instant::now()).unwrap();
             id
         };
         for (suffix, header) in [("", Some("bytes=0-")), ("/verified", None)] {

@@ -1,10 +1,9 @@
-// One opt-in selection, one Web Audio clock. No work at a track boundary.
-// Bound the PCM allocation before reading any files. FLAC totals are verified
-// against both STREAMINFO and the actual decoded frames before scheduling.
+// Both paths use sample counts, with STREAMINFO and frame checks at decode.
+// Only the preloaded selection reserves PCM for the entire program.
 const MiB=1024*1024, maxTracks=16;
 const incompatible='Choose matching 16- or 24-bit mono or stereo FLAC tracks with a known length.';
 const tooLarge='Choose a shorter range. This selection exceeds the gapless memory limit.';
-const damaged='Invalid or unsupported FLAC. Try ordinary playback.';
+const damaged='Invalid or unsupported FLAC.';
 const unavailable='Recording unavailable or changed. Refresh the collection and try again.';
 class Failure extends Error {}
 function check(ok,message=damaged){
@@ -12,6 +11,13 @@ function check(ok,message=damaged){
 }
 export function plan(tracks){
   check(tracks.length>=2&&tracks.length<=maxTracks,'Choose 2 to 16 consecutive tracks.');
+  return makeLayout(tracks,true);
+}
+export function queuePlan(tracks){
+  check(tracks.length>=1&&tracks.length<=1000,'Choose 1 to 1000 tracks.');
+  return makeLayout(tracks,false);
+}
+function makeLayout(tracks,preload){
   const {sample_rate:rate,channels,bits}=tracks[0].audio||{};
   check(Number.isInteger(rate)&&rate>=8000&&rate<=192000&&
     [1,2].includes(channels)&&[16,24].includes(bits),incompatible);
@@ -24,8 +30,10 @@ export function plan(tracks){
     check(Number.isSafeInteger(count)&&count>0&&Number.isSafeInteger(item.size)&&item.size>42,incompatible);
     const first=frames;
     frames+=count;
-    bytes+=item.size;
-    check(frames*channels*4<=192*MiB&&item.size<=64*MiB&&bytes<=128*MiB,tooLarge);
+    if(preload){
+      bytes+=item.size;
+      check(frames*channels*4<=192*MiB&&item.size<=64*MiB&&bytes<=128*MiB,tooLarge);
+    }else check(count<2**36,incompatible); // STREAMINFO total samples
     return {item,first,count};
   });
   return {rate,channels,bits,frames,entries};
@@ -40,6 +48,7 @@ const crcTable=Uint16Array.from({length:256},(_,i)=>{
 });
 const fixed=[[],[1],[2,-1],[3,-3,1],[4,-6,4,-1]];
 const rates=[0,88200,176400,192000,8000,16000,22050,24000,32000,44100,48000,96000];
+class Incomplete extends Failure {}
 class Frame {
   constructor(data,start){
     this.data=data;
@@ -51,7 +60,7 @@ class Frame {
     if(n>25)return this.read(n-16)*65536+this.read(16);
     const p=this.bit>>>3,shift=this.bit&7,b=this.data;
     this.bit+=n;
-    if(this.bit>this.limit)throw new Failure(damaged);
+    if(this.bit>this.limit)throw new Incomplete(damaged);
     const word=(b[p]<<24)|(b[p+1]<<16)|(b[p+2]<<8)|b[p+3];
     return (word<<shift)>>>(32-n);
   }
@@ -63,7 +72,7 @@ class Frame {
   unary(){
     const start=this.bit;
     for(;;){
-      if(this.bit>=this.limit)throw new Failure(damaged);
+      if(this.bit>=this.limit)throw new Incomplete(damaged);
       const shift=this.bit&7,byte=(this.data[this.bit>>>3]<<shift)&255;
       if(byte){
         this.bit+=Math.clz32(byte)-24+1;
@@ -141,80 +150,183 @@ function yieldTask(){
     port2.postMessage(null);
   });
 }
-async function decode(data,layout,entry,out,signal){
+// A frame may straddle any range boundary. Advance the cursor only after
+// validating both CRCs, the channel reconstruction and the exact sample span.
+function decodeFrame(data,p,info,cursor,planes){
+  const {rate,channels,bits,min,max,minSize,maxSize,total}=info;
+  const {count,frames,at}=cursor;
+  let {strategy,first}=cursor;
+  const bound=2**(bits-1);
+  const frame=new Frame(data,p);
+  check(frame.read(15)===0x7ffc);
+  const variable=frame.read(1),block=frame.read(4),freq=frame.read(4);
+  const assign=frame.read(4),depth=frame.read(3);
+  check(frame.read(1)===0&&block&&freq!==15&&
+    (assign===channels-1||(channels===2&&assign>=8&&assign<=10))&&
+    [bits,8,12,0,16,20,24,32][depth]===bits);
+  strategy??=variable;
+  check(variable===strategy&&frame.number(variable)===(variable?count:frames));
+  const length=block===1?192:block<=5?576<<(block-2):
+    block===6?frame.read(8)+1:block===7?frame.read(16)+1:256<<(block-8);
+  const hz=!freq?rate:freq<12?rates[freq]:freq===12?frame.read(8)*1000:frame.read(16)*(freq===14?10:1);
+  first??=length;
+  const end=count+length;
+  check(hz===rate&&length<=max&&end<=total&&(variable||length<=first)&&
+    (end===total||(length>=min&&(variable||length===first))));
+  let crc=0;
+  for(let i=p;i<frame.bit/8;i++){
+    crc^=data[i];
+    for(let b=0;b<8;b++)crc=((crc<<1)^((crc&128)?7:0))&255;
+  }
+  check(frame.read(8)===crc);
+  frame.plane(planes[0],length,bits+(assign===9?1:0));
+  if(channels===2)frame.plane(planes[1],length,bits+(assign===8||assign===10?1:0));
+  check(frame.read((-frame.bit)&7)===0);
+  const footer=frame.bit/8,size=footer+2-p;
+  check(size>=minSize&&(!maxSize||size<=maxSize));
+  crc=0;
+  for(let i=p;i<footer;i++)crc=((crc<<8)&65535)^crcTable[(crc>>>8)^data[i]];
+  check(frame.read(16)===crc);
+  for(let i=0;i<length;i++){
+    let a=planes[0][i],b=channels===2?planes[1][i]:0;
+    if(assign===8)b=a-b;
+    if(assign===9)a+=b;
+    if(assign===10){a+=(b>>1)+(b&1);b=a-b;}
+    if(a < -bound||a>=bound||b < -bound||b>=bound)throw new Failure(damaged);
+    planes[0][i]=a;
+    if(channels===2)planes[1][i]=b;
+  }
+  return {at:at+size,count:end,frames:frames+1,strategy,first};
+}
+
+// Entries refer to immutable recordings. Keep only validated cursors, never
+// compressed or decoded audio. A changed header or audio start resets the index.
+const seekIndexes=new WeakMap();
+function seekIndex(entry,header,start,size){
+  let index=seekIndexes.get(entry);
+  if(!index||index.start!==start||index.size!==size||header.some((b,i)=>b!==index.header[i])){
+    index={header,start,size,points:[]};
+    seekIndexes.set(entry,index);
+  }
+  return index.points;
+}
+async function* decoded(layout,entry,read,offset,signal,whole){
   const {rate,channels,bits}=layout;
-  const v=new DataView(data.buffer,data.byteOffset,data.length);
-  check(data.length>42&&v.getUint32(0)===0x664c6143&&(v.getUint32(4)&0x7fffffff)===34);
+  const {size}=entry.item,total=entry.count;
+  async function range(start,end){
+    signal.throwIfAborted();
+    check(start>=0&&start<end&&end<=size);
+    const bytes=whole?whole.subarray(start,end):await read(start,end,signal);
+    signal.throwIfAborted();
+    check(bytes instanceof Uint8Array&&bytes.length===end-start,unavailable);
+    return bytes;
+  }
+  // The caller can reuse its range buffer on the next read.
+  const header=new Uint8Array(await range(0,42));
+  const v=new DataView(header.buffer,header.byteOffset,header.length);
+  check(v.getUint32(0)===0x664c6143&&(v.getUint32(4)&0x7fffffff)===34);
   const min=v.getUint16(8),max=v.getUint16(10);
   const minSize=v.getUint32(12)>>>8,maxSize=v.getUint32(15)>>>8;
-  check(min>=16&&min<=max&&(!maxSize||minSize<=maxSize));
+  check(min>=16&&min<=max&&minSize<=MiB&&(!maxSize||minSize<=maxSize));
   const shape=v.getUint32(18);
   check((shape>>>12)===rate&&((shape>>>9)&7)+1===channels&&((shape>>>4)&31)+1===bits&&
-    (shape&15)===0&&v.getUint32(22)===entry.count,unavailable);
-  let p=42,last=data[4]&128;
+    (shape&15)*2**32+v.getUint32(22)===total,unavailable);
+  const info={rate,channels,bits,min,max,minSize,maxSize,total};
+  // Skip metadata payloads (potentially many MiB of artwork) by length.
+  let start=42,last=header[4]&128;
   for(let i=1;!last;i++){
-    check(i<4096&&p+4<=data.length);
-    const type=data[p]&127;
-    check(type!==0&&type!==127);
-    last=data[p]&128;
-    p+=4+(v.getUint32(p)&0xffffff);
-    check(p<data.length);
+    check(i<4096);
+    const h=await range(start,start+4);
+    check((h[0]&127)!==0&&(h[0]&127)!==127);
+    last=h[0]&128;
+    start+=4+h[1]*65536+h[2]*256+h[3];
+    check(start<size);
   }
+  const points=whole?null:seekIndex(entry,header,start,size);
+  // About one checkpoint per second, capped at 2048 per visited entry.
+  const stride=Math.max(rate,Math.ceil(total/2048));
+  let cursor={at:start,count:0,frames:0};
+  if(points){
+    for(const point of points){
+      if(point.count>offset)break;
+      cursor=point;
+    }
+  }
+  // File offsets stay full-precision numbers. Frame bit arithmetic is local
+  // to the window (or to prepare's existing <=64 MiB input).
+  const window=whole?null:new Uint8Array(MiB);
   const planes=Array.from({length:channels},()=>new Int32Array(max));
-  const bound=2**(bits-1);
-  let strategy,first,count=0,frames=0,slice=performance.now();
-  while(p<data.length){
+  let data=whole||window.subarray(0,0),p=whole?start:0,slice=performance.now();
+  while(cursor.count<total){
     if(performance.now()-slice>=9){
       await yieldTask();
       slice=performance.now();
     }
     signal.throwIfAborted();
-    check(frames<65536&&count<entry.count);
-    const frame=new Frame(data,p);
-    check(frame.read(15)===0x7ffc);
-    const variable=frame.read(1),block=frame.read(4),freq=frame.read(4);
-    const assign=frame.read(4),depth=frame.read(3);
-    check(frame.read(1)===0&&block&&freq!==15&&
-      (assign===channels-1||(channels===2&&assign>=8&&assign<=10))&&
-      [bits,8,12,0,16,20,24,32][depth]===bits);
-    strategy??=variable;
-    check(variable===strategy&&frame.number(variable)===(variable?count:frames));
-    const length=block===1?192:block<=5?576<<(block-2):
-      block===6?frame.read(8)+1:block===7?frame.read(16)+1:256<<(block-8);
-    const hz=!freq?rate:freq<12?rates[freq]:freq===12?frame.read(8)*1000:frame.read(16)*(freq===14?10:1);
-    first??=length;
-    const end=count+length;
-    check(hz===rate&&length<=max&&end<=entry.count&&(variable||length<=first)&&
-      (end===entry.count||(length>=min&&(variable||length===first))));
-    let crc=0;
-    for(let i=p;i<frame.bit/8;i++){
-      crc^=data[i];
-      for(let b=0;b<8;b++)crc=((crc<<1)^((crc&128)?7:0))&255;
+    if(whole)check(cursor.frames<65536);
+    let next;
+    // Keep the unconsumed suffix. Only a short bit read can request more
+    // data. A malformed frame must fail at its original byte position.
+    for(;;){
+      const left=data.length-p,from=cursor.at+left;
+      if(left){
+        try{
+          next=decodeFrame(data,p,info,cursor,planes);
+          break;
+        }catch(error){
+          if(!(error instanceof Incomplete)||whole||from>=size||left>=MiB)throw error;
+        }
+      }
+      check(!whole&&from<size);
+      const bytes=await range(from,Math.min(size,from+256*1024,cursor.at+MiB));
+      window.copyWithin(0,p,data.length);
+      window.set(bytes,left);
+      data=window.subarray(0,left+bytes.length);
+      p=0;
     }
-    check(frame.read(8)===crc);
-    frame.plane(planes[0],length,bits+(assign===9?1:0));
-    if(channels===2)frame.plane(planes[1],length,bits+(assign===8||assign===10?1:0));
-    check(frame.read((-frame.bit)&7)===0);
-    const footer=frame.bit/8,size=footer+2-p;
-    check(size>=minSize&&(!maxSize||size<=maxSize));
-    crc=0;
-    for(let i=p;i<footer;i++)crc=((crc<<8)&65535)^crcTable[(crc>>>8)^data[i]];
-    check(frame.read(16)===crc);
-    for(let i=0;i<length;i++){
-      let a=planes[0][i],b=channels===2?planes[1][i]:0;
-      if(assign===8)b=a-b;
-      if(assign===9)a+=b;
-      if(assign===10){a+=(b>>1)+(b&1);b=a-b;}
-      if(a < -bound||a>=bound||b < -bound||b>=bound)throw new Failure(damaged);
-      const pos=entry.first+count+i;
-      out[0][pos]=a/bound;
-      if(channels===2)out[1][pos]=b/bound;
-    }
-    p=footer+2;
-    frames++;
-    count=end;
+    check(next.at<=size&&(next.at===size)===(next.count===total));
+    if(points&&cursor.count>=(points.at(-1)?.count??0)+stride)points.push(cursor);
+    if(next.count>offset)yield {planes,start:cursor.count,end:next.count};
+    p+=next.at-cursor.at;
+    cursor=next;
   }
-  check(count===entry.count);
+}
+
+function copySamples(src,from,dst,to,n,bound){
+  for(let c=0;c<src.length;c++){
+    const input=src[c],output=dst[c];
+    for(let i=0;i<n;i++)output[to+i]=input[from+i]/bound;
+  }
+}
+
+// read(start,end,signal) returns the exact [start,end) bytes of entry.item.
+// offset is a sample index within this entry. Each yielded block owns its
+// buffers, so a consumer may keep or transfer them while decoding continues.
+export async function* blocks(layout,entry,read,offset,signal){
+  signal.throwIfAborted();
+  check(Number.isSafeInteger(offset)&&offset>=0&&offset<=entry.count);
+  if(offset===entry.count)return;
+  const target=Math.round(layout.rate/2),bound=2**(layout.bits-1);
+  let planes,frames=0;
+  for await(const frame of decoded(layout,entry,read,offset,signal)){
+    signal.throwIfAborted();
+    while(offset<frame.end){
+      if(!frames){
+        const length=Math.min(target,entry.count-offset);
+        planes=Array.from({length:layout.channels},()=>new Float32Array(length));
+      }
+      const n=Math.min(planes[0].length-frames,frame.end-offset);
+      copySamples(frame.planes,offset-frame.start,planes,frames,n,bound);
+      offset+=n;
+      frames+=n;
+      if(frames===planes[0].length){
+        yield {planes,frames};
+        signal.throwIfAborted();
+        frames=0;
+      }
+    }
+  }
+  check(offset===entry.count);
 }
 
 // A single source eliminates both callback latency and per-source sample
@@ -229,7 +341,9 @@ export async function prepare(context,tracks,read,signal){
     const bytes=await read(entry.item,index,signal);
     signal.throwIfAborted();
     check(bytes instanceof Uint8Array&&bytes.length===entry.item.size,unavailable);
-    await decode(bytes,layout,entry,out,signal);
+    for await(const frame of decoded(layout,entry,null,0,signal,bytes)){
+      copySamples(frame.planes,0,out,entry.first+frame.start,frame.end-frame.start,2**(layout.bits-1));
+    }
   }
   signal.throwIfAborted();
   return {...layout,buffer};
@@ -299,236 +413,436 @@ export function timeline(context,program,target,ended){
   };
 }
 
-// On WebKit the existing /verified route checks the digest before EOF.
-// In the browser, read the same pinned ranges as Save and verify locally.
-async function receive(response,dst,offset,count,status){
-  check(response.status===status&&response.body,unavailable);
-  const reader=response.body.getReader(),end=offset+count;
-  try{
-    for(;;){
-      const {value,done}=await reader.read();
-      if(done)break;
-      check(value.length>0&&value.length<=end-offset,unavailable);
-      dst.set(value,offset);
-      offset+=value.length;
-    }
-    check(offset===end,unavailable);
-  }finally{reader.releaseLock();}
-}
-async function recording(item,api,signal){
-  const row=item.sha256===''?await api.call('detail',{track:item.id,prepare:true},signal):item;
-  signal.throwIfAborted();
-  check(row.id===item.id&&/^[a-f0-9]{32}$/.test(row.id)&&/^[a-f0-9]{64}$/.test(row.sha256)&&
-    row.size===item.size&&(row===item||(item.version&&row.version===item.version)),unavailable);
-  const url=api.audioUrl(row),data=new Uint8Array(row.size);
-  if(location.protocol==='mpx:'){
-    await receive(await fetch(url+'/verified',{signal}),data,0,row.size,200);
-  }else{
-    for(let i=0;i<data.length;){
-      const end=Math.min(i+524288,data.length);
-      const headers={Range:'bytes='+i+'-'+(end-1)};
-      await receive(await fetch(url,{headers,signal,redirect:'error'}),data,i,end-i,206);
-      i=end;
-    }
-    const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',data));
-    check(Array.from(digest,b=>b.toString(16).padStart(2,'0')).join('')===row.sha256,unavailable);
+// Each play owns its reads and scheduled sources. The clock advances only
+// through frames already scheduled. Only an underrun needs a new anchor.
+export function rolling(context,layout,target,ended,open,failed,buffering,link=null){
+  // Linked clocks own independent reads and sources but share a single six
+  // second budget. Only one fills at a time, in playback order.
+  const budget=link?.budget??{queued:0,wake:null};
+  const {rate,channels,frames,entries}=layout;
+  const limit=6*rate,headroom=0.005;
+  // Align the very first start too. A 25 ms delay lands on a half sample
+  // at 44.1 kHz and fractional starts can round differently at each join.
+  const anchor=()=>Math.ceil((context.currentTime+0.025)*rate)/rate;
+  // Keep linked starts on integer frames across arbitrarily many joins.
+  // Standalone callers may supply their own fractional start time.
+  function tailTime(r){
+    const count=r.tail-r.origin;
+    return link?(Math.round(r.when*rate)+count)/rate:r.when+count/rate;
   }
-  return data;
+  let run=null,base=0,closed=false;
+
+  function position(){
+    if(!run)return base;
+    if(run.waiting)return Math.min(frames-1,run.tail);
+    const now=context.currentTime;
+    // A tight deadline can leave the previous block playing for a few ms.
+    const {origin,when,tail}=run.previous&&now<run.when?run.previous:run;
+    const elapsed=Math.max(0,Math.round((now-when)*rate));
+    return Math.min(frames-1,tail,origin+elapsed);
+  }
+  function location(){
+    const frame=position();
+    let index=0;
+    while(index+1<entries.length&&entries[index+1].first<=frame)index++;
+    const entry=entries[index];
+    return {index,entry,offset:frame-entry.first};
+  }
+  function waiting(r,value){
+    if(r.waiting===value)return;
+    r.waiting=value;
+    buffering(value);
+  }
+  function pause(){
+    const old=run;
+    if(!old)return;
+    base=position();
+    run=null;
+    old.abort.abort();
+    budget.queued-=old.queued;
+    budget.wake?.();
+    for(const node of old.nodes){
+      node.onended=null;
+      try{node.disconnect();}catch{}
+      try{node.stop();}catch{}
+    }
+    old.nodes.clear();
+    waiting(old,false);
+  }
+  function finish(r){
+    // A temporarily empty queue is not EOF. Require both the decoder's
+    // successful return and the last source's natural completion.
+    if(run!==r||r.nodes.size)return;
+    if(r.failure){
+      closed=true;
+      pause();
+      failed(r.failure.error);
+    }else if(r.done){
+      run=null;
+      closed=true;
+      base=frames-1;
+      r.abort.abort();
+      ended();
+    }else if(r.tail<frames)waiting(r,true);
+  }
+  function schedule(r,{planes,frames:count}){
+    const buffer=context.createBuffer(channels,count,rate);
+    for(let c=0;c<channels;c++)buffer.getChannelData(c).set(planes[c].subarray(0,count));
+    const node=context.createBufferSource();
+    node.buffer=buffer;
+    node.onended=()=>{
+      if(run!==r||!r.nodes.delete(node))return;
+      try{node.disconnect();}catch{}
+      r.queued-=count;
+      budget.queued-=count;
+      budget.wake?.();
+      finish(r);
+    };
+
+    node.connect(target);
+    try{
+      if(run!==r){node.disconnect();return;}
+      // Setup can consume the remaining lead. A late start plays immediately,
+      // so move the whole following timeline together before submitting it.
+      let at=tailTime(r);
+      const now=context.currentTime;
+      if(r.waiting||at<now+headroom){
+        if(r.tail!==r.origin)waiting(r,true);
+        if(run!==r){node.disconnect();return;}
+        r.previous=at>now?{origin:r.origin,when:r.when,tail:r.tail}:null;
+        r.origin=r.tail;
+        at=r.when=anchor();
+      }
+      node.start(at,0);
+      if(link)link.at??=at;
+    }catch(error){node.disconnect();throw error;}
+    r.nodes.add(node);
+    r.queued+=count;
+    budget.queued+=count;
+    r.tail+=count;
+    waiting(r,false);
+  }
+  async function fill(r){
+    for(let index=location().index;index<entries.length;index++){
+      const entry=entries[index],end=entry.first+entry.count;
+      const stream=await open(entry,index,r.tail-entry.first,r.abort.signal);
+      if(run!==r)return;
+      for await(const block of stream){
+        if(run!==r)return;
+        const {planes,frames:count}=block;
+        check(Number.isSafeInteger(count)&&count>0&&count<=limit&&r.tail+count<=end&&
+          Array.isArray(planes)&&planes.length===channels&&
+          planes.every(p=>p instanceof Float32Array&&p.length>=count));
+        // Hold at most one decoded block beyond the scheduled window.
+        // Completion frees space; it never selects or starts a track.
+        while(budget.queued+count>limit){
+          await new Promise(resolve=>{budget.wake=resolve;});
+          if(run!==r)return;
+          budget.wake=null;
+        }
+        schedule(r,block);
+        if(run!==r)return;
+      }
+      if(run!==r)return;
+      check(r.tail===end);
+    }
+    check(r.tail===frames);
+    r.done=true;
+    link?.scheduled(tailTime(r));
+    finish(r);
+  }
+  function play(at=anchor()){
+    if(closed||run)return;
+    const r=run={abort:new AbortController(),nodes:new Set(),queued:0,
+      origin:base,tail:base,when:at,previous:null,waiting:false,done:false,failure:null};
+    fill(r).catch(error=>{
+      if(run!==r)return;
+      // Let verified sources drain. Pause or skip discards this run's error.
+      r.failure={error};
+      finish(r);
+    });
+  }
+  function jump(frame){
+    if(closed||!Number.isFinite(frame))return;
+    const resume=!!run;
+    pause();
+    base=Math.max(0,Math.min(frames-1,Math.round(frame)));
+    if(resume)play();
+  }
+  return {
+    location,play,pause,get paused(){return !run;},
+    seek(fraction){
+      const {entry}=location();
+      jump(entry.first+Math.max(0,Math.min(entry.count-1,Math.round(fraction*entry.count))));
+    },
+    skip(seconds){jump(position()+seconds*rate);},
+    step(direction){
+      if(closed)return;
+      const index=location().index+direction;
+      if(index>=entries.length){this.close();ended();}
+      else jump(entries[Math.max(0,index)].first);
+    },
+    close(){closed=true;pause();}
+  };
 }
 
-// This is a local audition while shared transport is paused. A new room
-// revision, even while preparing, invalidates the entire audition.
-export function installGapless(api){
-  const {audio,button,el,panel,notify,updateControls,now,time,attr,icon}=api;
-  const $=id=>document.getElementById(id);
-  let session=null,preparing=false;
-  const control=button('Gapless',()=>session?revoke():choose());
-  control.id='gapless';
-  control.title='Play consecutive FLAC tracks on this device';
-  $('info').after(control);
-  const status=el('p');
-  status.id='gaplessStatus';
-  status.hidden=true;
-  status.setAttribute('role','status');
-  $('tracks').before(status);
-  function controls(){
-    const s=session;
-    control.hidden=!s&&!api.libraryView();
-    control.textContent=s?'Stop gapless':'Gapless';
-    control.disabled=!s&&preparing;
-    control.title=s?'Stop gapless listening':'Play consecutive FLAC tracks on this device';
-    if(!s)return;
-    const playing=!s.clock?.paused;
-    const label=s.clock?playing?'Pause':'Play':'Cancel preparation';
-    icon($('toggle'),playing?'pause':'play');
-    attr($('toggle'),'label',label);
-    for(const name of ['repeat','shuffle','lyrics'])$(name).disabled=true;
-    $('seek').disabled=!s.clock;
-    if(api.selected()?.release===s.track?.release){
-      icon($('play'),playing?'pause':'play');
-      $('play').querySelector('span').textContent=label;
-    }
-  }
-  function revoke(reason){
-    const s=session;
-    if(!s)return;
-    session=null;
-    s.abort.abort();
-    clearInterval(s.timer);
-    clearTimeout(s.deadline);
-    s.gain?.disconnect();
-    s.clock?.close();
-    s.clock=null;
-    void s.ctx.close().catch(()=>{});
-    status.hidden=true;
-    status.textContent='';
-    api.restore();
-    updateControls();
-    if(reason)notify(reason);
-  }
-  function volume(){
-    const s=session;
-    if(!s?.gain)return;
-    const t=s.ctx.currentTime,param=s.gain.gain;
-    param.cancelScheduledValues(t);
-    param.setValueAtTime(audio.muted?0:audio.volume,t);
-    // Silence even when JS is suspended and can't process a revoke.
-    param.setValueAtTime(0,Math.max(t,s.until));
-  }
-  function observe(state){
-    const s=session;
-    if(!s)return;
-    if(state.rev!==s.rev||state.playing||state.owner!==s.owner||!audio.paused)
-      return revoke('Gapless stopped because playback changed.');
-    if(s.clock){
-      if(s.ctx.currentTime>=s.until||performance.now()>=s.expires)return revoke('Gapless stopped. Reconnect to continue.');
-      s.until=s.ctx.currentTime+5;
-      s.expires=performance.now()+5000;
-      volume();
-    }
-  }
-  function paint(){
-    const s=session;
-    if(!s?.clock)return;
-    if(performance.now()>=s.expires||s.ctx.state!=='running')return revoke('Gapless playback interrupted.');
-    const {index,entry,offset}=s.clock.location();
-    if(s.track!==entry.item){
-      s.track=entry.item;
-      now(s.track);
-      $('format').textContent='Gapless · '+$('format').textContent;
-      $('duration').textContent=time(entry.count/s.rate);
-      status.textContent='Gapless · '+(index+1)+' of '+s.length+' · '+s.track.title;
-      updateControls();
-    }
-    $('elapsed').textContent=time(offset/s.rate);
-    $('seek').value=offset*100/entry.count;
-  }
-  function act(action){
-    if(!session)return;
-    if(!session.clock)return revoke();
-    try{action(session.clock);paint();updateControls();}
-    catch{revoke('Gapless playback interrupted.');}
-  }
-  async function start(tracks){
-    if(session||preparing)return;
-    let s;
+// One clock per occurrence, even for adjacent copies of the same recording.
+// A prediction may own scheduled audio, but only its actual start can move
+// the cursor. The caller owns queue changes and acknowledges each move.
+export function continuous({next=()=>null,read,warm=()=>{},advance,end,fail,tick=()=>{}}){
+  let live=null,level=1,expires=Infinity;
+
+  function format(item,match){
+    if(item?.id==null)return null;
     try{
-      const layout=plan(tracks);
-      check(api.ready(),'Pause playback and wait for the collection to finish loading.');
-      const state=api.state();
-      const ctx=new AudioContext({sampleRate:layout.rate});
-      s=session={ctx,rev:state.rev,owner:state.owner,rate:layout.rate,
-        length:tracks.length,track:tracks[0],abort:new AbortController()};
-      preparing=true;
-      api.invalidate();
-      const {signal}=s.abort;
-      s.deadline=setTimeout(()=>{if(session===s)revoke('Preparation timed out. Try fewer tracks.');},180000);
-      status.hidden=false;
-      status.textContent='Preparing gapless playback…';
-      updateControls();
-      // Unlock in the original click gesture. There is no connected source yet.
-      await ctx.resume();
-      signal.throwIfAborted();
-      const program=await prepare(ctx,tracks,(item,index)=>{
-        status.textContent='Checking track '+(index+1)+' of '+tracks.length+' · '+item.title;
-        return recording(item,api,signal);
-      },signal);
-      const fresh=await api.call('state',{client:null},signal);
-      signal.throwIfAborted();
-      observe(fresh);
-      signal.throwIfAborted();
-      check(api.ready()&&api.state().rev===s.rev&&ctx.state==='running','Playback changed. Try again.');
-      clearTimeout(s.deadline);
-      s.gain=ctx.createGain();
-      s.gain.connect(ctx.destination);
-      s.until=ctx.currentTime+5;
-      s.expires=performance.now()+5000;
-      volume();
-      s.clock=timeline(ctx,program,s.gain,()=>{if(session===s)revoke();});
-      s.track=null;
-      s.clock.play();
-      s.timer=setInterval(paint,150);
-      paint();
-    }catch(e){
-      const message=e instanceof Failure?e.message:'Gapless preparation failed. Try ordinary playback.';
-      if(s&&session===s)revoke(message);
-      else if(!s)notify(message);
-    }finally{
-      if(s)preparing=false;
-      updateControls();
-    }
+      const layout=queuePlan([item]);
+      if(match&&(layout.rate!==match.rate||layout.channels!==match.channels||layout.bits!==match.bits))return null;
+      return layout;
+    }catch{return null;}
   }
-  function choose(){
-    const tracks=api.album();
-    const body=panel('Gapless listening');
-    body.append(el('p','Play consecutive FLAC tracks on this device. The shared queue stays paused. A playback change stops this selection.'));
-    if(!api.ready()||tracks.length<2){
-      body.append(el('p',!api.ready()?'Pause playback and wait for a connected, fully loaded collection.':'Choose a release with at least two tracks.'));
+  function same(part,layout){
+    if(!part||!layout||part.layout.frames!==layout.frames)return false;
+    const a=part.item,b=layout.entries[0].item;
+    return a.id===b.id&&a.size===b.size&&(!a.version||!b.version||a.version===b.version)&&
+      (!a.sha256||!b.sha256||a.sha256===b.sha256);
+  }
+  function hint(item){
+    // A speculative cache miss must not interrupt the playing recording.
+    try{Promise.resolve(warm(item)).catch(()=>{});}catch{}
+  }
+  function gain(s){
+    const now=s.ctx.currentTime,param=s.output.gain;
+    param.cancelScheduledValues(now);
+    param.setValueAtTime(now<s.until?level:0,now);
+    if(s.until>now&&s.until<Infinity)param.setValueAtTime(0,s.until);
+  }
+  function volume(value){
+    if(!Number.isFinite(value))return;
+    level=Math.min(1,Math.max(0,value));
+    if(live)gain(live);
+  }
+  function lease(seconds){
+    const span=typeof seconds==='number'&&seconds>0?seconds:0;
+    expires=performance.now()/1000+span;
+    const s=live;
+    if(!s)return;
+    const now=s.ctx.currentTime;
+    // The gain cutoff runs even with JS suspended. A successor starting
+    // behind that cutoff was never heard. Requeue it before unmuting.
+    const missed=span>0&&s.future?.at>=s.until&&s.future.at<=now;
+    if(missed)withdraw(s);
+    s.until=span>0?now+span:Math.min(s.until,now);
+    gain(s);
+    if(missed)refresh();
+  }
+  function heard(s){
+    return s.future?.at<=s.ctx.currentTime&&s.ctx.currentTime<s.until?s.future:s.current;
+  }
+  function position(part){
+    return (part.done?part.layout.frames:part.clock.location().offset)/part.layout.rate;
+  }
+  function withdraw(s){
+    const old=s.future;
+    s.future=null;
+    old?.clock.close();
+    hint(null);
+  }
+  function release(ctx){
+    ctx.onstatechange=ctx.onerror=null;
+    try{Promise.resolve(ctx.close()).catch(()=>{});}catch{}
+  }
+  function stop(){
+    const s=live;
+    if(!s)return;
+    live=null;
+    clearInterval(s.timer);
+    try{s.output.disconnect();}catch{}
+    s.current.clock.close();
+    withdraw(s);
+    release(s.ctx);
+  }
+  function failure(s,error){
+    if(live!==s)return;
+    const part=heard(s),seconds=position(part);
+    // A device can disappear between the first audible sample of B and
+    // the tick that acknowledges B. Never apply B's cursor to A.
+    const cursor={item:part.item,unannounced:part!==s.current};
+    stop();
+    fail(error,seconds,cursor);
+  }
+  function interrupted(s){
+    // Losing the device while paused must not initiate native playback.
+    if(!s.paused)failure(s,new Failure('Audio output interrupted.'));
+  }
+  function observe(s){
+    if(live!==s||s.paused||!s.ready)return;
+    if(s.ctx.state&&s.ctx.state!=='running')return interrupted(s);
+    if(s.ctx.currentTime>=s.until)return;
+    const part=heard(s);
+    if(part!==s.current){
+      // The old ended event may still be in the browser's task queue.
+      s.current.clock.close();
+      s.current=part;
+      s.future=null;
+      s.pending=true;
+      hint(null);
+      try{
+        Promise.resolve(advance(part.item)).catch(error=>{
+          if(live===s&&s.pending&&s.current===part)failure(s,error);
+        });
+      }catch(error){failure(s,error);}
+      if(live!==s||s.current!==part)return;
+    }
+    if(part.error)return failure(s,part.error);
+    if(!part.done||s.pending)return;
+    // A compatible but late successor owns the next unplayed sample.
+    if(s.future){
+      if(s.future.error)failure(s,s.future.error);
       return;
     }
-    const field=(label,value)=>{
-      const box=el('label',label),input=el('input');
-      input.type='number';input.min=1;input.max=tracks.length;input.value=value;
-      input.oninput=refresh;
-      box.append(input);
-      body.append(box);
-      return input;
+    stop();
+    end();
+  }
+  function scheduleNext(s){
+    if(s.future&&s.current.tail!==undefined)s.future.clock.play(s.current.tail);
+  }
+  function occurrence(s,layout,seconds=0){
+    const part={
+      layout,budget:s.budget,
+      get item(){return layout.entries[0].item;},
+      scheduled(tail){
+        part.tail=tail;
+        if(live===s&&s.current===part)scheduleNext(s);
+      }
     };
-    const from=field('First track in album order',1),to=field('Last track',Math.min(maxTracks,tracks.length));
-    const info=el('p');
-    info.setAttribute('role','status');
-    const submit=button('Play selection',()=>{
-      const rows=refresh();
-      if(!rows)return;
-      $('panel').close();
-      void start(rows);
-    });
-    submit.id='gaplessStart';
-    body.append(info,submit);
-    function refresh(){
-      submit.disabled=true;
-      try{
-        const first=from.valueAsNumber,last=to.valueAsNumber;
-        check(from.validity.valid&&to.validity.valid&&last>first&&last-first<maxTracks,'Choose 2 to 16 consecutive tracks.');
-        const rows=tracks.slice(first-1,last),layout=plan(rows);
-        info.textContent=rows[0].title+' → '+rows.at(-1).title+' · '+time(layout.frames/layout.rate)+
-          ' · '+layout.rate/1000+' kHz · '+layout.bits+' bit · '+Math.ceil(layout.frames*layout.channels*4/MiB)+' MiB PCM';
-        submit.disabled=false;
-        return rows;
-      }catch(e){info.textContent=e instanceof Failure?e.message:incompatible;}
+    async function open(entry,index,offset,signal){
+      const reader=await read(entry.item,signal);
+      signal.throwIfAborted();
+      return blocks(layout,entry,reader,offset,signal);
     }
+    function finished(){
+      part.done=true;
+      observe(s);
+    }
+    function failed(error){
+      part.error=error||new Failure(unavailable);
+      observe(s);
+    }
+    part.clock=rolling(s.ctx,layout,s.output,finished,open,failed,()=>{},part);
+    part.clock.skip(seconds);
+    return part;
+  }
+  function refresh(){
+    const s=live;
+    if(!s||s.paused||!s.ready)return;
+    // An edit can arrive after the join but before the next timer tick.
+    // Acknowledge the audible occurrence before predicting again.
+    if(heard(s)!==s.current)return observe(s);
+    if(s.pending)return;
+    let item;
+    try{item=next();}catch(error){return failure(s,error);}
+    const layout=format(item,s.current.layout);
+    if(same(s.future,layout)){
+      s.future.layout.entries[0].item=item;
+      return;
+    }
+    if(s.future)withdraw(s);
+    if(layout){
+      s.future=occurrence(s,layout);
+      hint(s.future.item);
+      scheduleNext(s);
+    }
+    observe(s);
+  }
+  function adopt(item){
+    const s=live;
+    if(!s?.pending||!same(s.current,format(item,s.current.layout)))return false;
+    s.pending=false;
+    s.current.layout.entries[0].item=item;
+    refresh();
+    return true;
+  }
+  function play(s){
+    if(!s.current.done)s.current.clock.play();
     refresh();
   }
-  audio.addEventListener('volumechange',volume);
-  audio.addEventListener('play',()=>revoke());
-  window.addEventListener('pagehide',()=>revoke());
+  function unlock(s){
+    s.paused=false;
+    s.ready=false;
+    const attempt=s.attempt={};
+    // Invoke resume synchronously inside the original Play gesture.
+    const resumed=s.ctx.resume();
+    Promise.resolve(resumed).then(()=>{
+      if(live!==s||s.attempt!==attempt)return;
+      s.ready=true;
+      if(s.ctx.state&&s.ctx.state!=='running')return interrupted(s);
+      play(s);
+    }).catch(error=>{if(s.attempt===attempt)failure(s,error);});
+  }
+  function start(item,seconds=0){
+    stop();
+    const layout=format(item);
+    if(!layout)return false;
+    let ctx;
+    try{
+      ctx=new AudioContext({sampleRate:layout.rate});
+      check(ctx.sampleRate===layout.rate);
+      const output=ctx.createGain();
+      const s={ctx,output,budget:{queued:0},pending:false,
+        until:ctx.currentTime+Math.max(0,expires-performance.now()/1000)};
+      s.current=occurrence(s,layout,seconds);
+      live=s;
+      gain(s);
+      output.connect(ctx.destination);
+      ctx.onerror=()=>interrupted(s);
+      ctx.onstatechange=()=>{
+        if(ctx.state==='closed'||ctx.state==='interrupted')interrupted(s);
+        else observe(s);
+      };
+      s.timer=setInterval(()=>{
+        observe(s);
+        if(live===s)tick();
+      },100);
+      unlock(s);
+      return true;
+    }catch{
+      if(live)stop();
+      else if(ctx)release(ctx);
+      return false;
+    }
+  }
+  function pause(){
+    const s=live;
+    if(!s||s.paused)return;
+    observe(s);
+    if(live!==s)return;
+    s.paused=true;
+    s.attempt=null;
+    s.current.clock.pause();
+    if(!s.current.done)s.current.tail=undefined;
+    withdraw(s);
+  }
+  function resume(){
+    const s=live;
+    if(!s?.paused)return;
+    try{unlock(s);}catch(error){failure(s,error);}
+  }
+  function seek(seconds){
+    const s=live;
+    if(!s||!Number.isFinite(seconds))return;
+    observe(s);
+    if(live!==s)return;
+    s.current.clock.close();
+    withdraw(s);
+    s.current=occurrence(s,s.current.layout,seconds);
+    if(!s.paused&&s.ready)play(s);
+  }
   return {
-    get active(){return !!session;},
-    get track(){return session?.track;},
-    revoke,observe,controls,
-    toggle:()=>act(clock=>clock.paused?clock.play():clock.pause()),
-    seek:fraction=>act(clock=>clock.seek(fraction)),
-    skip:seconds=>act(clock=>clock.skip(seconds)),
-    step:direction=>act(clock=>clock.step(direction))
+    start,pause,resume,seek,stop,refresh,adopt,volume,lease,
+    get active(){return !!live;},
+    get paused(){return !live||live.paused;},
+    get item(){return live?heard(live).item:null;},
+    get seconds(){return live?position(heard(live)):0;},
+    get transitioning(){return !!live&&(live.pending||heard(live)!==live.current);}
   };
 }

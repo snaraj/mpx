@@ -8,7 +8,7 @@ from the backup, runs migrations, activates workloads or replaces a volume.
 ## Capture a consistent copy
 
 1. Verify the current release independently from the signed deployment and
-   running image. Set `VERSION` to that release (for example `0.2.0`).
+   running image. Set `VERSION` to that release (for example `0.3.0`).
    This value is an operator assertion. The tool checks it on subsequent
    reads alongside the backup format and native file formats.
 2. Finish any migration or pending bootstrap. Complete a rescan if indexed

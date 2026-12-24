@@ -26,6 +26,9 @@ async function exercise() {
   const errors=[];
   let fault=false;
   const ctx=await browser.newContext({viewport:{width:1380,height:920},serviceWorkers:'block'});
+  // This suite drives HTMLMediaElement-specific seeking, stall, error and
+  // lease behavior. normal-play.cjs drives the same server with Web Audio.
+  await ctx.addInitScript(()=>{window.AudioContext=undefined;});
   await attach(ctx,bridge);
   const now=()=>performance.now();
   const metrics={};
@@ -96,6 +99,7 @@ async function exercise() {
     await p.evaluate(()=>{const a=document.getElementById('audio');a.currentTime=a.duration*0.7;});
     await p.waitForFunction(()=>{const a=document.getElementById('audio');return a.currentTime>a.duration*0.705&&!a.seeking&&a.readyState>=2;});
     const other=await browser.newContext({serviceWorkers:'block'});
+    await other.addInitScript(()=>{window.AudioContext=undefined;});
     await attach(other,second);
     const q=await other.newPage();listen(q);
     await q.goto(origin+'/?controller');

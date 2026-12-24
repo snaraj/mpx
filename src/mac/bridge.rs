@@ -83,7 +83,7 @@ pub(super) fn envelope(result: Result<Value>) -> String {
         Ok(value) => object([("ok", true.into()), ("result", value)]),
         Err(error) => {
             let code = match error {
-                "invalid" | "missing" | "range" | "changed" | "duplicate" => error,
+                "invalid" | "missing" | "range" | "changed" | "duplicate" | "busy" => error,
                 _ => "unavailable",
             };
             object([("ok", false.into()), ("error", code.into())])

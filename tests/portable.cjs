@@ -75,6 +75,138 @@ function fixtureIsolation(tmp){
 }
 const html=pathToFileURL(path.join(root,'.local','MPX Portable.html')).href;
 const playback=()=>{const a=document.querySelector('audio');return !a.paused&&a.currentTime>0.05;};
+function captureMediaSession(){
+  const actions=Object.create(null);
+  window.mobileAction=(action,details={})=>actions[action](details);
+  Object.defineProperty(navigator,'mediaSession',{value:{
+    setActionHandler(name,handler){actions[name]=handler;},
+    setPositionState(value){window.position=value;}
+  }});
+}
+
+// Let the actual decoder schedule into a silent graph. Hold its clock at zero
+// until both sides of the join are ready, then render across the boundary.
+async function automatic(p,copies,wave){
+  await p.addInitScript(captureMediaSession);
+  await p.addInitScript(()=>{
+    window.AudioContext=class extends OfflineAudioContext{
+      constructor({sampleRate}){
+        super(2,sampleRate/2,sampleRate);
+        window.graph=this;
+        this.starts=[];
+      }
+      get state(){return this.released?'closed':'running';}
+      async resume(){}
+      async close(){this.released=true;}
+      createBufferSource(){
+        const node=super.createBufferSource(),start=node.start.bind(node);
+        node.start=(at,...args)=>{start(at,...args);this.starts.push({node,at});};
+        return node;
+      }
+      get scheduled(){return this.starts.filter(({node})=>node.onended);}
+    };
+  });
+  const action=(name,args)=>p.evaluate(([name,args])=>window.mobileAction(name,args),[name,args]);
+  const press=name=>p.getByRole('button',{name,exact:true}).click();
+  const ready=()=>p.waitForFunction(()=>!document.querySelector('#openFiles').disabled);
+  const playing=()=>p.waitForFunction(()=>window.graph?.scheduled.length&&!graph.released&&
+    navigator.mediaSession.playbackState==='playing'&&!document.querySelector('audio').hasAttribute('src'));
+  const tail=async()=>{
+    await action('seekto',{seekTime:await p.evaluate(()=>window.position.duration-0.25)});
+    await p.waitForFunction(()=>graph.scheduled.length>=2);
+  };
+  const render=()=>p.evaluate(async()=>{
+    const [last,first]=graph.scheduled;
+    if(first&&Math.round((first.at-last.at)*graph.sampleRate)!==last.node.buffer.length)
+      throw Error('Discontinuous scheduled join');
+    window.rendered=graph;
+    await graph.startRendering();
+  });
+  await p.goto(html);
+  await ready();
+  assert.equal(await p.locator('#gapless,#gaplessStart').count(),0);
+  await p.locator('#files').setInputFiles(copies);
+  await p.click('#play');
+  await playing();
+  await p.click('#toggle');
+  assert.equal(await p.evaluate(()=>navigator.mediaSession.playbackState),'paused');
+  await p.locator('#seek').evaluate(a=>{a.value='50';a.dispatchEvent(new Event('input'));});
+  assert.ok(await p.evaluate(()=>Math.abs(position.position-position.duration/2)<0.01));
+  await action('play');
+  await tail();
+  await render();
+  await p.waitForFunction(()=>document.querySelector('#song').textContent==='Low Sun Choir');
+  assert.ok(await p.evaluate(()=>graph===rendered&&!graph.released&&position.position<1));
+  await action('previoustrack');
+  await playing();
+  assert.equal(await p.innerText('#song'),'Light Between Islands');
+  await tail();
+  // Replace the already scheduled album successor with a repeat.
+  await press('Queue Low Sun Choir');
+  await press('Queue Light Between Islands');
+  await p.click('#queue');
+  await press('Move up Light Between Islands');
+  await p.waitForFunction(()=>graph.scheduled.length>=2);
+  assert.equal(await p.innerText('#count'),'2');
+  await render();
+  await p.waitForFunction(()=>document.querySelector('#count').textContent==='1');
+  assert.ok(await p.evaluate(()=>graph===rendered&&!graph.released));
+  assert.equal(await p.innerText('#song'),'Light Between Islands');
+  assert.match(await p.innerText('dialog li'),/Low Sun Choir/);
+  await p.keyboard.press('Escape');
+  await action('nexttrack');
+  await playing();
+  assert.equal(await p.innerText('#song'),'Low Sun Choir');
+  assert.equal(await p.innerText('#count'),'');
+  await action('pause');
+  await action('seekto',{seekTime:5});
+  await action('seekforward',{seekOffset:2});
+  await action('seekbackward',{seekOffset:1});
+  await press('Queue Low Sun Choir');
+  await p.click('#manage');
+  await press('Save on this device');
+  await ready();
+  assert.equal(await p.innerText('#localState'),'Saved in this browser');
+  await p.reload();
+  await ready();
+  assert.equal(await p.innerText('#elapsed'),'0:06');
+  assert.equal(await p.innerText('#count'),'1');
+  assert.ok(await p.evaluate(()=>!window.graph&&!document.querySelector('audio').hasAttribute('src')));
+  await p.click('#play');
+  await playing();
+  assert.equal(await p.evaluate(()=>position.position),6);
+  await action('stop');
+  assert.equal(await p.evaluate(()=>position.position),0);
+  await p.click('#manage');
+  await press('Delete offline copy');
+  await press('Delete now');
+  await ready();
+  assert.ok(await p.isVisible('#welcome'));
+  assert.ok(await p.evaluate(()=>graph.released));
+
+  // A single FLAC also uses the engine. An incompatible queued item gets
+  // the real media element at EOF, and its own EOF can return to Web Audio.
+  await p.locator('#files').setInputFiles([copies[0],wave]);
+  await p.locator('.tile').filter({hasText:'Soft Meridian'}).click();
+  await p.click('#play');
+  await playing();
+  await p.locator('.tile').filter({hasText:'Petal Logic'}).click();
+  await p.locator('#tracks .track button:last-child').click();
+  await action('seekto',{seekTime:await p.evaluate(()=>position.duration-0.25)});
+  await p.waitForFunction(()=>graph.scheduled.length===1);
+  assert.equal(await p.innerText('#count'),'1');
+  await render();
+  await p.waitForFunction(playback);
+  assert.equal(await p.innerText('#count'),'');
+  assert.ok(await p.evaluate(()=>graph.released));
+  await p.locator('.tile').filter({hasText:'Soft Meridian'}).click();
+  await press('Queue Light Between Islands');
+  await p.evaluate(()=>{const a=document.querySelector('audio');a.currentTime=a.duration-0.18;});
+  await playing();
+  assert.equal(await p.innerText('#count'),'');
+  console.log('Ordinary Play, silent album and reordered queue joins, restored FLAC and mixed playback passed');
+}
+
 // Exercise the actual checkpoint code with transaction completion under test
 // control, including a reload after commit but before the callback can run.
 async function checkpoints(){
@@ -97,7 +229,8 @@ async function checkpoints(){
     });
     const context={transaction,sessionStorage,crypto:require('node:crypto').webcrypto,
       db:{},dbName:'player',linked:true,writeFailed:false,savedId:state.id,revision:state.revision,
-      queue:[],order:[],current:null,audio:{duration:20,paused:true},busy:false,setBusy(){},
+      queue:[],order:[],current:null,engine:{active:false},mediaURL:'blob:track',
+      audio:{duration:20,paused:true},busy:false,setBusy(){},
       $:()=>({}),media:null,controls(){},mediaState(){},time(){},
       window:{addEventListener(name,fn){this[name]=fn;}},
       document:{hidden:true,querySelectorAll:()=>[],addEventListener(name,fn){this[name]=fn;}}};
@@ -113,6 +246,12 @@ async function checkpoints(){
         context.window.pagehide();
       },
       seek(){context.seek(8);context.audio.onseeked();},
+      seekEngine(){
+        context.mediaURL=null;
+        context.engine={active:true,paused:true,seconds:8,seek(at){this.seconds=at;}};
+        context.seek(12);
+        assert.equal(context.audio.currentTime,8,'engine seek touched the old media element');
+      },
       add(index){context.queue.push({index});context.checkpoint();},
       reload(){return tab(pending).recover();},
       recover(){return structuredClone(context.recover(state)?.queue??state.queue);},
@@ -152,7 +291,12 @@ async function checkpoints(){
   writes.shift()();
   await settle();
   assert.equal(state.position,8);
-  console.log('Passive nonzero restore, explicit seek and active tab edits passed');
+  listener.seekEngine();
+  assert.equal(writes.length,1,'paused engine seek was suppressed');
+  writes.shift()();
+  await settle();
+  assert.equal(state.position,12);
+  console.log('Passive nonzero restore, native and engine seeks and active tab edits passed');
   console.log('Stale tab refusal, serialized checkpoints and reload during commit passed');
 }
 async function run(){
@@ -186,10 +330,20 @@ async function browserChecks(demo){
     const allowed=url=>url===html||url.startsWith('blob:');
     ctx.on('request',r=>{if(!allowed(r.url()))external.push(r.url());});
     await ctx.route('**/*',r=>allowed(r.request().url())?r.continue():r.abort());
+    ctx.setDefaultTimeout(8000);
+    ctx.on('page',page=>{
+      page.on('pageerror',e=>{errors.push(e.message);console.error(e.message);});
+      page.on('console',msg=>{if(msg.type()==='error'){errors.push(msg.text());console.error(msg.text());}});
+    });
+    const silent=await ctx.newPage();
+    if(await silent.evaluate(()=>typeof OfflineAudioContext==='function')){
+      const [folder,files]=Object.entries(releases).find(([,files])=>files[0].endsWith('.wav'));
+      await automatic(silent,copies,path.join(demo,folder,files[0]));
+    }
+    await silent.close();
+    // Retain the full native playback suite, including real FLAC decoding.
+    await ctx.addInitScript(()=>{window.AudioContext=window.webkitAudioContext=undefined;});
     const p=await ctx.newPage();
-    p.setDefaultTimeout(8000);
-    p.on('pageerror',e=>{errors.push(e.message);console.error(e.message);});
-    p.on('console',msg=>{if(msg.type()==='error'){errors.push(msg.text());console.error(msg.text());}});
     const shot=async name=>{
       if(process.env.MPX_PREVIEW)console.log('IMAGE '+name+' '+(await p.screenshot({type:'jpeg',quality:82})).toString('base64'));
     };
@@ -332,14 +486,7 @@ async function browserChecks(demo){
     assert.equal(await p.innerText('#artist'),'Artist');
     // Device-local reload and mobile controls, still on the single offline file.
     // Capture the handlers without changing real system playback or permissions.
-    await p.addInitScript(()=>{
-      const actions=Object.create(null);
-      window.mobileAction=(action,details={})=>actions[action](details);
-      Object.defineProperty(navigator,'mediaSession',{value:{
-        setActionHandler(name,handler){actions[name]=handler;},
-        setPositionState(value){window.position=value;}
-      }});
-    });
+    await p.addInitScript(captureMediaSession);
     const ready=()=>p.waitForFunction(()=>!document.querySelector('#openFiles').disabled);
     const saved=()=>p.waitForFunction(()=>document.querySelector('#localState').textContent==='Saved in this browser');
     const press=name=>p.getByRole('button',{name,exact:true}).click();

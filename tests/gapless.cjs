@@ -6,6 +6,8 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
 const {execFileSync}=require('node:child_process');
+const {setTimeout:delay}=require('node:timers/promises');
+const {attach,origin}=require('../tools/client.cjs');
 const root=path.resolve(__dirname,'..');
 const source=fs.readFileSync(path.join(root,'web/gapless.js'),'utf8');
 const release='WFT-001 - Iona Lume - Soft Meridian (Day Edition)';
@@ -90,13 +92,8 @@ async function render(browser){
     const frames=await page.evaluate(offlineScript());
     assert.equal(frames,2293336);
     console.log('Web Audio rendered and matched',frames,'stereo frames');
-    const app=await context.newPage();
-    await context.route('**/*',route=>route.abort());
-    await app.setContent(applicationHTML());
-    const result=await app.evaluate(()=>window.checked);
-    assert.match(result,/^OK indexed app/);
-    console.log(result);
   }finally{await context.close();}
+  await indexedPlayer(browser);
 }
 function fixtureIsolation(){
   const tmp=fs.realpathSync(require('node:os').tmpdir());
@@ -208,7 +205,8 @@ async function run(){
   assert.equal(ended,0);
   console.log('Bounds, corruption, cancellation, boundary, pause, seek, skip and stale callbacks passed');
 }
-module.exports={offlineScript,render};
+module.exports={offlineScript,render,fixtures,fixtureBridge,withPlayer,command,seek,playing,noCopies,
+  prepareJoin,crossJoin};
 if(require.main===module)run().then(async()=>{
   if(process.argv.includes('--browser')&&!process.argv.includes('--isolation-only')){
     const {chromium}=require('playwright');
@@ -219,102 +217,265 @@ if(require.main===module)run().then(async()=>{
   }
 }).catch(error=>{console.error(error.name, String(error.message).slice(0,100));process.exitCode=1;});
 
-// Load the current player and its imports into one offscreen document. The
-// test supplies an indexed transport in memory. Use an OfflineAudioContext
-// behind the transport UI so no test can send audio to a real output device.
-function applicationHTML(){
-  const {files,tracks}=fixtures();
-  const web=name=>fs.readFileSync(path.join(root,'web',name),'utf8');
+// The same in-process range bridge serves the ordinary app and its modules.
+// Model src/room.rs: edits serialize on rev, progress on position_seq, and
+// every start (including a duplicate) gets a new occurrence and fresh cursor.
+function fixtureBridge({tracks,files}){
   const rows=tracks.map((t,i)=>({...t,seq:i+1,release:'1'.repeat(32),title:'Test '+i,
-    album:'Test album',artist:'Test',album_artist:'Test',edition:'',year:'',disc_no:1,track_no:i+1,
+    album:'Album',artist:'Test',album_artist:'Test',edition:'',year:'',disc_no:1,track_no:i+1,
     version:'2'.repeat(64),cover:null,sha256:require('node:crypto').createHash('sha256').update(files[i]).digest('hex')}));
-  // Keep module lexical scopes separate. No script, data or image URL is fetched.
-  const app=web('app.js').replace(/^import \{([^}]+)\} from '\.\/([a-z]+\.js)';$/gm,(_,names,name)=>{
-    if(!['gapless.js','local.js','visual.js','organize.js','lists.js','explore.js'].includes(name))
-      throw Error('Unexpected module');
-    return 'const {'+names+'}=(()=>{\n'+web(name).replace(/^export /gm,'')+'\nreturn {'+names+'};})();';
-  });
-  const html=web('index.html').replace(/<link [^>]*>|<script[^>]*><\/script>/g,'');
-  const test=async function(rows,files,boot){
-    const assert=(ok,reason)=>{if(!ok)throw Error(reason);};
-    const get=id=>document.getElementById(id);
-    const wait=async predicate=>{
-      const start=performance.now();
-      while(!predicate()){
-        if(performance.now()-start>15000)throw Error('Player test timed out');
-        await new Promise(resolve=>{
-          const {port1,port2}=new MessageChannel();
-          port1.onmessage=()=>{port1.close();port2.close();resolve();};
-          port2.postMessage(1);
-        });
+  const room={playing:false,owner:null,track:null,rev:0,queue:[],occurrence:0};
+  const controls=[],unexpected=[],reads=rows.map(()=>0);
+  const ok=result=>({ok:true,result});
+  const snapshot=()=>ok(structuredClone(room));
+  const changed=()=>({ok:false,error:'changed'});
+  function control(r){
+    const {action,client,track,position_ms:ms}=r;
+    if(!client||r.rev!==room.rev)return changed();
+    if(action==='position'||action==='seek'||(action==='pause'&&ms!==undefined)){
+      if(track!==room.track||r.occurrence!==room.occurrence||
+         !Number.isSafeInteger(ms)||ms<0||ms>0xffffffff)return changed();
+      const seq=room.position_seq??0,prior=room.position_ms??0;
+      if(action!=='seek'&&(client!==room.owner||!room.playing))return changed();
+      if(action==='position'&&(r.position_seq!==seq||ms<=prior))return changed();
+      if(action!=='pause'||ms>prior){
+        room.position_seq=seq+1;
+        room.position_ms=ms;
+        room.seek_rev=action==='seek'?room.rev+1:room.seek_rev??0;
       }
-    };
-    const room={playing:false,owner:null,track:null,rev:0,queue:[],occurrence:0};
-    const ok=result=>new Response(JSON.stringify({ok:true,result}));
-    let held,delay=true,prepared=0,closed=0,total=0;
-    window.fetch=async(url,options={})=>{
-      if(url==='/api'){
-        const r=JSON.parse(options.body);
-        if(r.op==='search')return ok({items:[{...rows[0],sha256:''},rows[1]],next:null});
-        if(r.op==='state')return ok(room);
-        if(r.op==='detail'&&r.prepare&&r.track===rows[0].id){prepared++;return ok(rows[0]);}
-      }
-      for(const [i,row] of rows.entries()){
-        if(url==='/audio/'+row.id+'/'+row.sha256+'/'+row.size+'/verified'){
-          if(delay)await new Promise(resolve=>{held=resolve;});
-          return new Response(files[i],{status:200});
-        }
-      }
-      throw Error('Unexpected request');
-    };
-    window.AudioContext=class {
-      constructor({sampleRate}){
-        this.ctx=new OfflineAudioContext(2,1,sampleRate);
-        this.currentTime=0;this.sampleRate=sampleRate;this.destination=this.ctx.destination;
-      }
-      createGain(){return this.ctx.createGain();}
-      createBuffer(...args){return this.ctx.createBuffer(...args);}
-      createBufferSource(){total++;return this.ctx.createBufferSource();}
-      async resume(){this.state='running';}
-      async close(){closed++;this.state='closed';}
-    };
-    if(!crypto.randomUUID)crypto.randomUUID=()=> '00000000-0000-4000-8000-000000000001';
-    const hooks=await boot({protocol:'mpx:',hostname:'folder'});
-    await wait(()=>get('tracks').childElementCount===2);
-    const begin=()=>{
-      get('gapless').click();
-      assert(get('gaplessStart')&&!get('gaplessStart').disabled,'Unavailable selection');
-      get('gaplessStart').click();
-    };
-    begin();
-    await wait(()=>held);
-    get('toggle').click();
-    delay=false;
-    held();
-    await wait(()=>!get('gapless').disabled);
-    assert(!hooks.gapless.active&&closed===1&&total===0,'Late playback after cancel');
-    begin();
-    await wait(()=>total||!hooks.gapless.active);
-    assert(total===1&&prepared===2&&get('audio').paused,'No verified source or double playback');
-    get('toggle').click();
-    assert(get('toggle').getAttribute('aria-label')==='Play','Pause failed');
-    get('seek').value='50';
-    get('seek').dispatchEvent(new Event('input'));
-    assert(get('elapsed').textContent==='0:12','Paused seek failed');
-    get('next').click();
-    assert(get('song').textContent==='Test 1'&&total===1,'Paused next failed');
-    get('prev').click();
-    assert(get('song').textContent==='Test 0','Previous failed');
-    get('toggle').click();
-    assert(total===2,'Resume failed');
-    room.rev++;room.owner='other';
-    await hooks.sync();
-    assert(!hooks.gapless.active&&closed===2&&get('audio').paused,'Ownership revoke failed');
-    return 'OK indexed app, cancel, pause, seek, next, previous, resume, handoff';
-  };
-  const encoded=JSON.stringify(files.map(b=>b.toString('base64')));
-  const invoke='('+test.toString()+')('+JSON.stringify(rows)+','+encoded+
-    '.map(s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0))),async(location)=>{\n'+app+'\nreturn {gapless,sync};})';
-  return html.replace('</body>',()=>'<script>"use strict";window.checked='+invoke.replace(/<\/script/gi,'<\\/script')+';</script></body>');
+    }
+    if(action==='select'||action==='next'){
+      const id=action==='next'?room.queue.shift():track;
+      if(id&&!rows.some(t=>t.id===id))throw Error('Unknown recording');
+      if(id){room.track=id;room.occurrence++;}
+      room.playing=!!id;
+      if(action==='select'&&r.here)room.owner=client;
+      delete room.position_ms;
+      delete room.position_seq;
+      delete room.seek_rev;
+    }else if(action==='move'){
+      const valid=i=>Number.isInteger(i)&&i>=0&&i<room.queue.length;
+      if(!valid(r.index)||!valid(r.to))throw Error('Invalid queue edit');
+      room.queue.splice(r.to,0,...room.queue.splice(r.index,1));
+    }else if(action==='take'){
+      if(track!==room.track||r.occurrence!==room.occurrence)return changed();
+      room.owner=client;
+    }else if(action==='pause'||action==='play'){
+      if(!room.track)throw Error('Missing recording');
+      room.playing=action==='play';
+    }else if(action!=='position'&&action!=='seek')throw Error('Unexpected control');
+    if(room.playing&&!room.owner)room.owner=client;
+    if(action!=='position')room.rev++;
+    controls.push(r);
+    return snapshot();
+  }
+  return {room,rows,controls,reads,unexpected,async call(r){
+    if(r.op==='state')return snapshot();
+    if(r.op==='search')return ok({items:rows,next:null});
+    if(r.op==='control'){
+      try{return control(r);}
+      catch(e){unexpected.push(r.action);throw e;}
+    }
+    const i=rows.findIndex(t=>t.id===r.track);
+    if(i>=0&&r.op==='detail')return ok(rows[i]);
+    if(i>=0&&r.op==='read'&&r.sha256===rows[i].sha256&&r.offset>=0&&
+       r.count>0&&r.count<=524288&&r.offset+r.count<=rows[i].size){
+      const chunk=files[i].subarray(r.offset,r.offset+r.count);
+      reads[i]+=chunk.length;
+      return ok({...rows[i],data:chunk.toString('base64')});
+    }
+    unexpected.push(r.op);
+    throw Error('Unexpected request');
+  }};
 }
-module.exports.applicationHTML=applicationHTML;
+
+// Record the actual Web Audio schedule. Only the test moves the clock.
+// No HTML playback or real-time destination, even on unexpected fallback.
+function silentOutput(){
+  window.outputs=[];
+  window.nativeStarts=0;
+  HTMLMediaElement.prototype.play=async function(){window.nativeStarts++;throw Error('Unexpected HTML playback');};
+  window.AudioContext=class {
+    constructor({sampleRate}){
+      window.graph=this;
+      outputs.push(this);
+      this.ctx=new OfflineAudioContext(2,5*sampleRate,sampleRate);
+      this.destination=this.ctx.destination;
+      this.sampleRate=sampleRate;
+      this.currentTime=0;
+      this.state='running';
+      this.nodes=[];
+    }
+    createGain(){return this.ctx.createGain();}
+    createBuffer(...args){return this.ctx.createBuffer(...args);}
+    createBufferSource(){
+      const source=this.ctx.createBufferSource();
+      const start=source.start.bind(source),stop=source.stop.bind(source),disconnect=source.disconnect.bind(source);
+      const node={source};
+      source.start=(at=0,offset=0,...rest)=>{
+        start(at,offset,...rest);
+        node.at=at;
+        node.count=source.buffer.length-Math.round(offset*this.sampleRate);
+        this.nodes.push(node);
+      };
+      source.stop=(...args)=>{node.stopped=true;stop(...args);};
+      source.disconnect=(...args)=>{node.disconnected=true;disconnect(...args);};
+      return source;
+    }
+    get live(){return this.state==='running'?this.nodes.filter(n=>!n.stopped&&!n.disconnected&&!n.ended):[];}
+    get frames(){return this.live.reduce((sum,n)=>sum+n.count,0);}
+    advance(time){
+      if(time<this.currentTime)throw Error('Clock reversal');
+      this.currentTime=time;
+      for(const n of this.live){
+        if(n.at+n.count/this.sampleRate>time+1e-10)continue;
+        n.ended=true;
+        n.source.dispatchEvent(new Event('ended'));
+      }
+    }
+    async resume(){this.state='running';}
+    async close(){this.state='closed';}
+  };
+}
+
+async function withPlayer(browser,bridge,exercise){
+  const ctx=await browser.newContext({serviceWorkers:'block'});
+  try{
+    await attach(ctx,bridge);
+    const page=await ctx.newPage(),errors=[];
+    page.setDefaultTimeout(12000);
+    page.on('pageerror',e=>errors.push(e.name));
+    await page.addInitScript(silentOutput);
+    await page.goto(origin);
+    await page.waitForSelector('#tracks .track');
+    assert.equal(await page.locator('#gapless').count(),0);
+    assert.equal(await page.getByRole('button',{name:/gapless/i,includeHidden:true}).count(),0);
+    await exercise(page);
+    assert.equal(await page.evaluate(()=>nativeStarts),0);
+    assert(await page.locator('#audio').evaluate(a=>a.paused));
+    assert.deepEqual(errors,[]);
+    if(bridge.unexpected)assert.deepEqual(bridge.unexpected,[]);
+  }finally{await ctx.close();}
+}
+
+async function command(page,action,trigger){
+  const [response]=await Promise.all([
+    page.waitForResponse(r=>r.url()===origin+'/api'&&r.request().postDataJSON().action===action),
+    typeof trigger==='string'?page.click(trigger):trigger()
+  ]);
+  const reply=await response.json();
+  assert.equal(reply.ok,true,action+' failed');
+  return reply.result;
+}
+async function seek(page,percent){
+  return command(page,'seek',()=>page.locator('#seek').evaluate((bar,value)=>{
+    if(bar.disabled)throw Error('Seek disabled');
+    bar.value=String(value);
+    bar.dispatchEvent(new Event('input',{bubbles:true}));
+    bar.dispatchEvent(new Event('change',{bubbles:true}));
+  },percent));
+}
+async function playing(page,title){
+  await page.waitForFunction(title=>document.getElementById('song').textContent===title&&
+    document.querySelector('#toggle[data-output="continuous"][aria-label="Pause"]')&&window.graph?.frames>0,title);
+}
+async function noCopies(page){
+  assert.deepEqual(await page.evaluate(async()=>{
+    const {savedItems,pendingItems}=await import('/local.js');
+    return [(await savedItems()).length,(await pendingItems()).length];
+  }),[0,0]);
+}
+// Seek using the public slider. The room rounds to milliseconds before the
+// decoder converts back to frames. Don't mistake pre-seek sources for a join.
+async function prepareJoin(page,item,percent){
+  await page.evaluate(()=>{window.beforeSeek=graph.live[0];});
+  const state=await seek(page,percent);
+  assert.equal(state.track,item.id);
+  assert.equal(state.position_ms,Math.round(item.audio.duration*percent*10));
+  assert.equal(state.seek_rev,state.rev);
+  const rate=item.audio.sample_rate;
+  const tail=Math.round(item.audio.duration*rate)-Math.round(state.position_ms*rate/1000);
+  await page.waitForFunction(tail=>!graph.live.includes(beforeSeek)&&graph.frames>=tail+2*graph.sampleRate,tail);
+  await page.evaluate(tail=>{
+    const first=graph.live[0],at=first.at+tail/graph.sampleRate;
+    const next=graph.live.find(n=>Math.abs(n.at-at)<1e-10);
+    if(!next)throw Error('Successor did not start on the boundary');
+    window.join={first,next};
+  },tail);
+  return tail;
+}
+
+// Move just short of the boundary for a full poll. A ready successor must
+// neither consume a queue entry early nor restart after its acknowledgement.
+async function crossJoin(page,bridge,action,item){
+  const {room}=bridge,prior=structuredClone(room);
+  await page.evaluate(()=>graph.advance(join.next.at-1/graph.sampleRate));
+  await page.waitForResponse(r=>r.url()===origin+'/api'&&r.request().postDataJSON().op==='state');
+  assert.equal(room.occurrence,prior.occurrence);
+  assert.deepEqual(room.queue,prior.queue);
+  const state=await command(page,action,()=>page.evaluate(()=>graph.advance(join.next.at+0.125)));
+  assert.equal(state.track,item.id);
+  assert.equal(state.occurrence,prior.occurrence+1);
+  assert.equal(state.owner,prior.owner);
+  assert.deepEqual(state.queue,action==='next'?prior.queue.slice(1):prior.queue);
+  await page.waitForFunction(()=>document.getElementById('elapsed').textContent==='0:00');
+  await playing(page,item.title);
+  assert(await page.evaluate(()=>graph.live[0]===join.next),'Prepared successor restarted');
+}
+
+async function indexedPlayer(browser){
+  const bridge=fixtureBridge(fixtures()),{room,rows:[a,b],controls,call}=bridge;
+  // Keep the first native digest pending across a room pause. The late
+  // answer must never start a source or resume the paused occurrence.
+  let release;
+  bridge.call=async r=>{
+    if(r.op==='search')return {ok:true,result:{items:[{...a,sha256:''},b],next:null}};
+    if(!release&&r.op==='detail'&&r.prepare&&r.track===a.id)
+      await new Promise(resolve=>{release=resolve;});
+    return call(r);
+  };
+  await withPlayer(browser,bridge,async page=>{
+    const selected=await command(page,'select','#play');
+    assert.equal(selected.track,a.id);
+    const deadline=Date.now()+8000;
+    while(!release&&Date.now()<deadline)await delay(20);
+    assert(release,'Missing deferred preparation');
+    const paused=await command(page,'pause','#toggle');
+    assert(!paused.playing);
+    release();
+    await page.waitForResponse(r=>r.url()===origin+'/api'&&r.request().postDataJSON().op==='state');
+    assert.equal(await page.evaluate(()=>outputs.reduce((sum,g)=>sum+g.nodes.length,0)),0);
+    assert(!room.playing);
+    await command(page,'play','#toggle');
+    await playing(page,a.title);
+    await page.waitForFunction(()=>graph.frames>=44100);
+    const progress=await command(page,'position',()=>page.evaluate(()=>graph.advance(graph.live[0].at+0.75)));
+    assert.equal(progress.rev,paused.rev+1);
+    assert.equal(progress.position_ms,750);
+    assert.equal(progress.position_seq,1);
+    await command(page,'pause','#toggle');
+    await page.waitForSelector('#toggle[aria-label="Play"]');
+    const target=await seek(page,50);
+    assert.equal(target.position_ms,Math.round(a.audio.duration*500));
+    assert(!target.playing);
+    await page.waitForFunction(()=>document.getElementById('elapsed').textContent==='0:12');
+    assert(await page.evaluate(()=>outputs.every(g=>!g.live.length)));
+    await command(page,'play','#toggle');
+    await playing(page,a.title);
+    assert.equal(await page.textContent('#elapsed'),'0:12');
+    await command(page,'pause','#toggle');
+    await page.waitForSelector('#toggle[aria-label="Play"]');
+    const next=await command(page,'select','#next');
+    assert.equal(next.track,b.id);
+    assert(next.playing&&next.occurrence===target.occurrence+1);
+    await playing(page,b.title);
+    assert.equal((await command(page,'select','#prev')).track,a.id);
+    await playing(page,a.title);
+    await prepareJoin(page,a,94);
+    await crossJoin(page,bridge,'select',b);
+    assert.equal(controls.filter(c=>c.action==='seek').length,2);
+    assert.equal(controls.filter(c=>c.action==='next').length,0);
+    await noCopies(page);
+    console.log('Indexed Play, late preparation, room progress, paused seek, resume, Next, Previous and implicit album join passed');
+  });
+}
