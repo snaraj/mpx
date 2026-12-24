@@ -52,6 +52,16 @@ def executable(path, fixture):
     return path
 
 
+def stage_binary(binary, target):
+    # Keep all invocations on the same reviewed bytes across source path
+    # replacements. The temporary parent is private to this rehearsal.
+    import shutil
+    with recovery.source_file(binary) as src, target.open("xb") as out:
+        shutil.copyfileobj(src, out, 1 << 20)
+    target.chmod(0o500)
+    return target
+
+
 def identify(binary, work, env):
     with recovery.source_file(binary) as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -141,6 +151,8 @@ def rehearse(binary, fixture, previous, work):
     targets = [("current", binary)]
     if previous is not None:
         targets.append(("previous", executable(previous, fixture)))
+    targets = [(name, stage_binary(path, work / ("player-" + name))) for name, path in targets]
+    binary = targets[0][1]
     env = dict(HOME=str(work), TMPDIR=str(work), TZ="UTC")
     releases = {}
     for name, path in targets:

@@ -88,6 +88,16 @@ class RehearsalTests(unittest.TestCase):
                 with self.assertRaisesRegex(r.demo.Failure, "room"):
                     r.verify_state(None, playlist, room)
 
+    def test_executable_snapshot_survives_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source = root / "original"
+            source.write_bytes(b"original")
+            dest = r.stage_binary(source, root / "staged")
+            source.write_bytes(b"replaced")
+            self.assertEqual(dest.read_bytes(), b"original")
+            self.assertEqual(dest.stat().st_mode & 0o777, 0o500)
+
     def test_refuse_untrusted_paths_before_launch(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(r, "identify") as launch:
             work = Path(tmp).resolve()

@@ -13,10 +13,10 @@ make candidate ALPHA_NUMBER=1
 
 The workflow runs the source, chart, graphical, restore and isolated ARM64 checks before packaging. It uses the local operator connection. No hosted runner, registry upload, remote trigger or deployment is required. The script reads a fresh Git archive and creates a separate Mac app with its own bundle identifier. The application version matches the server protocol. The tag adds a SemVer prerelease suffix. Increase the number for every published preview of that version.
 
-The output directory is `.local/v<VERSION>-alpha.<NUMBER>-<FIRST_12_COMMIT_DIGITS>`. Existing candidates are never overwritten. Verify again on the same Mac architecture with the same revision checked out.
+The output directory is `.local/v<VERSION>-alpha.<NUMBER>-<FIRST_12_COMMIT_DIGITS>`. Existing candidates are never overwritten. Save the printed SHA256SUMS digest independently as EXPECTED. Verify again on the same Mac architecture with the same revision checked out.
 
 ```sh
-python3 -IB tools/distribute.py "$MPX_HEAD" --number "$ALPHA_NUMBER" --verify "$CANDIDATE"
+python3 -IB tools/distribute.py "$MPX_HEAD" --number "$ALPHA_NUMBER" --verify "$CANDIDATE" --expected "$EXPECTED"
 (cd "$CANDIDATE" && shasum -a 256 -c SHA256SUMS)
 ```
 

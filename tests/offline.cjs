@@ -262,6 +262,23 @@ async function disconnected(page,[a,b]){
   await page.keyboard.press('Escape');
   await page.click('#next');
   await position(2);
+  // Issue both commands in one turn, before IndexedDB can finish the first.
+  await page.evaluate(async()=>{
+    const press=id=>document.getElementById(id).onclick();
+    const original=graph;
+    for(const command of ['next','toggle']){
+      await Promise.all([press(command),press('toggle')]);
+      if(graph!==original||graph.frames||document.getElementById('toggle').ariaLabel!=='Play')
+        throw Error('Late playlist command overrode Pause');
+    }
+    await press('play');
+    if(graph!==original)throw Error('Resume restarted the occurrence');
+    const count=outputs.length;
+    await Promise.all([press('next'),document.querySelectorAll('#tracks .track button')[1].onclick()]);
+    if(outputs.length!==count+1||!document.getElementById('edition').textContent.endsWith('2 of 3'))
+      throw Error('Late Next overrode a newer track selection');
+  });
+  await position(2);
   await page.click('#prev');
   await position(1);
   // Advance the actual rolling scheduler across both joins with no audio destination.
@@ -275,6 +292,57 @@ async function disconnected(page,[a,b]){
     await position(n);
   }
   await page.click('#toggle');
+  // A second top-level player shares device storage but not playback state.
+  const other=await page.context().newPage();
+  try{
+    await other.addInitScript(()=>{
+      window.AudioContext=undefined;
+      HTMLMediaElement.prototype.play=()=>{throw Error('Unexpected playback');};
+    });
+    await other.goto(page.url());
+    await other.waitForSelector('#saved[aria-pressed=true]');
+    const rejected=async id=>page.evaluate(async id=>{
+      const get=id=>document.getElementById(id);
+      const before=get('edition').textContent,count=outputs.length;
+      get('notice').textContent='';
+      await get(id).onclick();
+      if(!get('notice').textContent.includes('Reopen Offline playlists')||
+         get('edition').textContent!==before||get('toggle').ariaLabel!=='Play'||
+         outputs.length!==count||outputs.some(ctx=>ctx.frames))throw Error('Stale playlist accepted by '+id);
+    },id);
+    await other.evaluate(async()=>{
+      const loc=await import('/local.js');
+      [window.snapshot]=await loc.savedPlaylists();
+      await loc.deletePlaylistCopy(snapshot);
+    });
+    await rejected('play');
+    await rejected('prev');
+    // Publish a different order under the same key, retaining all recordings.
+    const replace=()=>other.evaluate(async()=>{
+      const db=await new Promise((resolve,reject)=>{
+        const req=indexedDB.open('mpx-copies');
+        req.onsuccess=()=>resolve(req.result);
+        req.onerror=()=>reject(req.error);
+      });
+      try{
+        await new Promise((resolve,reject)=>{
+          const tx=db.transaction('snapshots','readwrite');
+          tx.oncomplete=resolve;
+          tx.onabort=()=>reject(tx.error);
+          tx.objectStore('snapshots').put({...snapshot,token:crypto.randomUUID(),tracks:[...snapshot.tracks].reverse()});
+        });
+      }finally{db.close();}
+    });
+    await replace();
+    await rejected('toggle');
+    await open();
+    await action('play').click();
+    await position(1);
+    assert.equal(await page.locator('#song').textContent(),a.title);
+    await replace();
+    await rejected('next');
+    await rejected('toggle');
+  }finally{await other.close();}
   await page.click('#removeOffline');
   await page.click('#confirmRemove');
   await page.waitForFunction(()=>document.getElementById('notice').textContent.includes('Removed from this device'));
@@ -346,7 +414,7 @@ async function main(){
     await withPlayer(browser,offline,page=>disconnected(page,items));
     assert.deepEqual(requests,[]);
     if(!isolated)console.log('Offline resume, verification, stale writes, edits, cancellation and album passed');
-    console.log('Playlist save, update, conflicts, disconnected replay, missing tracks and removal passed');
+    console.log('Playlist save, update, conflicts, disconnected replay, command ordering, two-window changes, missing tracks and removal passed');
   }finally{bridge.close?.();fs.rmSync(tmp,{recursive:true,force:true});}
 }
 main().catch(error=>{console.error(error.message);process.exitCode=1;});

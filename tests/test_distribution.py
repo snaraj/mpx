@@ -48,7 +48,17 @@ class DistributionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pkg["allowed"](data)
         with self.assertRaises(ValueError):
-            pkg["verify"](self.work, self.work, {"tag": "v1", "platform": "test"}, {})
+            pkg["verify"](self.work, self.work, {"tag": "v1", "platform": "test"}, {}, "0"*64)
+
+    def test_replaced_manifest_does_not_authenticate_itself(self):
+        p = self.work / "SHA256SUMS"
+        p.write_bytes(b"reviewed")
+        pinned = pkg["sha"](p.read_bytes())
+        pkg["trusted_digest"](self.work, pinned)
+        p.write_bytes(b"other locally signed build")
+        for digest in (pinned, None):
+            with self.assertRaises(ValueError):
+                pkg["trusted_digest"](self.work, digest)
 
     def test_tag_is_bounded(self):
         for value in ("0", "1.0", "../2", "01", "1000000"):

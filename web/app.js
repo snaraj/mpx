@@ -16,7 +16,7 @@ const format=t=>[codec(t),t.audio.bits&&t.audio.bits+' BIT',t.audio.sample_rate&
 const cache=new Map(),artUrls=new Map();
 let items=[],selected,current,saved=[],library=[],layout='grid',view='library',online=false;
 // Browsing another album must leave the playing occurrence intact.
-let shownCopy=null,playingCopy=null;
+let shownCopy=null,playingCopy=null,copyRequest=null;
 const followsCopy=()=>shownCopy?.list.token===playingCopy?.list.token&&shownCopy?.index===playingCopy?.index;
 let shuffle=false,repeat='off',shuffled=[],reverse=false,fetching=false,searchIds=null,searchSerial=0;
 let libraryComplete=false;
@@ -195,7 +195,7 @@ function outputSettings(){
   output.volume(audio.muted?0:audio.volume);
   output.lease(isLocal?Infinity:outputLease?Math.max(0,remaining(outputLease))/1000:0);
 }
-window.addEventListener('pagehide',()=>{stopOutput();temporary.clear();audio.pause();});
+window.addEventListener('pagehide',()=>{copyRequest=null;stopOutput();temporary.clear();audio.pause();});
 const lyricClock={
   get currentTime(){return playhead();},
   set currentTime(value){seekTo(value);},
@@ -346,7 +346,7 @@ function trackRow(track,list=false,copy=null) {
 function updateControls(){
   transfers.update();
   const active=followsCopy()&&(isLocal?current?.id:state.track)===selected?.id&&isLocal===(view==='saved');
-  const playing=remote()?state.playing:!stopped()||awaitingStart();
+  const playing=remote()?state.playing:!stopped()||awaitingStart()||!!copyRequest?.resuming;
   const play=active&&playing;
   icon($('play'),play?'pause':'play');
   $('play').querySelector('span').textContent=play?'Pause':'Play';
@@ -787,7 +787,7 @@ async function nativeSource(t,local,tick){
 }
 async function load(t,local) {
   stopOutput();
-  playingCopy=null;
+  playingCopy=copyRequest=null;
   const tick=++loading;
   alignment=null;alignedSource='';cancelScrub();
   if(local){pendingEnd=null;cancelPreparation();}
@@ -1098,20 +1098,38 @@ async function command(action,params={}) {
   settle();
   return true;
 }
-// Re-read on explicit Play so a stale selection cannot resurrect a deleted
-// playlist or silently substitute another version of a missing recording.
-async function showCopy(list,playNow,live,index=0){
-  const tick=loading;
+// Only explicit commands wait for IndexedDB. A newer command (even Pause,
+// which doesn't load a track) or a continuous join supersedes the result.
+async function checkedCopy(list,live,accept,resuming=false){
+  const request=copyRequest={tick:loading,copy:playingCopy,resuming};
+  updateControls();
   const rows=await openPlaylistCopy(list).catch(()=>null);
-  if(!live()||tick!==loading||view!=='saved')return false;
+  if(copyRequest!==request)return false;
+  copyRequest=null;
+  syncBoundary();
+  if(request.tick!==loading||request.copy!==playingCopy||!live()){
+    if(resuming)updateControls();
+    return false;
+  }
   if(!rows||rows.some(t=>!t)){
+    // Withdraw the scheduled successor. Keep the stale token attached so
+    // another press cannot fall through to unguarded album playback.
+    if(playingCopy?.list.token===list.token){
+      pauseOutput();
+      updateControls();
+    }
     notify('Playlist or recordings changed. Reopen Offline playlists.');
     return false;
   }
-  const copy={list,rows,index};
-  select(rows[index],copy);
-  if(playNow)await start(rows[index],true,copy);
+  await accept(rows);
   return true;
+}
+function showCopy(list,playNow,live,index=0){
+  return checkedCopy(list,()=>live()&&view==='saved',rows=>{
+    const copy={list,rows,index};
+    select(rows[index],copy);
+    if(playNow)return start(rows[index],true,copy);
+  });
 }
 function playSelected(){
   const copy=shownCopy;
@@ -1119,6 +1137,7 @@ function playSelected(){
 }
 async function start(t,local=view==='saved',copy=null) {
   if(!t)return;
+  copyRequest=null;
   if(local) {
     // The view can change while the offline catalog is still opening.
     // Never interpret a stale library selection as a device copy.
@@ -1136,6 +1155,9 @@ function syncBoundary(){
 }
 async function toggle(){
   syncBoundary();
+  const cancelResume=copyRequest?.resuming;
+  copyRequest=null;
+  if(cancelResume){updateControls();return;}
   if(joining){
     joining.pause=true;
     output.stop();
@@ -1146,6 +1168,7 @@ async function toggle(){
   if(remote()&&!online)return notify('Reconnect to control the other player.');
   if(!current&&(isLocal||!state.track))return playSelected();
   if(isLocal){
+    if(stopped()&&playingCopy)return checkedCopy(playingCopy.list,stopped,play,true);
     if(stopped())await play();else pauseOutput();
     updateControls();
   }else if(state.owner===id&&(!stopped()||awaitingStart())){
@@ -1182,13 +1205,18 @@ function adjacent(step,ended=false){
   if(!current)return playSelected();
   if(playingCopy){
     const next=copyStep(step,ended);
-    if(!next){
-      if(ended&&followsCopy())select(playingCopy.rows[0],{...playingCopy,index:0});
-      return;
-    }
-    const t=next.rows[next.index];
-    if(view==='saved'&&(!ended||followsCopy()))select(t,next);
-    return start(t,true,next);
+    const shown=shownCopy;
+    const advance=rows=>{
+      if(!next){
+        if(ended&&followsCopy())select(rows[0],{...playingCopy,index:0});
+        return;
+      }
+      const copy={...next,rows},t=rows[copy.index];
+      if(view==='saved'&&shown===shownCopy&&(!ended||followsCopy()))select(t,copy);
+      return start(t,true,copy);
+    };
+    if(ended)return advance(playingCopy.rows);
+    return checkedCopy(playingCopy.list,()=>isLocal,advance,!!next&&stopped());
   }
   if(ended&&repeat==='one')return start(current,isLocal);
   // Explicit queue edits take priority over implicit album order. Never seed

@@ -111,7 +111,17 @@ def html(root):
     return runpy.run_path(str(root / "tools/bundle.py"))["render"]().encode()
 
 
-def verify(root, folder, meta, charts):
+def trusted_digest(folder, expected):
+    # The checksum list must be authenticated out of band. Never derive
+    # this expected value from the archive being verified.
+    f = folder / "SHA256SUMS"
+    require(expected and re.fullmatch("[0-9a-f]{64}", expected)
+            and not folder.is_symlink() and f.is_file() and not f.is_symlink()
+            and f.stat().st_size < 4096 and sha(f.read_bytes()) == expected,
+            "Release digest is missing or differs from the retained build")
+
+
+def verify(root, folder, meta, charts, expected):
     # Do not execute anything from a candidate supplied for verification.
     portable = f"MPX-{meta['tag']}-portable.html"
     mac = mac_name(meta)
@@ -121,7 +131,8 @@ def verify(root, folder, meta, charts):
     for p in folder.iterdir():
         require(not p.is_symlink() and p.is_file() and p.stat().st_nlink == 1
                 and p.stat().st_size <= 32 << 20, "Unexpected artifact")
-    require((folder / "SHA256SUMS").read_bytes() == sums(folder, files), "Checksum mismatch")
+    trusted_digest(folder, expected)
+    require(sha(sums(folder, files)) == expected, "Checksum mismatch")
     require((folder / "release.json").read_bytes() == manifest(meta), "Unexpected revision")
     page = (folder / portable).read_bytes()
     require(page == html(root), "Portable application mismatch")
@@ -181,10 +192,12 @@ def build(root, dest, meta, charts):
                            check=True, env=env, stdout=subprocess.DEVNULL)
         (stage / "release.json").write_bytes(manifest(meta))
         (stage / "SHA256SUMS").write_bytes(sums(stage, [f.name for f in stage.iterdir()]))
-        verify(root, stage, meta, charts)
+        digest = sha((stage / "SHA256SUMS").read_bytes())
+        verify(root, stage, meta, charts, digest)
         clean(meta["commit"])
         require(not os.path.lexists(dest), "Candidate appeared during build")
         stage.rename(dest)
+        print("Retain SHA256SUMS digest independently", digest)
 
 
 def main():
@@ -192,7 +205,10 @@ def main():
     parser.add_argument("revision")
     parser.add_argument("--number", required=True)
     parser.add_argument("--verify", type=Path)
+    parser.add_argument("--expected", help="Independent SHA256SUMS digest from trusted build")
     args = parser.parse_args()
+    if bool(args.verify) != bool(args.expected):
+        parser.error("Supply --verify and --expected together")
     os.umask(0o077)
     clean(args.revision)
     out = ROOT / ".local"
@@ -206,7 +222,7 @@ def main():
         meta, charts = assets(root, args.revision, args.number)
         folder = out / f"{meta['tag']}-{args.revision[:12]}"
         if args.verify:
-            verify(root, args.verify, meta, charts)
+            verify(root, args.verify, meta, charts, args.expected)
         else:
             build(root, folder, meta, charts)
         clean(args.revision)

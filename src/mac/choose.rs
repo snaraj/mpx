@@ -4,8 +4,20 @@ use super::objc::*;
 use crate::{scan, storage, Result};
 use std::ffi::{c_char, CString};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
+
+struct Stage(PathBuf, std::fs::Metadata);
+impl Drop for Stage {
+    fn drop(&mut self) {
+        // Never follow a replacement or clean a pre-existing directory.
+        if self.0.symlink_metadata().is_ok_and(|stat| {
+            stat.is_dir() && (stat.dev(), stat.ino()) == (self.1.dev(), self.1.ino())
+        }) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
 
 fn prepare(dir: &Path, selection: &Path) -> Result<()> {
     let media = selection.canonicalize().map_err(|_| "missing")?;
@@ -27,7 +39,13 @@ fn prepare(dir: &Path, selection: &Path) -> Result<()> {
         .mode(0o700)
         .create(&stage)
         .map_err(|_| storage::IO)?;
-    scan(&stage, &media, true)?;
+    let _cleanup = Stage(
+        stage.clone(),
+        stage.symlink_metadata().map_err(|_| storage::IO)?,
+    );
+    if scan(&stage, &media, true)? == 0 {
+        return Err("empty");
+    }
     let from = CString::new(stage.as_os_str().as_bytes()).map_err(|_| storage::IO)?;
     let to = CString::new(dir.as_os_str().as_bytes()).map_err(|_| storage::IO)?;
     extern "C" {
@@ -110,7 +128,7 @@ pub(crate) fn unavailable() {
             let _app = application();
             let alert = msg!(Id, class(c"NSAlert"), c"new");
             msg!((),alert,c"setMessageText:",Id=>string("Unable to open the collection"));
-            msg!((),alert,c"setInformativeText:",Id=>string("Check that your music folder is connected and readable, and that there is enough disk space for the index. Then reopen MPX."));
+            msg!((),alert,c"setInformativeText:",Id=>string("Choose a readable folder containing supported audio. Check that your drive is connected and has space for the index, then reopen MPX."));
             msg!(isize, alert, c"runModal");
             objc_release(alert);
         });
@@ -135,6 +153,12 @@ mod tests {
         assert!(prepare(&root, &media).is_err());
         assert!(prepare(&state, &root.join("missing")).is_err());
         assert!(!state.exists());
+        assert_eq!(prepare(&state, &media), Err("empty"));
+        assert!(!state.exists());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        // Minimal two-frame silent PCM fixture.
+        std::fs::write(media.join("fixture.wav"),
+            b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x44\xac\0\0\x88\x58\x01\0\x02\0\x10\0data\x04\0\0\0\0\0\0\0").unwrap();
         prepare(&state, &media).unwrap();
         assert!(state.join("library.mpx").is_file());
         assert!(prepare(&state, &media).is_err());
