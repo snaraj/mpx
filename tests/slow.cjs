@@ -4,19 +4,9 @@ const assert=require('node:assert/strict');
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 
 async function slowReader(browser,args){
-  const program=`
-import json, os, sys, time
-sys.path.insert(0,os.getcwd())
-from mpx import catalog
-request=json.loads(sys.stdin.readline())
-assert request['op']=='detail' and request.get('prepare') is True
-time.sleep(31)
-db=catalog.connect(sys.argv[1])
-result=catalog.detail(db,request['track'],prepare=True)
-print(json.dumps(dict(ok=True,result=result)),flush=True)
-`;
-  const db=args[args.indexOf('--db')+1];
-  const bridge=new Bridge(args,{prepareCommand:[args[0],'-IB','-c',program,db]});
+  // Delay the real native worker without changing the command protocol.
+  const delayed=['/bin/sh','-c','sleep 31; exec "$@"','mpx-slow',...args];
+  const bridge=new Bridge(args,{prepareCommand:delayed});
   const ctx=await browser.newContext({serviceWorkers:'block'});
   const check=async request=>{
     const reply=await bridge.call(request);
@@ -33,7 +23,7 @@ print(json.dumps(dict(ok=True,result=result)),flush=True)
     const first=(await check({op:'search'})).items[0];
     assert.equal(first.sha256,'');
     // A timed-out auxiliary worker must leave the main connection usable.
-    const blocked=new Bridge(args,{prepareCommand:[args[0],'-IB','-c','import time;time.sleep(5)'],prepareMs:100});
+    const blocked=new Bridge(args,{prepareCommand:['/bin/sleep','5'],prepareMs:100});
     try{
       const before=await blocked.call({op:'state'});
       const proc=blocked.child;

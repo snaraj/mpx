@@ -1,0 +1,1141 @@
+//! Exercise the catalog at its public boundary using isolated, metadata-only
+//! containers. No encoded audio, decoder, network or resident process is needed.
+use crate::{
+    codec::{sha256, unbase64},
+    json::{self, object, Value as V},
+    reply, scan, storage, Engine, Result,
+};
+use std::{
+    fs::{self, DirBuilder},
+    io::Write,
+    os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
+
+struct Fixture {
+    root: PathBuf,
+    media: PathBuf,
+    state: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("mpx-catalog-{}", storage::nonce().unwrap()));
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let media = root.join("source");
+        let state = root.join("state");
+        for path in [&media, &state] {
+            DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        Self { root, media, state }
+    }
+
+    fn put(&self, name: &str, data: &[u8]) {
+        let path = self.media.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    }
+
+    fn scan(&self, defer: bool) -> Result<usize> {
+        scan(&self.state, &self.media, defer)
+    }
+
+    fn open(&self) -> Engine {
+        Engine::open(&self.state).unwrap()
+    }
+
+    fn index(&self, defer: bool, expected: usize) -> Engine {
+        assert_eq!(self.scan(defer), Ok(expected));
+        let db = self.open();
+        assert_eq!(db.count(), expected);
+        db
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\nmetadata";
+const JPEG: &[u8] = b"\xff\xd8\xffplaceholder";
+
+// STREAMINFO describes the format only. The last byte of the final metadata
+// block is EOF. Lengths inside Vorbis comments are little endian.
+pub(crate) fn flac(tags: &[&str], picture: bool) -> Vec<u8> {
+    fn block(out: &mut Vec<u8>, kind: u8, payload: &[u8]) {
+        out.push(kind);
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+        out.extend_from_slice(payload);
+    }
+    let mut data = b"fLaC".to_vec();
+    let mut info = [0; 34];
+    info[..4].copy_from_slice(&[0, 16, 0, 16]);
+    let format = (44_100u64 << 44) | (1 << 41) | (15 << 36);
+    info[10..18].copy_from_slice(&format.to_be_bytes());
+    block(&mut data, 0, &info);
+    let mut comments = vec![0; 4];
+    comments.extend_from_slice(&(tags.len() as u32).to_le_bytes());
+    for tag in tags {
+        comments.extend_from_slice(&(tag.len() as u32).to_le_bytes());
+        comments.extend_from_slice(tag.as_bytes());
+    }
+    block(&mut data, if picture { 4 } else { 0x84 }, &comments);
+    if picture {
+        let mut cover = vec![];
+        cover.extend_from_slice(&3u32.to_be_bytes());
+        cover.extend_from_slice(&9u32.to_be_bytes());
+        cover.extend_from_slice(b"image/png");
+        for n in [0, 1, 1, 24, 0, PNG.len() as u32] {
+            cover.extend_from_slice(&n.to_be_bytes());
+        }
+        cover.extend_from_slice(PNG);
+        block(&mut data, 0x86, &cover);
+    }
+    data
+}
+
+fn text<'a>(obj: &'a V, key: &str) -> &'a str {
+    obj.get(key).and_then(V::as_str).unwrap()
+}
+
+fn items(page: &V) -> &[V] {
+    page.get("items").and_then(V::as_array).unwrap()
+}
+
+fn search(db: &Engine, query: &str) -> V {
+    db.request(&object([("op", "search".into()), ("query", query.into())]))
+        .unwrap()
+}
+
+fn track(db: &Engine, op: &str, id: &str) -> Result<V> {
+    db.request(&object([("op", op.into()), ("track", id.into())]))
+}
+
+fn prepare(db: &Engine, id: &str, flag: V) -> Result<V> {
+    db.request(&object([
+        ("op", "detail".into()),
+        ("track", id.into()),
+        ("prepare", flag),
+    ]))
+}
+
+fn read(id: &str, hash: &str, offset: u64, count: u64) -> V {
+    object([
+        ("op", "read".into()),
+        ("track", id.into()),
+        ("sha256", hash.into()),
+        ("offset", offset.into()),
+        ("count", count.into()),
+    ])
+}
+
+#[test]
+fn directory_listing_stays_bound_when_root_is_replaced() {
+    let f = Fixture::new();
+    f.put("original", b"x");
+    let root = storage::Root::bind(&f.media, None).unwrap();
+    assert_eq!(root.entries(Path::new("")).unwrap(), ["original"]);
+    fs::rename(&f.media, f.root.join("moved")).unwrap();
+    f.put("other", b"y");
+    assert!(storage::Root::bind(&f.media, Some(&root.id)).is_err());
+    // Either keep enumerating the pinned directory or reject the change.
+    if let Ok(names) = root.entries(Path::new("")) {
+        assert!(
+            names == ["original"],
+            "listed names from a replacement root"
+        );
+    }
+}
+
+#[test]
+fn lyrics_do_not_read_an_unrelated_hard_link() {
+    let f = Fixture::new();
+    f.put("item.flac", &flac(&["TITLE=One"], false));
+    let db = f.index(false, 1);
+    let page = search(&db, "one");
+    let id = text(&items(&page)[0], "id");
+    let outside = f.root.join("unrelated");
+    assert_eq!(text(&track(&db, "lyrics", id).unwrap(), "source"), "none");
+    fs::write(&outside, b"outside").unwrap();
+    fs::hard_link(&outside, f.media.join("item.lrc")).unwrap();
+    if let Ok(value) = track(&db, "lyrics", id) {
+        assert!(
+            text(&value, "text").is_empty() && text(&value, "source") == "none",
+            "unrelated hard-linked sidecar returned"
+        );
+    }
+}
+
+#[test]
+fn preparing_a_hash_cannot_write_through_a_replaced_cache_directory() {
+    let f = Fixture::new();
+    f.put("item.flac", &flac(&["TITLE=One"], false));
+    let db = f.index(true, 1);
+    let page = search(&db, "one");
+    let id = text(&items(&page)[0], "id");
+    assert_eq!(text(&track(&db, "detail", id).unwrap(), "sha256"), "");
+    let outside = f.root.join("other");
+    DirBuilder::new().mode(0o700).create(&outside).unwrap();
+    let cache = f.state.join("verified");
+    fs::rename(&cache, f.root.join("original")).unwrap();
+    symlink(&outside, &cache).unwrap();
+    let _ = prepare(&db, id, true.into());
+    assert!(
+        fs::read_dir(&outside).unwrap().next().is_none(),
+        "hash published outside the catalog"
+    );
+}
+
+#[test]
+fn source_access_and_scans_reject_escape_and_detect_replacement() {
+    let f = Fixture::new();
+    let data = flac(&["TITLE=Original"], false);
+    f.put("disc/item.flac", &data);
+    f.put(".hidden.flac", &data);
+    f.put(".hidden/item.flac", &data);
+    f.put("broken.flac", b"fLaC");
+    let original = f.media.join("disc/item.flac");
+    symlink(&original, f.media.join("alias.flac")).unwrap();
+    symlink(&f.state, f.media.join("other")).unwrap();
+    fs::write(f.state.join("outside.flac"), &data).unwrap();
+    let root = storage::Root::bind(&f.media, None).unwrap();
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../state/outside.flac",
+        "disc/../disc/item.flac",
+        "disc",
+        "alias.flac",
+        "other/outside.flac",
+        "x\0y",
+    ] {
+        assert!(root.access(Path::new(bad)).is_err());
+    }
+    assert!(root.access(&original).is_err());
+    assert!(root.entries(Path::new("other")).is_err());
+    let nested = f.media.join("nested");
+    fs::create_dir(&nested).unwrap();
+    assert!(scan(&nested, &f.media, false).is_err());
+    assert!(!nested.join("library.mpx").exists());
+    let db = f.index(false, 1);
+    let page = search(&db, "original");
+    let id = text(&items(&page)[0], "id");
+    let request = read(id, &sha256(&data), 0, 4);
+    assert_eq!(text(&db.request(&request).unwrap(), "data"), "ZkxhQw==");
+
+    // Even the same underlying file with the same signature cannot be
+    // reopened through a substituted intermediate directory symlink.
+    let moved = f.root.join("away");
+    fs::rename(f.media.join("disc"), &moved).unwrap();
+    symlink(&moved, f.media.join("disc")).unwrap();
+    assert!(db.request(&request).is_err());
+    assert!(track(&db, "lyrics", id).is_err());
+    fs::remove_file(f.media.join("disc")).unwrap();
+    fs::rename(&moved, f.media.join("disc")).unwrap();
+    let sig = storage::signature(&original.metadata().unwrap());
+    let result = root.snapshot(Path::new("disc/item.flac"), &sig, |_| {
+        fs::rename(&original, f.root.join("retained")).unwrap();
+        fs::write(&original, &data).unwrap();
+        Ok(7)
+    });
+    assert_eq!(result, Err("changed"));
+}
+
+#[test]
+fn private_state_publication_is_atomic_and_refuses_unsafe_files() {
+    let f = Fixture::new();
+    let path = f.state.join("data");
+    storage::store(&path, b"committed").unwrap();
+    assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+    assert_eq!(
+        storage::publish(&path, |draft| {
+            draft.write_all(b"partial").unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"committed");
+            Err("changed")
+        }),
+        Err("changed")
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"committed");
+    assert_eq!(fs::read_dir(&f.state).unwrap().count(), 1);
+    let alias = f.root.join("alias");
+    symlink(&path, &alias).unwrap();
+    assert!(storage::private_file(&alias).is_err());
+    fs::remove_file(&alias).unwrap();
+    fs::hard_link(&path, &alias).unwrap();
+    assert!(storage::private_file(&path).is_err());
+    fs::remove_file(&alias).unwrap();
+    assert!(storage::private_file(&path).is_ok());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(storage::private_file(&path).is_err());
+}
+
+#[test]
+fn filtered_cursor_uses_last_matching_sequence_and_only_points_to_real_pages() {
+    let f = Fixture::new();
+    let matched = flac(&["TITLE=Café", "ARTIST=Static", "ALBUM=Unit"], false);
+    for path in ["a/1.flac", "b/1.flac"] {
+        f.put(path, &matched);
+    }
+    for path in ["a/0.flac", "a/2.flac", "b/2.flac"] {
+        f.put(path, &flac(&["TITLE=Unrelated"], false));
+    }
+    let db = f.index(false, 5);
+    let all = search(&db, "sta CAFÉ");
+    let hits = items(&all);
+    assert_eq!(hits.len(), 2);
+    assert_eq!(text(&hits[0], "sha256"), text(&hits[1], "sha256"));
+    for key in ["id", "release"] {
+        assert_ne!(text(&hits[0], key), text(&hits[1], key));
+    }
+    assert_eq!(search(&db, "cafe\u{301} sta"), all);
+    assert!(items(&search(&db, "afe")).is_empty());
+    let page = |after: V, limit: usize| {
+        db.request(&object([
+            ("op", "search".into()),
+            ("query", "cafe sta".into()),
+            ("after", after),
+            ("limit", limit.into()),
+        ]))
+        .unwrap()
+    };
+    let first = page(0usize.into(), 1);
+    assert_eq!(items(&first), &hits[..1]);
+    assert_eq!(first.get("next"), hits[0].get("seq"));
+    assert_ne!(first.get("next"), Some(&1usize.into()));
+    let second = page(first.get("next").unwrap().clone(), 1);
+    assert_eq!(items(&second), &hits[1..]);
+    assert_eq!(second.get("next"), Some(&V::Null));
+    assert_eq!(page(0usize.into(), 2), all);
+    assert_eq!(
+        page((i64::MAX as u64).into(), 200),
+        object([("items", V::Array(vec![])), ("next", V::Null)])
+    );
+    let only = db
+        .request(&object([
+            ("op", "search".into()),
+            ("release", hits[1].get("release").unwrap().clone()),
+        ]))
+        .unwrap();
+    assert_eq!(items(&only), &hits[1..]);
+}
+
+#[test]
+fn malformed_requests_are_rejected_without_echoing_input() {
+    let f = Fixture::new();
+    let db = f.index(false, 0);
+    let invalid = object([("ok", false.into()), ("error", "invalid".into())]);
+    for (key, value) in [
+        ("query", V::Null),
+        ("query", "é".repeat(257).into()),
+        ("release", true.into()),
+        ("limit", 0usize.into()),
+        ("limit", 201usize.into()),
+        ("limit", true.into()),
+        ("after", V::Num("-1".into())),
+        ("after", V::Num("0.5".into())),
+        ("after", false.into()),
+        ("after", (1u64 << 63).into()),
+        ("after", "private".into()),
+    ] {
+        let line = object([("op", "search".into()), (key, value)]).stringify();
+        assert_eq!(json::parse(&reply(&db, line.as_bytes())).unwrap(), invalid);
+    }
+    for raw in [b"\xff".as_slice(), b"[", b"{}", br#"{"op":"private"}"#] {
+        assert_eq!(json::parse(&reply(&db, raw)).unwrap(), invalid);
+    }
+    let lookup = reply(&db, br#"{"op":"detail","track":"../private"}"#);
+    assert!(!lookup.contains("private"));
+    assert_eq!(
+        json::parse(&lookup).unwrap().get("ok"),
+        Some(&V::Bool(false))
+    );
+    assert!(items(&search(&db, &"é".repeat(256))).is_empty());
+}
+
+#[test]
+fn wire_ranges_are_exact_and_short_at_eof() {
+    let f = Fixture::new();
+    let data = flac(&["TITLE=Ranges"], true);
+    f.put("record.flac", &data);
+    let db = f.index(false, 1);
+    let page = search(&db, "");
+    let item = &items(&page)[0];
+    let id = text(item, "id");
+    let hash = sha256(&data);
+    let size = data.len() as u64;
+    assert_eq!(text(item, "sha256"), hash);
+    for (offset, count) in [
+        (0, 4),
+        (0, 1 << 20),
+        (3, 1),
+        (4, 31),
+        (21, 7),
+        (size - 2, 7),
+        (size - 1, 1),
+    ] {
+        let response = reply(&db, read(id, &hash, offset, count).stringify().as_bytes());
+        let envelope = json::parse(&response).unwrap();
+        assert_eq!(envelope.get("ok"), Some(&true.into()));
+        let result = envelope.get("result").unwrap();
+        assert_eq!(text(result, "mime"), "audio/flac");
+        assert_eq!(text(result, "sha256"), hash);
+        assert_eq!(result.get("size"), Some(&size.into()));
+        let bytes = unbase64(text(result, "data")).unwrap();
+        assert_eq!(
+            bytes,
+            &data[offset as usize..(offset + count).min(size) as usize]
+        );
+    }
+    for (offset, count, error) in [
+        (0, 0, "invalid"),
+        (0, 1_048_577, "invalid"),
+        (size, 1, "range"),
+        (u64::MAX, 1, "range"),
+    ] {
+        assert_eq!(db.request(&read(id, &hash, offset, count)), Err(error));
+    }
+    assert_eq!(db.request(&read(id, &"0".repeat(64), 0, 1)), Err("changed"));
+}
+
+#[test]
+fn rescan_publishes_one_complete_revision_and_keeps_identity() {
+    let f = Fixture::new();
+    let a = flac(&["TITLE=Before"], false);
+    let b = flac(&["TITLE=After!"], false);
+    assert_eq!(a.len(), b.len());
+    f.put("1.flac", &a);
+    f.put("2.flac", &flac(&["TITLE=Stable"], false));
+    let db = f.index(false, 2);
+    let before = search(&db, "");
+    let first = &items(&before)[0];
+    let id = text(first, "id");
+    let second = text(&items(&before)[1], "id");
+    let library = f.state.join("library.mpx");
+    let sig = storage::signature(&f.media.join("1.flac").metadata().unwrap());
+    assert_eq!(f.scan(false), Ok(2));
+    assert_eq!(search(&f.open(), ""), before);
+    assert_eq!(
+        storage::signature(&f.media.join("1.flac").metadata().unwrap()),
+        sig
+    );
+
+    let committed = fs::read(&library).unwrap();
+    // Replace, rather than rewriting in place, to avoid timestamp granularity.
+    f.put("replacement", &b);
+    fs::rename(f.media.join("replacement"), f.media.join("1.flac")).unwrap();
+    let stale = read(id, &sha256(&a), 0, 4);
+    assert_eq!(db.request(&stale), Err("changed"));
+    f.put("2.flac", b"fLaC");
+    assert!(f.scan(false).is_err());
+    assert_eq!(fs::read(&library).unwrap(), committed);
+    assert_eq!(search(&db, ""), before);
+    assert_eq!(search(&f.open(), ""), before);
+
+    fs::remove_file(f.media.join("2.flac")).unwrap();
+    assert_eq!(f.scan(false), Ok(1));
+    let page = search(&db, "after");
+    assert_eq!(page, search(&f.open(), ""));
+    let changed = &items(&page)[0];
+    assert_eq!(text(changed, "id"), id);
+    assert_ne!(text(changed, "version"), text(first, "version"));
+    assert_eq!(text(changed, "sha256"), sha256(&b));
+    assert_eq!(track(&db, "detail", second), Err("missing"));
+    assert_eq!(db.request(&stale), Err("changed"));
+    assert!(db.request(&read(id, &sha256(&b), 0, 4)).is_ok());
+
+    let saved = f.root.join("saved");
+    fs::rename(&f.media, &saved).unwrap();
+    f.put("1.flac", &a);
+    assert!(f.scan(false).is_err());
+    assert!(db.request(&read(id, &sha256(&b), 0, 4)).is_err());
+    fs::remove_file(f.media.join("1.flac")).unwrap();
+    fs::remove_dir(&f.media).unwrap();
+    fs::rename(saved, &f.media).unwrap();
+    fs::remove_file(f.media.join("1.flac")).unwrap();
+    assert!(f.scan(false).is_err());
+    assert_eq!(search(&f.open(), ""), page);
+}
+
+#[test]
+fn deferred_hash_requires_boolean_prepare_and_tracks_only_its_generation() {
+    let f = Fixture::new();
+    let bytes = flac(&["TITLE=Offline"], false);
+    f.put("test.flac", &bytes);
+    let db = f.index(true, 1);
+    let page = search(&db, "");
+    let entry = &items(&page)[0];
+    let id = text(entry, "id");
+    let hash = sha256(&bytes);
+    assert_eq!(text(entry, "sha256"), "");
+    assert_eq!(text(&track(&db, "detail", id).unwrap(), "sha256"), "");
+    for flag in [false.into(), 1usize.into(), "true".into(), V::Null] {
+        assert_eq!(text(&prepare(&db, id, flag).unwrap(), "sha256"), "");
+    }
+    let request = read(id, &hash, 0, 4);
+    assert_eq!(db.request(&request), Err("changed"));
+    assert_eq!(
+        text(&prepare(&db, id, true.into()).unwrap(), "sha256"),
+        hash
+    );
+    assert_eq!(text(&db.request(&request).unwrap(), "data"), "ZkxhQw==");
+    let saved = f.root.join("detached");
+    fs::rename(&f.media, &saved).unwrap();
+    let offline = f.open();
+    assert_eq!(
+        text(&track(&offline, "detail", id).unwrap(), "sha256"),
+        hash
+    );
+    assert_eq!(items(&search(&offline, "offline")).len(), 1);
+    assert!(offline.request(&request).is_err());
+    fs::rename(saved, &f.media).unwrap();
+    assert_eq!(f.scan(true), Ok(1));
+    assert_eq!(text(&track(&db, "detail", id).unwrap(), "sha256"), hash);
+
+    let next = flac(&["TITLE=Different"], false);
+    f.put("test.flac", &next);
+    assert_eq!(db.request(&request), Err("changed"));
+    assert_eq!(f.scan(true), Ok(1));
+    let detail = track(&db, "detail", id).unwrap();
+    assert_ne!(text(&detail, "version"), text(entry, "version"));
+    assert_eq!(text(&detail, "sha256"), "");
+    assert_eq!(db.request(&request), Err("changed"));
+    assert_eq!(f.scan(false), Ok(1));
+    assert_eq!(
+        text(&items(&search(&db, "different"))[0], "sha256"),
+        sha256(&next)
+    );
+}
+
+#[test]
+fn damaged_snapshot_fails_closed_and_a_valid_replacement_is_seen() {
+    let f = Fixture::new();
+    f.put("one.flac", &flac(&["TITLE=Retained"], false));
+    let db = f.index(false, 1);
+    let expected = search(&db, "");
+    let path = f.state.join("library.mpx");
+    let bytes = fs::read(&path).unwrap();
+    let mut damaged = bytes.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    let query = object([("op", "search".into())]);
+    for malformed in [&damaged[..], &bytes[..bytes.len() - 1]] {
+        storage::store(&path, malformed).unwrap();
+        assert!(Engine::open(&f.state).is_err());
+        assert!(db.request(&query).is_err());
+        assert!(f.scan(false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), malformed);
+    }
+    storage::store(&path, &bytes).unwrap();
+    assert_eq!(db.request(&query).unwrap(), expected);
+}
+
+#[test]
+fn detail_preserves_tags_artist_groups_whole_credits_and_lyrics_prefer_embedded() {
+    let f = Fixture::new();
+    f.put(
+        "set/1.flac",
+        &flac(
+            &[
+                "TITLE=One",
+                "ALBUM=Batch",
+                "ARTIST=Unit",
+                "DISCNUMBER=02/2",
+                "TRACKNUMBER=03/9",
+                "GENRE=Beta",
+                "genre=Alpha",
+                "DATE=2020-01-02",
+                "COMPOSER=Credit",
+                "LABEL=Label",
+                "ARTISTBIO=Bio",
+                "LYRICS-eng=  embedded field\r\n",
+            ],
+            true,
+        ),
+    );
+    f.put(
+        "set/2.flac",
+        &flac(
+            &[
+                "TITLE=Two",
+                "ALBUM=Batch",
+                "ARTIST=Other",
+                "ALBUMARTIST=Unit",
+                "GENRE=Beta",
+                "DATE=2019",
+                "LYRICS_URL=ignored",
+            ],
+            false,
+        ),
+    );
+    f.put("set/1.lrc", b"ignored");
+    f.put("set/2.LRC", b"\xef\xbb\xbfsidecar field\r\n");
+    f.put("else/3.flac", &flac(&["ARTIST=Unit Longer"], false));
+    let db = f.index(false, 3);
+    let page = search(&db, "one");
+    let item = &items(&page)[0];
+    assert!(item.get("tags").is_none());
+    let id = text(item, "id");
+    let detail = track(&db, "detail", id).unwrap();
+    for record in [item, &detail] {
+        for key in ["path", "root", "sig", "folder", "words"] {
+            assert!(record.get(key).is_none());
+        }
+        assert_eq!(record.get("disc_no"), Some(&2usize.into()));
+        assert_eq!(record.get("track_no"), Some(&3usize.into()));
+        assert_eq!(text(record.get("audio").unwrap(), "codec"), "flac");
+    }
+    let tags = detail.get("tags").unwrap();
+    assert_eq!(
+        tags.get("genre"),
+        Some(&json::parse(r#"["Beta","Alpha"]"#).unwrap())
+    );
+    let artist = db
+        .request(&object([
+            ("op", "artist".into()),
+            ("name", "  uNiT ".into()),
+        ]))
+        .unwrap();
+    for (key, expected) in [
+        ("tracks", "2"),
+        ("releases", "1"),
+        ("years", r#"["2019","2020"]"#),
+        ("genres", r#"["Alpha","Beta"]"#),
+        ("labels", r#"["Label"]"#),
+        ("credits", r#"["Composer — Credit"]"#),
+        ("links", "[]"),
+    ] {
+        assert_eq!(
+            artist.get(key),
+            Some(&json::parse(expected).unwrap()),
+            "{key}"
+        );
+    }
+    assert_eq!(text(&artist, "bio"), "Bio");
+    let second = search(&db, "two");
+    let other = text(&items(&second)[0], "id");
+    for (key, source, body) in [
+        (id, "embedded", "  embedded field\r\n"),
+        (other, "sidecar", "sidecar field\r\n"),
+    ] {
+        assert_eq!(
+            track(&db, "lyrics", key),
+            Ok(object([("source", source.into()), ("text", body.into())]))
+        );
+    }
+    fs::remove_file(f.media.join("set/2.LRC")).unwrap();
+    assert_eq!(
+        text(&track(&db, "lyrics", other).unwrap(), "source"),
+        "none"
+    );
+}
+
+#[test]
+fn cover_lookup_prefers_embedded_rejects_stale_and_checks_stored_bytes() {
+    let f = Fixture::new();
+    f.put("a.flac", &flac(&["TITLE=Embedded"], true));
+    f.put("b.flac", &flac(&["TITLE=Folder"], false));
+    f.put("COVER.JPG", JPEG);
+    let db = f.index(false, 2);
+    let cover = |hash: &str| db.request(&object([("op", "cover".into()), ("hash", hash.into())]));
+    for (name, bytes, mime) in [
+        ("embedded", PNG, "image/png"),
+        ("folder", JPEG, "image/jpeg"),
+    ] {
+        let entry = search(&db, name);
+        let hash = text(&items(&entry)[0], "cover");
+        assert_eq!(hash, sha256(bytes));
+        let image = cover(hash).unwrap();
+        assert_eq!(text(&image, "mime"), mime);
+        assert_eq!(unbase64(text(&image, "data")).unwrap(), bytes);
+    }
+    fs::remove_file(f.media.join("COVER.JPG")).unwrap();
+    assert_eq!(f.scan(false), Ok(2));
+    assert_eq!(
+        items(&search(&db, "folder"))[0].get("cover"),
+        Some(&V::Null)
+    );
+    assert_eq!(cover(&sha256(JPEG)), Err("missing"));
+    let hash = sha256(PNG);
+    storage::store(&f.state.join("art").join(&hash), JPEG).unwrap();
+    assert_eq!(cover(&hash), Err("changed"));
+}
+
+const LEGACY_ID: &str = "0123456789abcdef0123456789abcdef";
+
+// The exporter sends one room header followed by path digests, never paths.
+fn header(identity: &str, count: usize, entries: usize) -> String {
+    let room = object([
+        ("rev", 7usize.into()),
+        ("track", V::Null),
+        ("owner", V::Null),
+        ("playing", false.into()),
+        ("queue", V::Array(vec![LEGACY_ID.into(), LEGACY_ID.into()])),
+    ]);
+    object([
+        ("room", room),
+        ("count", count.into()),
+        ("entries", entries.into()),
+        ("identity", identity.into()),
+    ])
+    .stringify()
+}
+
+fn mapping(path: &str, id: &str, seq: u64, present: bool) -> String {
+    object([
+        ("path", sha256(path.as_bytes()).into()),
+        ("id", id.into()),
+        ("seq", seq.into()),
+        ("present", present.into()),
+        ("sig", "0/0/0/0/0".into()),
+        ("sha256", "a".repeat(64).into()),
+    ])
+    .stringify()
+}
+
+#[test]
+fn import_preserves_ids_and_queue_but_recomputes_stale_hashes_once() {
+    let f = Fixture::new();
+    let name = "set/entry.flac";
+    let bytes = flac(&["TITLE=Mapped"], false);
+    f.put(name, &bytes);
+    f.put("other.flac", &flac(&["TITLE=Extra"], false));
+    let m = f.media.metadata().unwrap();
+    let identity = format!("{}/{}", m.dev(), m.ino());
+    let manifest = format!(
+        "{}\n{}\n",
+        header(&identity, 1, 1),
+        mapping(name, LEGACY_ID, 17, true)
+    );
+    storage::store(&f.state.join("migration.mpx"), manifest.as_bytes()).unwrap();
+    let db = f.index(false, 2);
+    let detail = track(&db, "detail", LEGACY_ID).unwrap();
+    assert_eq!(text(&detail, "title"), "Mapped");
+    assert_eq!(detail.get("seq"), Some(&17usize.into()));
+    assert_eq!(text(&detail, "sha256"), sha256(&bytes));
+    let state = object([("op", "state".into())]);
+    let imported = db.request(&state).unwrap();
+    assert_eq!(imported.get("rev"), Some(&7usize.into()));
+    assert_eq!(
+        imported.get("queue"),
+        Some(&V::Array(vec![LEGACY_ID.into(), LEGACY_ID.into()]))
+    );
+    let changed = db
+        .request(&object([
+            ("op", "control".into()),
+            ("action", "clear".into()),
+            ("client", "test".into()),
+            ("rev", 7usize.into()),
+        ]))
+        .unwrap();
+    assert_eq!(changed.get("rev"), Some(&8usize.into()));
+    let reopened = f.index(false, 2);
+    assert_eq!(reopened.request(&state).unwrap(), changed);
+    assert_eq!(track(&reopened, "detail", LEGACY_ID).unwrap(), detail);
+}
+
+#[test]
+fn incomplete_duplicate_or_foreign_mappings_cannot_publish_partial_state() {
+    let f = Fixture::new();
+    f.put("one.flac", &flac(&["TITLE=One"], false));
+    f.put("two.flac", &flac(&["TITLE=Two"], false));
+    let identity = storage::identity(&f.media.metadata().unwrap());
+    let one = header(&identity, 1, 1);
+    let two = header(&identity, 2, 2);
+    let first = mapping("one.flac", LEGACY_ID, 3, true);
+    let other_id = "b".repeat(32);
+    for (case, data) in [
+        format!("{}\n{first}\n", header("0/0", 1, 1)),
+        format!("{two}\n{first}\n"),
+        format!("{one}\n{first}"),
+        format!(
+            "{one}\n{}\n",
+            first.replace("\"present\":true", "\"present\":1")
+        ),
+        format!("{one}\n{}\n", first.replace("\"seq\":3", "\"seq\":\"3\"")),
+        format!("{}\n{first}\n", header(&identity, 1, 2)),
+        format!("{}\n{first}\n", header(&identity, 0, 1)),
+        format!("{one}\n{}\n", mapping("unknown.flac", LEGACY_ID, 3, true)),
+        format!("{one}\n{}\n", mapping("one.flac", LEGACY_ID, 0, true)),
+        format!("{one}\n{}\n", mapping("one.flac", LEGACY_ID, 1 << 53, true)),
+        format!(
+            "{two}\n{first}\n{}\n",
+            mapping("two.flac", LEGACY_ID, 7, true)
+        ),
+        format!(
+            "{two}\n{first}\n{}\n",
+            mapping("one.flac", &other_id, 7, true)
+        ),
+        format!(
+            "{two}\n{first}\n{}\n",
+            mapping("two.flac", &other_id, 3, true)
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // A rejected import may have left a pending transaction. A subsequent
+        // case must fail on its own data, not on that earlier transaction.
+        let dest = f.root.join(format!("invalid-{case}"));
+        storage::state_dir(&dest).unwrap();
+        storage::store(&dest.join("migration.mpx"), data.as_bytes()).unwrap();
+        assert!(scan(&dest, &f.media, false).is_err());
+        for name in ["library.mpx", "room.json"] {
+            assert!(!dest.join(name).exists());
+        }
+    }
+}
+
+#[test]
+fn restoring_a_temporarily_absent_path_preserves_queue_references() {
+    let f = Fixture::new();
+    f.put("anchor.flac", &flac(&["TITLE=Anchor"], false));
+    f.put("item.flac", &flac(&["TITLE=Returning"], false));
+    let db = f.index(false, 2);
+    let page = search(&db, "returning");
+    let id = text(&items(&page)[0], "id");
+    db.request(&object([
+        ("op", "control".into()),
+        ("action", "enqueue".into()),
+        ("client", "test".into()),
+        ("rev", 0usize.into()),
+        ("track", id.into()),
+    ]))
+    .unwrap();
+
+    let path = f.media.join("item.flac");
+    let saved = f.root.join("detached");
+    fs::rename(&path, &saved).unwrap();
+    assert_eq!(f.scan(false), Ok(1));
+    assert!(items(&search(&db, "returning")).is_empty());
+    assert_eq!(track(&db, "detail", id), Err("missing"));
+    fs::rename(saved, path).unwrap();
+    let restored = f.index(false, 2);
+    let state = restored.request(&object([("op", "state".into())])).unwrap();
+    assert_eq!(state.get("queue"), Some(&V::Array(vec![id.into()])));
+    let found = search(&restored, "returning");
+    assert_eq!(items(&found).len(), 1);
+    assert!(
+        text(&items(&found)[0], "id") == id,
+        "restoring the path orphaned its queued ID"
+    );
+    assert!(track(&db, "detail", id).is_ok());
+}
+
+#[test]
+fn deleting_a_previous_page_does_not_silently_skip_surviving_items() {
+    let f = Fixture::new();
+    for name in ["a", "b", "c"] {
+        f.put(
+            &format!("{name}.flac"),
+            &flac(&[&format!("TITLE={name}")], false),
+        );
+    }
+    let db = f.index(false, 3);
+    let page = |after: V, limit: usize| {
+        db.request(&object([
+            ("op", "search".into()),
+            ("after", after),
+            ("limit", limit.into()),
+        ]))
+    };
+    let first = page(0usize.into(), 1).unwrap();
+    let removed = text(&items(&first)[0], "title");
+    assert!(matches!(removed, "a" | "b" | "c"));
+    let cursor = first.get("next").unwrap().clone();
+    assert_ne!(cursor, V::Null);
+    fs::remove_file(f.media.join(format!("{removed}.flac"))).unwrap();
+    assert_eq!(f.scan(false), Ok(2));
+    let remaining = search(&db, "");
+    assert_eq!(items(&remaining).len(), 2);
+    // Explicit invalidation also lets the reader restart at the first page.
+    match page(cursor, 200) {
+        Err("changed") => {}
+        result => assert!(
+            result == Ok(remaining),
+            "continuation omitted a surviving item"
+        ),
+    }
+}
+
+#[test]
+fn prepared_digest_is_visible_to_browsing_clients_after_reopen() {
+    let f = Fixture::new();
+    let bytes = flac(&["TITLE=Browse"], false);
+    f.put("item.flac", &bytes);
+    let db = f.index(true, 1);
+    let page = search(&db, "");
+    let id = text(&items(&page)[0], "id");
+    let hash = sha256(&bytes);
+    assert_eq!(
+        text(&prepare(&db, id, true.into()).unwrap(), "sha256"),
+        hash
+    );
+    let reopened = f.open();
+    assert!(reopened.request(&read(id, &hash, 0, 4)).is_ok());
+    let result = search(&reopened, "browse");
+    let row = &items(&result)[0];
+    assert_eq!(text(row, "id"), id);
+    assert!(
+        text(row, "sha256") == hash,
+        "search still marks an already readable copy as unprepared"
+    );
+}
+
+#[test]
+fn private_index_and_shared_volume_have_distinct_child_permissions() {
+    let f = Fixture::new();
+    let new = f.root.join("new");
+    storage::state_dir(&new).unwrap();
+    assert_eq!(new.metadata().unwrap().mode() & 0o777, 0o700);
+    let alias = f.root.join("alias");
+    symlink(&new, &alias).unwrap();
+    assert!(storage::state_dir(&alias).is_err());
+    assert!(storage::state_dir(&alias.join("child")).is_err());
+    assert!(!new.join("child").exists());
+    for mode in [0o770, 0o777, 0o2772] {
+        fs::set_permissions(&f.state, fs::Permissions::from_mode(mode)).unwrap();
+        assert!(storage::state_dir(&f.state).is_err());
+        assert!(storage::store(&f.state.join("denied"), b"x").is_err());
+        assert!(!f.state.join("denied").exists());
+    }
+    fs::set_permissions(&f.state, fs::Permissions::from_mode(0o2770)).unwrap();
+    // Filesystems can strip setgid. A resulting 0770 must still be refused.
+    extern "C" {
+        fn getegid() -> u32;
+    }
+    let metadata = f.state.metadata().unwrap();
+    if metadata.mode() & 0o7777 != 0o2770 || metadata.gid() != unsafe { getegid() } {
+        assert!(storage::state_dir(&f.state).is_err());
+        fs::set_permissions(&f.state, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    storage::state_dir(&f.state).unwrap();
+    f.put("item.flac", &flac(&["TITLE=Volume"], false));
+    let db = f.index(false, 1);
+    assert!(db.request(&object([("op", "state".into())])).is_ok());
+    assert_eq!(
+        f.state.join("library.mpx").metadata().unwrap().mode() & 0o777,
+        0o600
+    );
+    for dir in ["art", "verified"] {
+        let child = f.state.join(dir);
+        assert_eq!(child.metadata().unwrap().mode() & 0o077, 0);
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o2770)).unwrap();
+        assert!(storage::subdir(&child).is_err());
+        assert!(f.scan(false).is_err());
+        fs::set_permissions(child, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+#[test]
+fn migration_seeds_historical_ids_and_the_largest_cursor_before_scanning() {
+    let f = Fixture::new();
+    // The new path sorts first. The largest exported sequence belongs to a
+    // temporarily unavailable entry referenced twice in the saved queue.
+    f.put("a.flac", &flac(&["TITLE=New"], false));
+    f.put("z.flac", &flac(&["TITLE=Existing"], false));
+    let identity = storage::identity(&f.media.metadata().unwrap());
+    let present_id = "b".repeat(32);
+    let manifest = format!(
+        "{}\n{}\n{}\n",
+        header(&identity, 1, 2),
+        mapping("z.flac", &present_id, 17, true),
+        mapping("gone.flac", LEGACY_ID, 91, false)
+    );
+    storage::store(&f.state.join("migration.mpx"), manifest.as_bytes()).unwrap();
+    let db = f.index(false, 2);
+    let page = search(&db, "");
+    let rows = items(&page);
+    assert_eq!(text(&rows[0], "id"), present_id);
+    assert_eq!(rows[0].get("seq"), Some(&17usize.into()));
+    let new_seq = rows[1].get("seq").and_then(V::as_u64).unwrap();
+    assert!(new_seq > 91);
+    assert_eq!(track(&db, "detail", LEGACY_ID), Err("missing"));
+    assert_eq!(f.scan(false), Ok(2));
+    f.put("gone.flac", &flac(&["TITLE=Restored"], false));
+    let reopened = f.index(false, 3);
+    let state = reopened.request(&object([("op", "state".into())])).unwrap();
+    assert_eq!(
+        state.get("queue"),
+        Some(&V::Array(vec![LEGACY_ID.into(), LEGACY_ID.into()]))
+    );
+    let next = db
+        .request(&object([
+            ("op", "search".into()),
+            ("after", 17usize.into()),
+            ("limit", 1usize.into()),
+        ]))
+        .unwrap();
+    assert_eq!(text(&items(&next)[0], "id"), LEGACY_ID);
+    assert_eq!(next.get("next"), Some(&91usize.into()));
+    assert_eq!(
+        track(&reopened, "detail", LEGACY_ID).unwrap().get("seq"),
+        Some(&91usize.into())
+    );
+    assert_eq!(
+        items(&search(&reopened, "new"))[0].get("seq"),
+        Some(&new_seq.into())
+    );
+}
+
+#[test]
+fn invalid_return_does_not_consume_the_saved_identity_or_cursor() {
+    let f = Fixture::new();
+    f.put("a.flac", &flac(&["TITLE=Anchor"], false));
+    f.put("b.flac", &flac(&["TITLE=Absent"], false));
+    let db = f.index(false, 2);
+    let old = search(&db, "absent");
+    let before = &items(&old)[0];
+    fs::remove_file(f.media.join("b.flac")).unwrap();
+    assert_eq!(f.scan(false), Ok(1));
+    // A partial transfer can be skipped or fail the scan. In either case
+    // the next successful scan must still recover the original identity.
+    f.put("b.flac", b"fLaC");
+    assert!(matches!(f.scan(false), Ok(1) | Err("invalid" | "changed")));
+    assert_eq!(track(&db, "detail", text(before, "id")), Err("missing"));
+    f.put("b.flac", &flac(&["TITLE=Recovered"], false));
+    let restored = f.index(false, 2);
+    let found = search(&restored, "recovered");
+    let after = &items(&found)[0];
+    for key in ["id", "seq"] {
+        assert_eq!(after.get(key), before.get(key));
+    }
+    assert_ne!(after.get("version"), before.get("version"));
+}
+
+#[test]
+fn nonregular_substitution_cannot_silently_mark_a_record_absent() {
+    let f = Fixture::new();
+    f.put("anchor.flac", &flac(&["TITLE=Anchor"], false));
+    f.put("d/item.flac", &flac(&["TITLE=Original"], false));
+    let db = f.index(false, 2);
+    let root = storage::Root::bind(&f.media, None).unwrap();
+    let rel = Path::new("d/item.flac");
+    assert!(storage::check_missing(&root, rel).is_err());
+    assert!(storage::check_missing(&root, Path::new("../outside")).is_err());
+    let item = f.media.join(rel);
+    let saved = f.root.join("saved");
+    let before = search(&db, "");
+    let refused = || {
+        assert!(storage::check_missing(&root, rel).is_err());
+        assert!(f.scan(false).is_err());
+        assert_eq!(search(&f.open(), ""), before);
+    };
+    fs::rename(&item, &saved).unwrap();
+    assert!(storage::check_missing(&root, rel).is_ok());
+    symlink(&saved, &item).unwrap();
+    refused();
+    fs::remove_file(&item).unwrap();
+    symlink("dangling", &item).unwrap();
+    refused();
+    fs::remove_file(&item).unwrap();
+    fs::create_dir(&item).unwrap();
+    refused();
+    fs::remove_dir(&item).unwrap();
+    fs::remove_dir(f.media.join("d")).unwrap();
+    symlink(&f.root, f.media.join("d")).unwrap();
+    refused();
+    fs::remove_file(f.media.join("d")).unwrap();
+    assert!(storage::check_missing(&root, rel).is_ok());
+    assert_eq!(f.scan(false), Ok(1));
+    assert_eq!(items(&search(&db, "")).len(), 1);
+}
+
+#[test]
+fn same_signature_migration_does_not_certify_supplied_digests_or_exhaust_cursors() {
+    let f = Fixture::new();
+    let name = "entry.flac";
+    let bytes = flac(&["ARTIST=Collector", "TITLE=Root"], false);
+    f.put(name, &bytes);
+    let identity = storage::identity(&f.media.metadata().unwrap());
+    let sig = storage::signature(&f.media.join(name).metadata().unwrap());
+    let map = mapping(name, LEGACY_ID, 9_007_199_254_740_991, true).replace("0/0/0/0/0", &sig);
+    let manifest = format!("{}\n{map}\n", header(&identity, 1, 1));
+    storage::store(&f.state.join("migration.mpx"), manifest.as_bytes()).unwrap();
+    let db = f.index(false, 1);
+    let item = track(&db, "detail", LEGACY_ID).unwrap();
+    assert_eq!(text(&item, "sha256"), sha256(&bytes));
+    assert_eq!(text(&item, "album"), "source");
+    let expected = sha256(br#"[".", "source", "Collector", "", ""]"#);
+    assert_eq!(text(&item, "release"), &expected[..32]);
+    let path = f.state.join("library.mpx");
+    let before = fs::read(&path).unwrap();
+    f.put("another.flac", &flac(&["TITLE=Second"], false));
+    assert_eq!(f.scan(false), Err("range"));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(track(&f.open(), "detail", LEGACY_ID).unwrap(), item);
+}
+
+#[test]
+fn migration_rejects_unknown_track_in_room() {
+    let f = Fixture::new();
+    f.put("one.flac", &flac(&["TITLE=First"], false));
+    let identity = storage::identity(&f.media.metadata().unwrap());
+    let manifest = format!(
+        "{}\n{}\n",
+        header(&identity, 1, 1),
+        mapping("one.flac", &"b".repeat(32), 1, true)
+    );
+    storage::store(&f.state.join("migration.mpx"), manifest.as_bytes()).unwrap();
+    assert_eq!(f.scan(false), Err("changed"));
+    assert!(!f.state.join("library.mpx").exists());
+    assert!(!f.state.join("room.json").exists());
+}
+
+#[test]
+fn organized_rows_follow_the_version_not_only_the_path() {
+    let f = Fixture::new();
+    f.put("first.flac", &flac(&["TITLE=Before"], false));
+    let db = f.index(true, 1);
+    let before = search(&db, "before");
+    let original = &items(&before)[0];
+    let req = json::parse(r#"{"op":"organize","field":"genre","limit":40}"#).unwrap();
+    let first = db.request(&req).unwrap();
+    let version = |reply: &V| reply.get("versions").unwrap().as_array().unwrap()[0].clone();
+    assert_eq!(Some(&version(&first)), original.get("version"));
+    f.put("first.flac", &flac(&["TITLE=Replacement"], false));
+    f.scan(true).unwrap();
+    let next = db.request(&req).unwrap();
+    assert_eq!(first.get("ids"), next.get("ids"));
+    assert_ne!(version(&first), version(&next));
+    assert_eq!(
+        original.get("catalog_generation"),
+        first.get("catalog_generation")
+    );
+    assert_ne!(
+        next.get("catalog_generation"),
+        first.get("catalog_generation")
+    );
+    assert_ne!(first.get("revision"), next.get("revision"));
+}
+
+#[test]
+fn organizer_failure_does_not_prevent_preparing_or_reading_source_audio() {
+    let f = Fixture::new();
+    let bytes = flac(&["TITLE=Available"], false);
+    f.put("original.flac", &bytes);
+    let db = f.index(true, 1);
+    let page = search(&db, "available");
+    let id = text(&items(&page)[0], "id");
+    storage::store(&f.state.join("organize.mpx"), b"damaged override").unwrap();
+    let detail = db
+        .request(&object([
+            ("op", "detail".into()),
+            ("track", id.into()),
+            ("prepare", true.into()),
+        ]))
+        .unwrap();
+    assert_eq!(detail.get("source_tags_only"), Some(&true.into()));
+    assert_eq!(text(&detail, "sha256"), sha256(&bytes));
+    let res = db.request(&read(id, &sha256(&bytes), 0, 4)).unwrap();
+    assert_eq!(unbase64(text(&res, "data")).unwrap(), b"fLaC");
+    assert!(db
+        .request(&json::parse(r#"{"op":"organize","field":"genre"}"#).unwrap())
+        .is_err());
+    assert_eq!(
+        fs::read(f.state.join("organize.mpx")).unwrap(),
+        b"damaged override"
+    );
+}

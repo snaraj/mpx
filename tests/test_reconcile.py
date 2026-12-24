@@ -1,5 +1,9 @@
 from copy import deepcopy
+import hashlib
 import json
+from pathlib import Path
+import subprocess
+import tempfile
 from unittest import TestCase, mock
 
 from deploy import reconcile as r
@@ -9,18 +13,110 @@ class DeliveryTests(TestCase):
     def setUp(self):
         self.pin = dict(source='a'*40, image='localhost/mpx@sha256:'+'f'*64, manifest='b'*64, archive='c'*64)
         meta = dict(labels=r.LABELS, namespace='mpx', name=r.NAME)
-        self.policy = dict(kind='NetworkPolicy', metadata=meta, spec=dict(
+        self.policy = dict(apiVersion='networking.k8s.io/v1', kind='NetworkPolicy', metadata=meta, spec=dict(
             podSelector=dict(matchLabels=r.LABELS), policyTypes=['Ingress','Egress'], ingress=[], egress=[]))
-        c = dict(image=self.pin['image'], securityContext=dict(capabilities=dict(drop=['ALL'])))
+        c = dict(name='mpx', image=self.pin['image'], imagePullPolicy='Never', workingDir='/app',
+                 command=['/app/mpx'], env=[dict(name='TMPDIR', value='/tmp'), dict(name='HOME', value='/tmp')],
+                 readinessProbe=dict(exec=dict(command=['/app/mpx', 'health']), periodSeconds=15,
+                                     timeoutSeconds=5, failureThreshold=3),
+                 securityContext=dict(capabilities=dict(drop=['ALL'])))
         spec = dict(containers=[c], automountServiceAccountToken=False)
-        self.deploy = dict(kind='Deployment', metadata=meta, spec=dict(
+        self.deploy = dict(apiVersion='apps/v1', kind='Deployment', metadata=meta, spec=dict(
             replicas=1, template=dict(metadata=dict(labels=r.LABELS), spec=spec)))
 
     def test_pin_only_accepts_full_digests(self):
         self.assertEqual(r.read_pin(json.dumps(self.pin)), self.pin)
-        for key, value in [('image','localhost/mpx:latest'), ('source','HEAD'), ('manifest',''), ('other',True)]:
+        for key, value in [('image','localhost/mpx:latest'), ('source','HEAD'), ('manifest',''),
+                           ('archive', '0'*63), ('archive', None), ('image', True), ('other',True)]:
             with self.assertRaises(ValueError):
                 r.read_pin(json.dumps(dict(self.pin, **{key:value})))
+        with self.assertRaises(ValueError):
+            r.read_pin('{"source":"other",'+json.dumps(self.pin)[1:])
+
+    def test_render_rejects_runtime_overrides_even_with_matching_pin(self):
+        raw = b'rendered chart'
+        pin = dict(self.pin, manifest=hashlib.sha256(raw).hexdigest())
+
+        def render():
+            items = [self.policy, self.deploy]
+            parsed = '\n'.join(map(json.dumps, items)).encode()
+            with mock.patch.object(r, 'execute', side_effect=[raw, parsed]):
+                return r.render(pin)
+
+        self.assertEqual(render(), [self.policy, self.deploy])
+        container = self.deploy['spec']['template']['spec']['containers'][0]
+        for extra in (dict(command=['/usr/bin/python3']), dict(args=['serve']), dict(env=[]),
+                      dict(imagePullPolicy='Always'), dict(workingDir='/tmp'), dict(image='other'),
+                      dict(readinessProbe=dict(container['readinessProbe'], exec=dict(command=['/app/mpx','check'])))):
+            with mock.patch.dict(container, extra), self.assertRaises(ValueError):
+                render()
+
+    def test_health_and_real_proxy_page_required(self):
+        good = b'{"ok":true,"result":{"items":[],"next":null}}\n'
+        with mock.patch.object(r, 'execute', side_effect=[b'', good]) as execute:
+            r.verify_resident('fixture')
+        self.assertEqual(execute.call_args_list, [
+            mock.call('fixture', 'run', 'kubectl -n mpx exec deployment/library-mpx -c mpx -- /app/mpx health',
+                      timeout=15),
+            mock.call('fixture', 'run', 'kubectl -n mpx exec -i deployment/library-mpx -c mpx -- /app/mpx proxy',
+                      data=b'{"op":"search","after":9223372036854775807,"limit":1}\n', timeout=15)])
+        for bad in (good.rstrip(), good + good, b'{"ok":true}\n', good.replace(b'true', b'1'),
+                    good.replace(b'[]', b'[{}]'), b' ' * 300 + good):
+            with mock.patch.object(r, 'execute', side_effect=[b'', bad]), self.assertRaises(ValueError):
+                r.verify_resident('fixture')
+
+    def test_promotion_binds_signed_source_and_successful_smoke_to_archive(self):
+        with mock.patch.object(r, 'execute', side_effect=[b'fixture archive', b'']) as execute:
+            r.promote('fixture', self.pin)
+        source = self.pin['source']
+        checksum = hashlib.sha256(b'fixture archive').hexdigest()
+        first, second = execute.call_args_list
+        self.assertEqual(first, mock.call('git', '--no-replace-objects', 'archive', '--format=tar', source))
+        self.assertEqual(second.args, ('fixture', 'run', '/bin/sh -s -- '+source+' '+checksum+' '+
+                                       self.pin['archive']+' '+self.pin['image']))
+        script = second.kwargs['data'].decode().replace('sudo -n ', 'operator ')
+        self.assertNotIn('sudo', script)
+        # Run the stage selection and gating logic with no actual transport,
+        # privileged command, cluster, or image store.
+        harness = r'''
+sha256sum() {
+  read -r digest file
+  case "$file" in
+    source.tar) test "$digest" = "$source_hash" && test "$(cat "$file")" = source ;;
+    image.tar) test "$digest" = "$image_hash" && test "$(cat "$file")" = image ;;
+    *) return 1 ;;
+  esac
+}
+operator() {
+  case "$*" in
+    'ctr -n mpx-dev images ls') test "$present" = yes && echo "$reference type ${reference#*@}" ;;
+    'ctr -n k8s.io images import --digests --local image.tar') : > imported ;;
+    'ctr -n k8s.io images ls')
+      echo "localhost/mpx:$revision type ${reference#*@}"
+      echo "$reference type ${reference#*@}" ;;
+    'crictl inspecti '*) echo inspected ;;
+    *) return 1 ;;
+  esac
+}
+jq() { grep -qx inspected; }
+'''
+        fields = [source, checksum, self.pin['archive'], self.pin['image']]
+        for failure in ('', 'missing', 'wrong-pin', 'changed-source', 'changed-image', 'unregistered'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as home:
+                stage = Path(home)/'.local/share/mpx/builds'/(source+'.abcdefgh')
+                stage.mkdir(parents=True)
+                (stage/'source.tar').write_text('bad' if failure == 'changed-source' else 'source')
+                (stage/'image.tar').write_text('bad' if failure == 'changed-image' else 'image')
+                if failure != 'missing':
+                    marker = ['different', *fields[1:]] if failure == 'wrong-pin' else fields
+                    (stage/'smoke.ok').write_text('\n'.join(marker)+'\n')
+                env = dict(HOME=home, PATH='/usr/bin:/bin', revision=source, source_hash=checksum,
+                           image_hash=self.pin['archive'], reference=self.pin['image'],
+                           present='no' if failure == 'unregistered' else 'yes')
+                proc = subprocess.run(['/bin/sh', '-c', harness+script, 'promote', *fields],
+                                      env=env, cwd=home, capture_output=True, timeout=5)
+                self.assertEqual(proc.returncode == 0, not failure)
+                self.assertEqual((stage/'imported').exists(), not failure)
 
     def test_reject_unsigned_or_substituted_content(self):
         with mock.patch.object(r,'execute',return_value=b'changed'):
@@ -28,6 +124,43 @@ class DeliveryTests(TestCase):
                 r.render(self.pin)
         with self.assertRaises(ValueError):
             r.verify_git('main', '/absent')
+
+    def test_only_signed_source_and_its_signed_pin_child_can_promote(self):
+        revision = 'd'*40
+        source = self.pin['source']
+        for failure in ('', 'pin', 'source', 'parent', 'changes'):
+            with self.subTest(failure=failure):
+                signed = []
+
+                def git(*args):
+                    if 'verify-commit' in args:
+                        self.assertEqual(args[:4], ('-c', 'gpg.format=ssh', '-c',
+                                                   'gpg.ssh.allowedSignersFile=/policy'))
+                        signed.append(args[-1])
+                        if (failure == 'pin' and args[-1] == revision or
+                                failure == 'source' and args[-1] == source):
+                            raise subprocess.CalledProcessError(1, 'fixture')
+                        return ''
+                    if args[0] == 'rev-parse':
+                        return 'shared tree'
+                    if args[0] == 'status':
+                        return ''
+                    if args[0] == 'show':
+                        self.assertEqual(args[1], revision+':'+r.PIN)
+                        return json.dumps(self.pin)
+                    if args[0] == 'rev-list':
+                        return revision+' '+('e'*40 if failure == 'parent' else source)
+                    if args[0] == 'diff':
+                        return r.PIN + ('\nsrc/main.rs' if failure == 'changes' else '')
+                    self.fail('Unexpected Git operation')
+
+                with mock.patch.object(r, 'git', side_effect=git), mock.patch.object(Path, 'is_file', return_value=True):
+                    if failure:
+                        with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                            r.verify_git(revision, '/policy')
+                    else:
+                        self.assertEqual(r.verify_git(revision, '/policy'), self.pin)
+                        self.assertEqual(signed, [revision, source])
 
     def test_negative_admission(self):
         for extra in (dict(ports=[{}]), dict(envFrom=[{}]), dict(args=['sh']),
@@ -92,8 +225,6 @@ class DeliveryTests(TestCase):
         obj['metadata']['managedFields'].append(dict(entry, manager='other'))
         with self.assertRaises(ValueError):
             r.owner(obj)
-        import tempfile
-        from pathlib import Path
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(r, 'OPERATOR_LOCK', Path(tmp)/'exclusive.lock'):
                 with r.single_writer():
@@ -104,8 +235,6 @@ class DeliveryTests(TestCase):
 
     def test_private_storage_roots_and_binding(self):
         import os
-        import tempfile
-        from pathlib import Path
         local = {'node':'target', 'hostname':'label', 'class':'dedicated',
                  'mpx-media':['/samples','pv1','claim1'], 'mpx-catalog':['/state','pv2','claim2']}
         with tempfile.TemporaryDirectory() as tmp:

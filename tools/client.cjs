@@ -7,6 +7,7 @@ const root = path.resolve(__dirname,'..');
 const origin = 'https://mpx.invalid';
 const folderOrigin = 'https://folder.mpx.invalid';
 const files = {
+  '/organize.js':'organize.js','/organize.css':'organize.css',
   '/explore.js':'explore.js','/lists.js':'lists.js','/explore.css':'explore.css',
   '/lists.css':'lists.css','/sources.js':'sources.js','/':'index.html','/style.css':'style.css','/app.js':'app.js','/local.js':'local.js'};
 const mime = {css:'text/css',js:'text/javascript',html:'text/html'};
@@ -171,7 +172,7 @@ async function attach(context,hosted,folder=null) {
         const data = req.postData();
         if(!data || Buffer.byteLength(data)>65535) return send(400);
         const request = JSON.parse(data);
-        if(!['search','control','state','detail','artist','lyrics'].includes(request.op)) return send(400);
+        if(!['search','control','state','detail','artist','lyrics','organize'].includes(request.op)) return send(400);
         const reply = await bridge.call(request);
         return send(reply.ok?200:(reply.error==='changed'?409:400),JSON.stringify(reply),{'Content-Type':'application/json'});
       }

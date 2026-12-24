@@ -39,6 +39,11 @@ git archive --format=tar "$MPX_HEAD" | "$MPX_TRANSPORT" run "
   cat > source.tar
   echo '$checksum  source.tar' | sha256sum --check --status
   tar -xf source.tar
+  rustc --edition=2021 --test -C opt-level=3 src/main.rs -o native-tests
+  ./native-tests --quiet
+  ./native-tests --ignored --nocapture synthetic_100k
+  ./native-tests --ignored --nocapture full_catalog_100k
+  ./native-tests --ignored --nocapture resident_lifecycle
   /usr/bin/python3 -B -m unittest discover -q
   /usr/bin/python3 -IB packaging/build.py image.tar '$MPX_HEAD'
   /bin/sh packaging/smoke.sh '$MPX_HEAD' '$checksum'

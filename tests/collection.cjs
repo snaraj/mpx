@@ -35,6 +35,152 @@ async function routeIsolation(){
   }
 }
 
+async function recordingFolio(p, folder){
+  const previous=folder.call, viewport=p.viewportSize();
+  const source='https://example.invalid/entry?part=2&lang=en';
+  const requests=[];
+  const watch=req=>{if(req.url().includes('example.invalid'))requests.push(req.resourceType());};
+  p.on('request',watch);
+  // Keep the catalog's real selection, version and audio fields. Only augment
+  // its disposable response, without depending on a particular title or artist.
+  folder.call=async req=>{
+    const reply=await previous(req);
+    if(!reply.ok)return reply;
+    if(req.op==='detail')return {ok:true,result:{...reply.result,
+      notes:[{kind:'track',title:'Reading marker',text:'A <b>literal</b> line\nSecond line',
+        source:'Source <em>marker</em>',url:source},
+        {kind:'album',title:'Album marker',text:'Album text',source:'Print',url:'javascript:void(0)'}],
+      tags:{...reply.result.tags,DESCRIPTION:['Description marker'],EXTRA:['One','Two']}}};
+    if(req.op==='artist')return {ok:true,result:{...reply.result,bio:'Biography marker',
+      notes:[{kind:'artist',title:'Portrait marker',text:'Artist text',source:'Archive',url:source}]}};
+    return reply;
+  };
+  const clipboard=await p.evaluateHandle(()=>{
+    const original=Object.getOwnPropertyDescriptor(navigator,'clipboard');
+    const writes=[];
+    Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+      async writeText(url){
+        writes.push(url);
+        if(writes.length>1)throw Error('unavailable');
+      }
+    }});
+    return {writes,restore(){
+      if(original)Object.defineProperty(navigator,'clipboard',original);
+      else delete navigator.clipboard;
+    }};
+  });
+  const panel=p.locator('#panel');
+  const recording=panel.locator('[data-explore=recording]');
+  const noOverflow=async()=>assert(await panel.evaluate(node=>node.scrollWidth<=node.clientWidth+1));
+  try{
+    await p.click('#info');
+    await p.waitForSelector('dialog dd');
+    await recording.getByText('Reading marker',{exact:true}).waitFor();
+    assert.equal(await recording.locator('.folio-reading > :first-child').getAttribute('data-kind'),'track');
+    assert.equal(await recording.locator('.folio-note').count(),2);
+    assert.equal(await recording.locator('.folio-note b,.folio-note em,.folio-note a,.folio-note img').count(),0);
+    assert.equal(await recording.locator('.folio-note cite').first().textContent(),'Source <em>marker</em>');
+    assert.equal(await recording.locator('.folio-note .folio-prose').first().textContent(),'A <b>literal</b> line\nSecond line');
+    assert.equal(await recording.locator('.folio-copy button').count(),1);
+    assert.deepEqual(await clipboard.evaluate(c=>c.writes),[]);
+    await recording.locator('.folio-copy button').click();
+    await recording.getByText('Source URL copied.',{exact:true}).waitFor();
+    assert.deepEqual(await clipboard.evaluate(c=>c.writes),[source]);
+    assert.equal(await recording.locator('.folio-technical[open]').count(),0);
+    await recording.locator('.folio-technical summary').click();
+    await recording.locator('.folio-tags').getByText('One · Two',{exact:true}).waitFor();
+    await noOverflow();
+    await p.setViewportSize({width:320,height:640});
+    await noOverflow();
+    await recording.locator('.folio-hero .folio-artist').first().click();
+    const artist=panel.locator('[data-explore=artist]');
+    await artist.getByText('Portrait marker',{exact:true}).waitFor();
+    await artist.getByText('Biography marker',{exact:true}).waitFor();
+    await artist.locator('.folio-copy button').click();
+    const fallback=artist.getByRole('textbox',{name:'Source URL to copy'});
+    await fallback.waitFor();
+    assert.equal(await fallback.inputValue(),source);
+    assert(await fallback.evaluate(node=>node.readOnly&&node.selectionEnd-node.selectionStart===node.value.length));
+    await noOverflow();
+    await artist.locator('.artist-back').click();
+    await recording.getByRole('button',{name:'Lyrics',exact:true}).click();
+    await panel.locator('[data-explore=lyrics] .artist-back').click();
+    await recording.locator('.folio-track[aria-current=true]').waitFor();
+    assert.deepEqual(requests,[]);
+  }finally{
+    await p.keyboard.press('Escape');
+    await p.setViewportSize(viewport);
+    await clipboard.evaluate(c=>c.restore());
+    await clipboard.dispose();
+    p.off('request',watch);
+    folder.call=previous;
+  }
+}
+
+async function savedFolio(p){
+  const result=await p.evaluate(async()=>{
+    const {explore}=await import('/explore.js');
+    const el=(tag,value,cls)=>{
+      const node=document.createElement(tag);
+      if(value!=null)node.textContent=value;
+      if(cls)node.className=cls;
+      return node;
+    };
+    const dialog=el('dialog'),body=el('div');
+    dialog.append(body);
+    document.body.append(dialog);
+    dialog.showModal();
+    const first={id:'one',album:'Release',album_artist:'Group',artist:'Group',title:'First',year:'2001',
+      release:'r1',track_no:1,disc_no:1,cover:'b'.repeat(64),tags:{COMMENT:['Local comment'],
+        artist_bio:['Local biography'],label:['Imprint'],composer:['Credit'],genre:['Style']}};
+    const second={...first,id:'two',title:'Second',disc_no:2,cover:null};
+    const edition={...second,id:'three',release:'r2',edition:'Expanded',year:'2004'};
+    const unrelated={...second,id:'four',album_artist:'Other',artist:'Other',release:'r3'};
+    const rows=[edition,unrelated,second,first];
+    const choices=[],calls=[];
+    let resolve,signal;
+    const api=explore({el,button:(label,fn)=>{const b=el('button',label);b.onclick=fn;return b;},
+      panel:()=>{body.replaceChildren();return body;},select:t=>choices.push(t.id),items:()=>rows,
+      localCover:async()=>null,call:(op,data,s)=>{
+        calls.push(op);
+        if(calls.length!==1)throw Error('Unexpected request during saved view');
+        signal=s;
+        return new Promise(done=>{resolve=done;});
+      }});
+    try{
+      const stale=api.recording(first);
+      await api.recording(first,true);
+      resolve({...first,notes:[{kind:'track',title:'Late',text:'Stale marker'}]});
+      await stale;
+      const tags=body.querySelector('.folio-reading').textContent;
+      const initial={aborted:signal.aborted,noStale:!body.textContent.includes('Stale marker'),
+        facts:['Local comment','Local biography','Imprint','Credit','Style'].every(s=>tags.includes(s)),
+        tracks:Array.from(body.querySelectorAll('.folio-track'),n=>n.dataset.track),
+        editions:body.querySelectorAll('.folio-rail .folio-connections button').length,
+        offline:!body.querySelector('img[src]')};
+      await api.recording({...first,tags:{}},true);
+      const story=body.querySelector('.folio-prose').textContent;
+      const chronology=story.includes('2001')&&story.includes('2004')&&story.includes('2 releases');
+      const note={kind:'track',title:'Marker',text:'Text',source:'Print',url:'',related:'Second'};
+      await api.recording({...first,notes:[note,{...note,related:'second'}]},true);
+      const matching=body.querySelectorAll('.folio-related');
+      matching[0].click();
+      const chosen=body.querySelector('.folio-track[aria-current=true]').dataset.track;
+      body.querySelector('button.folio-track').click();
+      rows.push({...second,id:'duplicate'});
+      await api.recording({...first,notes:[note]},true);
+      const ambiguous=body.querySelectorAll('.folio-related').length;
+      await api.artist(first,true);
+      const savedBio=body.querySelector('.artist-bio').textContent;
+      await api.recording(null,true);
+      const empty=!!body.querySelector('[role=status]')&&!body.querySelector('.folio-hero');
+      return {...initial,chronology,matching:matching.length,chosen,choices,ambiguous,savedBio,empty,calls};
+    }finally{dialog.close();dialog.remove();}
+  });
+  assert.deepEqual(result,{aborted:true,noStale:true,facts:true,tracks:['one','two'],editions:1,offline:true,
+    chronology:true,matching:1,chosen:'two',choices:['two','one'],ambiguous:0,savedBio:'Local biography',empty:true,calls:['detail']});
+}
+
 async function run(){
   await routeIsolation();
   const args=process.argv.slice(2);
@@ -91,6 +237,8 @@ async function run(){
     await click('#list');
     assert.equal(await p.locator('#collection .track').count(),tracks.length);
     await click('#grid');
+    await recordingFolio(p,folder);
+    await savedFolio(p);
     await click('#artist');
     await p.waitForFunction(()=>document.querySelector('#body').textContent.includes(document.querySelector('#artist').textContent));
     await close();await click('#artists');await p.waitForSelector('#panel[open] button');await close();

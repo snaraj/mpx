@@ -1,4 +1,12 @@
-# First working milestone
+# Native verification
+
+Run `make ci` on trusted local source. The gate runs compiled unit tests, the organizer and full catalog benchmarks, the browser harness and the reference suite. Run `make delivery` on a signed source commit for the separate ARM64 service and image checks. See [CI](ci.md).
+
+Measure startup, first facet construction, repeated filters and rescans separately. The synthetic tests measure metadata workloads. They say nothing about disk transfer time for an equivalent number of recordings. Use [the full-catalog recipe](../src/scale_tests.rs) to include peak memory during replacement.
+
+For an authorized FLAC compare `mpx decode-flac` on standard input with independent raw signed little-endian integer PCM at matching sample rate, bit depth and channel count. Check both exit statuses before comparing length and every byte. Separately compare streamed byte ranges with the source and check actual playback progress and seeking in each player. An integer PCM match ends at decoder output. It does not certify OS mixing or DAC output.
+
+## Historical reference player results
 
 Measured 23 December 2026 with generated music. The source library on the Windows computer was unavailable during these runs. No personal recordings, playlists or images were used.
 

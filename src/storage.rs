@@ -1,0 +1,319 @@
+//! Private state publication and directory-relative, no-follow media reads.
+use crate::Result;
+use std::ffi::CString;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::raw::{c_char, c_int};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
+
+extern "C" {
+    fn openat(dir: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
+    fn renameat(old: c_int, from: *const c_char, new: c_int, to: *const c_char) -> c_int;
+    fn unlinkat(dir: c_int, name: *const c_char, flags: c_int) -> c_int;
+    fn flock(fd: c_int, operation: c_int) -> c_int;
+    fn geteuid() -> u32;
+    fn getegid() -> u32;
+}
+#[cfg(target_os = "macos")]
+const FLAGS: i32 = 0x100 | 0x1000000 | 4; // NOFOLLOW, CLOEXEC, NONBLOCK
+                                          // Linux ARM and AArch64 use different O_NOFOLLOW and O_DIRECTORY bits
+                                          // from the generic Linux definitions. Both matter in check_missing.
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+const FLAGS: i32 = 0o100000 | 0o2000000 | 0o4000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "arm", target_arch = "aarch64"))
+))]
+const FLAGS: i32 = 0o400000 | 0o2000000 | 0o4000;
+#[cfg(target_os = "macos")]
+const DIRECTORY: i32 = 0x100000;
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+const DIRECTORY: i32 = 0o40000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "arm", target_arch = "aarch64"))
+))]
+const DIRECTORY: i32 = 0o200000;
+pub const IO: &str = "unavailable";
+pub const CHANGED: &str = "changed";
+pub fn identity(m: &Metadata) -> String {
+    format!("{}/{}", m.dev(), m.ino())
+}
+pub fn signature(m: &Metadata) -> String {
+    format!(
+        "{}/{}/{}/{}",
+        identity(m),
+        m.len(),
+        m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128,
+        m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128
+    )
+}
+fn create_private(p: &Path) -> Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        _ => Err(IO),
+    }
+}
+
+// A setgid parent can propagate the setgid bit, but private children must
+// never grant access to group or other users, even on a shared state volume.
+pub fn subdir(p: &Path) -> Result<()> {
+    create_private(p)?;
+    let m = p.symlink_metadata().map_err(|_| IO)?;
+    if !m.is_dir() || m.uid() != unsafe { geteuid() } || m.mode() & 0o077 != 0 {
+        return Err(IO);
+    }
+    Ok(())
+}
+fn state_mode(mode: u32, same_group: bool) -> bool {
+    mode & 0o077 == 0 || (same_group && mode & 0o7777 == 0o2770)
+}
+
+pub(crate) fn state_fd(path: &Path) -> Result<File> {
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(FLAGS | DIRECTORY)
+        .open(path)
+        .map_err(|_| IO)?;
+    let meta = dir.metadata().map_err(|_| IO)?;
+    // Validate the descriptor used for openat/renameat, not just the pathname.
+    if meta.uid() != unsafe { geteuid() }
+        || !state_mode(meta.mode(), meta.gid() == unsafe { getegid() })
+        || path.canonicalize().map_err(|_| IO)? != path
+    {
+        return Err(IO);
+    }
+    Ok(dir)
+}
+
+/// Create only a missing leaf. Never chmod or chown an existing volume.
+pub fn state_dir(dir: &Path) -> Result<()> {
+    let parent = dir.parent().ok_or(IO)?;
+    if !dir.is_absolute() || parent.canonicalize().map_err(|_| IO)? != parent {
+        return Err(IO);
+    }
+    create_private(dir)?;
+    state_fd(dir).map(drop)
+}
+
+fn parent_fd(path: &Path) -> Result<(File, CString)> {
+    let parent = path.parent().ok_or(IO)?;
+    let name = CString::new(path.file_name().ok_or(IO)?.as_bytes()).map_err(|_| IO)?;
+    Ok((state_fd(parent)?, name))
+}
+pub fn private_file(p: &Path) -> Result<File> {
+    let (parent, name) = parent_fd(p)?;
+    let fd = unsafe { openat(parent.as_raw_fd(), name.as_ptr(), FLAGS) };
+    if fd < 0 {
+        return Err(
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound {
+                "missing"
+            } else {
+                IO
+            },
+        );
+    }
+    let f = unsafe { File::from_raw_fd(fd) };
+    let m = f.metadata().map_err(|_| IO)?;
+    if !m.is_file() || m.uid() != unsafe { geteuid() } || m.mode() & 0o077 != 0 || m.nlink() != 1 {
+        return Err(IO);
+    }
+    Ok(f)
+}
+pub fn nonce() -> Result<String> {
+    let mut b = [0u8; 16];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .map_err(|_| IO)?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+pub fn publish(dest: &Path, fill: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    let (parent, name) = parent_fd(dest)?;
+    let tmp = CString::new(format!(".mpx-{}", nonce()?)).map_err(|_| IO)?;
+    #[cfg(target_os = "macos")]
+    const CREATE_EXCL: i32 = 0x200 | 0x800;
+    #[cfg(target_os = "linux")]
+    const CREATE_EXCL: i32 = 0o100 | 0o200;
+    let d = parent.as_raw_fd();
+    // All transaction operations use the same pinned directory, including
+    // cleanup if fsync or atomic publication fails.
+    let fd = unsafe { openat(d, tmp.as_ptr(), FLAGS | CREATE_EXCL | 1, 0o600 as c_int) };
+    if fd < 0 {
+        return Err(IO);
+    }
+    let mut f = unsafe { File::from_raw_fd(fd) };
+    let r = (|| {
+        fill(&mut f)?;
+        f.sync_all().map_err(|_| IO)?;
+        if unsafe { renameat(d, tmp.as_ptr(), d, name.as_ptr()) } != 0 {
+            return Err(IO);
+        }
+        parent.sync_all().map_err(|_| IO)
+    })();
+    if r.is_err() {
+        unsafe {
+            unlinkat(d, tmp.as_ptr(), 0);
+        }
+    }
+    r
+}
+pub fn store(dest: &Path, data: &[u8]) -> Result<()> {
+    publish(dest, |w| w.write_all(data).map_err(|_| IO))
+}
+pub fn lock(dir: &Path) -> Result<File> {
+    let f = state_fd(dir)?;
+    // The lock lasts until this file descriptor closes. Use an independent
+    // directory for scan serialization so the daemon lifecycle lock cannot collide.
+    if unsafe { flock(f.as_raw_fd(), 2 | 4) } != 0 {
+        return Err(IO);
+    }
+    Ok(f)
+}
+pub struct Root {
+    pub path: PathBuf,
+    pub id: String,
+    fd: File,
+}
+
+/// Verify a formerly indexed path before marking it absent. Walking *every*
+/// component with O_DIRECTORY | O_NOFOLLOW also checks the leaf, without
+/// opening a FIFO or device for reading. Only ENOENT proves absence.
+pub fn check_missing(root: &Root, rel: &Path) -> Result<()> {
+    if !rel
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(IO);
+    }
+    match root.open(rel, true) {
+        Err("missing") => Ok(()),
+        _ => Err(CHANGED),
+    }
+}
+impl Root {
+    pub fn bind(media: &Path, expected: Option<&str>) -> Result<Self> {
+        if !media.is_absolute()
+            || media.parent().is_none()
+            || media.canonicalize().map_err(|_| IO)? != media
+        {
+            return Err(IO);
+        }
+        let fd = OpenOptions::new()
+            .read(true)
+            .custom_flags(FLAGS | DIRECTORY)
+            .open(media)
+            .map_err(|_| IO)?;
+        let id = identity(&fd.metadata().map_err(|_| IO)?);
+        if expected.is_some_and(|s| s != id) {
+            return Err(CHANGED);
+        }
+        Ok(Root {
+            path: media.into(),
+            id,
+            fd,
+        })
+    }
+    fn open(&self, rel: &Path, directory: bool) -> Result<File> {
+        let mut parts = rel.components().peekable();
+        let mut current = self.fd.try_clone().map_err(|_| IO)?;
+        if parts.peek().is_none() && !directory {
+            return Err(IO);
+        }
+        while let Some(c) = parts.next() {
+            let Component::Normal(name) = c else {
+                return Err(IO);
+            };
+            let name = CString::new(name.as_bytes()).map_err(|_| IO)?;
+            let folder = parts.peek().is_some() || directory;
+            let flags = FLAGS | if folder { DIRECTORY } else { 0 };
+            // Each parent stays pinned through the next open. No path component
+            // follows links and FIFOs never block the worker.
+            let fd = unsafe { openat(current.as_raw_fd(), name.as_ptr(), flags) };
+            if fd < 0 {
+                return Err(
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound {
+                        "missing"
+                    } else {
+                        IO
+                    },
+                );
+            }
+            current = unsafe { File::from_raw_fd(fd) };
+            let meta = current.metadata().map_err(|_| IO)?;
+            if !folder && (!meta.is_file() || meta.nlink() != 1) {
+                return Err(IO);
+            }
+        }
+        Ok(current)
+    }
+    pub fn entries(&self, rel: &Path) -> Result<Vec<String>> {
+        let f = self.open(rel, true)?;
+        let before = identity(&f.metadata().map_err(|_| IO)?);
+        let path = self.path.join(rel);
+        let check = || -> Result<()> {
+            let now = path.symlink_metadata().map_err(|_| IO)?;
+            if !now.is_dir() || identity(&now) != before {
+                return Err(CHANGED);
+            }
+            Ok(())
+        };
+        check()?;
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&path).map_err(|_| IO)? {
+            let entry = entry.map_err(|_| IO)?;
+            let kind = entry.file_type().map_err(|_| IO)?;
+            if !kind.is_dir() && !kind.is_file() {
+                continue;
+            }
+            let name = entry.file_name().into_string().map_err(|_| "invalid")?;
+            if !name.starts_with('.') {
+                names.push(name)
+            }
+        }
+        if identity(&self.open(rel, true)?.metadata().map_err(|_| IO)?) != before {
+            return Err(CHANGED);
+        }
+        check()?;
+        names.sort_unstable();
+        Ok(names)
+    }
+    pub fn access(&self, rel: &Path) -> Result<File> {
+        self.open(rel, false)
+    }
+    pub fn snapshot<T>(
+        &self,
+        rel: &Path,
+        sig: &str,
+        op: impl FnOnce(&mut File) -> Result<T>,
+    ) -> Result<T> {
+        let mut f = self.access(rel)?;
+        let check = |f: &File| -> Result<()> {
+            if signature(&f.metadata().map_err(|_| IO)?) != sig {
+                return Err(CHANGED);
+            }
+            Ok(())
+        };
+        check(&f)?;
+        let result = op(&mut f);
+        check(&f)?;
+        check(&self.access(rel)?)?;
+        result
+    }
+}
+
+#[test]
+fn state_permissions_require_the_effective_group_for_the_volume_exception() {
+    for same_group in [false, true] {
+        for mode in [0o700, 0o2700] {
+            assert!(state_mode(mode, same_group));
+        }
+        for mode in [0o755, 0o770, 0o775, 0o2775, 0o2772, 0o707, 0o3770] {
+            assert!(!state_mode(mode, same_group));
+        }
+        assert_eq!(state_mode(0o2770, same_group), same_group);
+    }
+}

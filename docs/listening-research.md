@@ -102,3 +102,11 @@ No applications, private collections, devices or participants were examined. No 
 Use one reproducible fixture manifest across import, playback, handoff and offline recovery. Include expected release relationships, ordered queue entries, original artwork and audio checksums, plus the actions that change each copy. Keep the expected results independent of the scanner's own output.
 
 For each run record the build, device or simulator, library size, storage and network conditions, cold or warm state, repetitions and failures. Report median and p95 latency with sample counts, peak memory, CPU and bytes transferred. Distinguish first visible results from usable search, first decoded samples from audible output, and generated catalogue scale from real audio ingestion. Publish only synthetic fixtures and non-identifying measurements. Leave unmeasured boundaries explicitly open.
+
+## Metadata workflows in foobar2000
+
+A [collector separating vinyl transfers](https://www.reddit.com/r/foobar2000/comments/neyapm) wanted a way to choose the medium before browsing artists. That is a useful test for MPX. Select those copies, add a custom field named Medium with value Vinyl, then choose Medium, Album artist and Album as the three columns. Preserve the album title and artist spelling.
+
+The [Album List documentation](https://wiki.hydrogenaudio.org/index.php?title=Foobar2000%3APreferences%3AAlbum_List) describes independent branches for multiple values. [Facets documentation](https://wiki.hydrogenaudio.org/index.php?title=Foobar2000%3APreferences%3AFacets) and a [community implementation](https://www.reddit.com/r/foobar2000/comments/1y1pqcq/facet_browser_a_facetsstyle_library_browser_for/) illustrate configurable fields, counts and split values. MPX tests that a recording with two genres is discoverable under either genre and counted once under each. Saved views store criteria so new matches can appear on a later scan.
+
+These examples establish recurring use cases. They do not measure listener preference or prove feature parity. MPX currently has no foobar2000 expression interpreter or file-renaming scripts. [Organizer guide](organizing.md)

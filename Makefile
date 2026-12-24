@@ -33,4 +33,9 @@ portable:
 
 .PHONY: macos
 macos:
-	packaging/macos/build.sh
+	sh packaging/macos/native.sh
+
+.PHONY: native
+native:
+	mkdir -p .local
+	rustc --edition=2021 -C opt-level=3 -C panic=abort -C strip=symbols src/main.rs -o .local/mpx-native

@@ -14,10 +14,12 @@ Claim names and mount paths are fixed.
 | Volume | Container path | Default disposable trial | Library |
 | --- | --- | --- | --- |
 | `state` | `/var/lib/mpx` | Writable 512 MiB `emptyDir` | Writable existing claim `mpx-catalog` |
-| `media` | `/var/lib/mpx/media` | Subdirectory of `state` | Read-only existing claim `mpx-media` |
+| `media` | `/var/lib/mpx/media` | Under `disposable/` in `state` | Read-only existing claim `mpx-media` |
 | `tmp` | `/tmp` | Writable 64 MiB `emptyDir` | Writable 64 MiB `emptyDir` |
 
-In **disposable mode**, stage only expendable samples in the media directory.
+In **disposable mode**, the chart sets `MPX_DISPOSABLE=1`. The process creates
+a private `disposable/` child on the writable mount. Its media path is
+`/var/lib/mpx/disposable/media`. Stage only expendable samples in the media directory.
 The files, catalog, artwork and playback state share the 512 MiB limit. They
 survive a container restart in the same pod. Pod replacement, eviction or
 removal discards them. Stage and scan again after replacement.
@@ -25,9 +27,9 @@ removal discards them. Stage and scan again after replacement.
 In **library mode**, provision two distinct, bound claims in the release
 namespace before rollout. Both must be mountable on the same eligible node.
 
-- `mpx-catalog` holds `catalog.sqlite`, `transport.sqlite`, their sidecars and
-  other writable state directly under `/var/lib/mpx`. Use storage with SQLite
-  locking support and space for growth. Reserve an empty `media/` mount point.
+- `mpx-catalog` holds `library.mpx`, artwork, digest cache, queue, tag overrides and
+  other writable state directly under `/var/lib/mpx`. Use storage with atomic
+  rename, advisory locks, directory sync and space for growth. Reserve an empty `media/` mount point.
   Files already in that subdirectory are hidden while the media claim is mounted.
   Keep a single writer. Never attach another MPX release to the same catalog.
 - `mpx-media` exposes the collection root directly at `/var/lib/mpx/media`.
@@ -49,9 +51,22 @@ pod from mounting. There is no fallback to disposable storage.
 
 ## Image and lifecycle
 
-Use a verified local image containing the distribution Python runtime, SQLite
-with FTS5, and MPX under `/app`. The image must support `health`, `scan` and
-`proxy`. External probing and thumbnail tools are outside this build.
+Use a [verified image](container.md) containing the static Rust program at
+`/app/mpx`. For an existing SQLite library, stop imports and playback and
+back up both databases and their sidecars consistently. Use the reviewed
+`tools/migrate.py` in the old environment before replacing the image.
+
+```sh
+cd /var/lib/mpx
+python3 -IB /path/to/migrate.py "$PWD/catalog.sqlite" "$PWD/transport.sqlite" "$PWD"
+```
+
+Keep the export private. The new program validates the root, imports
+the identity map and queue and builds a separate snapshot. On first migrated startup, hashes are deferred until
+preparation. An explicit full scan computes any remaining unverified digests.
+The native scanner ignores checksums supplied in the export. Check counts,
+representative file hashes, queue and edits before retiring any backup.
+Rollback retains the old databases but does not replay new native edits.
 
 Supply the exact registry-qualified repository and lowercase SHA-256 **manifest
 digest** registered in the node runtime, for example
@@ -60,8 +75,8 @@ alone is insufficient. With `imagePullPolicy: Never`, every eligible node needs
 the exact image locally. Retain the preceding verified digest for rollback.
 
 The Deployment uses one replica and the Recreate strategy. Updates interrupt
-connections. PID 1 runs `/usr/bin/python3 -m mpx.runtime` in `/app` without
-stdin. Readiness runs `/usr/bin/python3 -m mpx.runtime health` every 15 seconds
+connections. PID 1 runs `/app/mpx` in `/app` without
+stdin. Readiness runs `/app/mpx health` every 15 seconds
 with a five-second timeout. Three consecutive failures mark the pod unready.
 This probe does not restart the process or establish media availability or
 audio fidelity.
@@ -117,7 +132,7 @@ or updating the pre-provisioned collection. Both modes use the same paths.
 
 ```sh
 kubectl -n "$NAMESPACE" exec deployment/trial-mpx -c mpx -- \
-  /usr/bin/python3 -m mpx.runtime scan
+  /app/mpx scan
 ```
 
 Use this playback transport from the existing trusted host. Each client runs
@@ -126,7 +141,7 @@ preserve newline-delimited JSON.
 
 ```sh
 kubectl -n "$NAMESPACE" exec -i deployment/trial-mpx -c mpx -- \
-  /usr/bin/python3 -m mpx.runtime proxy
+  /app/mpx proxy
 ```
 
 NetworkPolicy does not restrict API access to exec. Keep that permission with

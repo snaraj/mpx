@@ -1,0 +1,295 @@
+//! Container lifecycle and the private, line-oriented player transport.
+use crate::{Engine, Result};
+use std::fs::{self, DirBuilder, Metadata};
+use std::io::{self, BufRead, Read, Write};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::Path;
+use std::time::Instant;
+
+mod activity;
+mod bootstrap;
+pub(crate) use bootstrap::{publish_catalog, resume_catalog};
+#[cfg(target_os = "linux")]
+mod linux;
+use activity::Activity;
+
+const IO: &str = "unavailable";
+const MAX_LINE: usize = 65_536;
+const PENDING: &str = ".mpx-bootstrap";
+// Distinct from the Python marker, which may legitimately accompany a migration.
+// A leftover manifest must never authorize rebuilding a lost Rust catalog.
+const INITIALIZED: &str = ".mpx-rust-initialized";
+#[cfg(any(target_os = "linux", test))]
+const PROBE: &str = "{\"op\":\"search\",\"after\":9223372036854775807,\"limit\":1}\n";
+
+pub fn run(action: &str, dir: &Path) -> Result<()> {
+    match action {
+        "check" => check(dir).map(drop),
+        "scan" => explicit_scan(dir),
+        "serve" => {
+            // Standalone catalogs can refer to a media root outside the volume.
+            let engine = open(dir)?;
+            frames(
+                io::stdin().lock(),
+                io::stdout().lock(),
+                |line| crate::reply(&engine, line),
+                |_, _| {},
+                || false,
+            )
+            .map_err(|_| IO)
+        }
+        #[cfg(target_os = "linux")]
+        "start" => linux::start(dir),
+        #[cfg(target_os = "linux")]
+        "proxy" => linux::proxy(dir).map_err(|_| IO),
+        #[cfg(target_os = "linux")]
+        "health" => {
+            // The live search validates the daemon's current snapshot. Avoid
+            // loading the same catalog into every readiness probe process.
+            check_layout(dir)?;
+            linux::health(dir).map_err(|_| IO)
+        }
+        #[cfg(not(target_os = "linux"))]
+        "start" | "proxy" | "health" => Err(IO),
+        _ => Err("invalid"),
+    }
+}
+
+fn inspect(path: &Path) -> Result<Option<Metadata>> {
+    match path.symlink_metadata() {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(IO),
+    }
+}
+
+fn catalog_present(dir: &Path) -> Result<bool> {
+    if inspect(&dir.join(PENDING))?.is_some() {
+        return Err("changed");
+    }
+    match inspect(&dir.join("library.mpx"))? {
+        None => Ok(false),
+        Some(m) if m.is_file() && m.len() != 0 => Ok(true),
+        _ => Err("invalid"),
+    }
+}
+
+fn require_catalog(dir: &Path) -> Result<()> {
+    if !catalog_present(dir)? {
+        return Err("missing");
+    }
+    Ok(())
+}
+
+fn open(dir: &Path) -> Result<Engine> {
+    require_catalog(dir)?;
+    Engine::open(dir)
+}
+
+fn check_layout(dir: &Path) -> Result<()> {
+    if !inspect(&dir.join("media"))?.is_some_and(|m| m.is_dir()) {
+        return Err("missing");
+    }
+    require_catalog(dir)?;
+    crate::room::validate(dir)
+}
+
+fn check(dir: &Path) -> Result<Engine> {
+    check_layout(dir)?;
+    let engine = Engine::open(dir)?;
+    verify_source(dir, &engine)?;
+    Ok(engine)
+}
+
+fn verify_source(dir: &Path, engine: &Engine) -> Result<()> {
+    if engine.source()? != dir.join("media") {
+        return Err("changed");
+    }
+    Ok(())
+}
+
+// The only automatic first-use layouts are an empty mount and a staged media
+// directory. Inspect names without opening a legacy database or its sidecars.
+fn first_scan(dir: &Path, startup: bool) -> Result<bool> {
+    let mut media = false;
+    let mut legacy = false;
+    let mut manifest = false;
+    for entry in fs::read_dir(dir).map_err(|_| IO)? {
+        let entry = entry.map_err(|_| IO)?;
+        let kind = entry.file_type().map_err(|_| IO)?;
+        match entry.file_name().to_str().ok_or("invalid")? {
+            "media" if kind.is_dir() => media = true,
+            "migration.mpx" if kind.is_file() => manifest = true,
+            name if kind.is_file() && bootstrap::orphan_marker(dir, name)? => {}
+            name if kind.is_file()
+                && (matches!(
+                    name,
+                    "catalog.sqlite" | "transport.sqlite" | ".mpx-initialized"
+                ) || name.starts_with("catalog.sqlite-")
+                    || name.starts_with("transport.sqlite-")) =>
+            {
+                legacy = true
+            }
+            _ => return Err("changed"),
+        }
+    }
+    if legacy && !manifest {
+        return Err("changed");
+    }
+    if !media && (!startup || legacy || manifest) {
+        return Err("missing");
+    }
+    Ok(!media)
+}
+
+fn rescan(dir: &Path, startup: bool) -> Result<Engine> {
+    let media = dir.join("media");
+    let pending = inspect(&dir.join(PENDING))?.is_some();
+    let first = pending || !catalog_present(dir)?;
+    // Startup owns this lock already. Do not take it for a normal rescan:
+    // those must be able to run while the resident daemon serves readers.
+    let _bootstrap = if first && !startup {
+        Some(crate::storage::lock(dir)?)
+    } else {
+        None
+    };
+    if pending {
+        // A marker is never permission to start over. Only a writer holding
+        // the lifecycle lock may resume the exact interrupted transaction.
+        bootstrap::validate_pending(dir, &media)?;
+    } else if first {
+        let create_media = first_scan(dir, startup)?;
+        if create_media {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(&media)
+                .map_err(|_| IO)?;
+            sync_dir(dir)?;
+        }
+        bootstrap::begin(dir, &media)?;
+    } else {
+        // Never overwrite an unreadable or incomplete retained catalog.
+        drop(check(dir)?);
+    }
+    // Only Linux startup passes startup=true. A retained manifest must
+    // never turn a later startup or an explicit scan into a deferred scan.
+    let defer = startup && first && inspect(&dir.join("migration.mpx"))?.is_some();
+    crate::scan(dir, &media, defer)?;
+    check(dir)
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    fs::File::open(dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| IO)
+}
+
+fn explicit_scan(dir: &Path) -> Result<()> {
+    let started = Instant::now();
+    let mut activity = Activity::new();
+    activity.index_start();
+    match rescan(dir, false) {
+        Ok(engine) => {
+            activity.index_complete(started.elapsed(), engine.count());
+            Ok(())
+        }
+        Err(error) => {
+            activity.failure("index", "storage");
+            Err(error)
+        }
+    }
+}
+
+// Limit the read itself. A peer that never sends a newline cannot make the
+// buffer grow or force us to drain an arbitrarily long frame to resynchronize.
+fn frames(
+    mut input: impl BufRead,
+    mut output: impl Write,
+    reply: impl Fn(&[u8]) -> String,
+    mut delivered: impl FnMut(&[u8], &str),
+    stopping: impl Fn() -> bool,
+) -> io::Result<()> {
+    let mut line = Vec::new();
+    while !stopping() {
+        line.clear();
+        let n = (&mut input)
+            .take(MAX_LINE as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 || stopping() {
+            break;
+        }
+        let response = if n > MAX_LINE {
+            r#"{"ok":false,"error":"invalid"}"#.to_owned()
+        } else {
+            reply(&line)
+        };
+        output.write_all(response.as_bytes())?;
+        output.write_all(b"\n")?;
+        output.flush()?;
+        delivered(&line, &response);
+        if n > MAX_LINE {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn valid_probe(line: &[u8]) -> bool {
+    use crate::json::{self, Value};
+    let Some(body) = line.strip_suffix(b"\n") else {
+        return false;
+    };
+    if line.len() > 256 || body.contains(&b'\n') {
+        return false;
+    }
+    let expected = json::object([
+        ("ok", true.into()),
+        (
+            "result",
+            json::object([("items", Value::Array(vec![])), ("next", Value::Null)]),
+        ),
+    ]);
+    std::str::from_utf8(line)
+        .ok()
+        .and_then(|s| json::parse(s).ok())
+        == Some(expected)
+}
+
+// poll(2) is used for best-effort log writes on both platforms and for the
+// Linux proxy. nfds_t differs between Darwin and Linux.
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+const OUT: i16 = 4;
+
+impl PollFd {
+    fn new(fd: i32, events: i16) -> Self {
+        Self {
+            fd,
+            events,
+            revents: 0,
+        }
+    }
+}
+
+fn wait(fds: &mut [PollFd], timeout_ms: i32) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    type Nfds = usize;
+    #[cfg(not(target_os = "linux"))]
+    type Nfds = u32;
+    extern "C" {
+        fn poll(fds: *mut PollFd, n: Nfds, timeout: i32) -> i32;
+    }
+    // SAFETY: the mutable slice supplies exactly n live pollfd records.
+    if unsafe { poll(fds.as_mut_ptr(), fds.len() as Nfds, timeout_ms) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

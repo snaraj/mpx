@@ -13,7 +13,7 @@ make check
 ```
 
 Use `make ci` to require source checks, the Helm chart and the player
-integration together. Use local Make, Git, Python 3.12+ with SQLite FTS5, Node,
+integration together. Use stable rustc 1.84 or newer, Make, Git, Python 3.12+ with SQLite FTS5, Node,
 ShellCheck and Gitleaks with the `dir` subcommand. FFprobe enables an additional
 decoder test. Review skips in the unittest output. To reproduce the reference
 environment, the initial local versions were Python 3.15.2, Node 26.13.0,
@@ -30,7 +30,7 @@ inline exceptions. The snapshot has no Git history, credentials, local index,
 demo, profiles or repository scanner configuration. This checks working files,
 including local edits. It cannot certify other files or commit history.
 
-The same snapshot undergoes Python compilation, Node syntax checks in module
+The same snapshot undergoes native compilation, Rust unit tests and synthetic 100,000-track workloads, Python compilation, Node syntax checks in module
 or CommonJS mode, ShellCheck on the launcher, and verbose unittest discovery.
 A missing required tool, missing input or failed stage returns nonzero.
 
@@ -70,11 +70,11 @@ prerequisites as `make ci`. Set these inputs outside the repository.
 Run `make delivery`. This requires signed outgoing commits, a redacted
 history scan, clean tracked inputs, all three Kubernetes schemas, source
 and player tests, then a fresh verified Git archive on a private ARM64 builder.
-The builder checks the source checksum before extraction. It runs the Python
+The builder checks the source checksum before extraction. It runs the Rust unit, scale and resident lifecycle tests plus Python reference
 tests, creates a local OCI archive, verifies the layer and collects a private
 inventory before importing into a dedicated containerd test namespace. This
 requires a pre-authorized noninteractive containerd operator. The smoke test
-checks the UID, effective capabilities, missing transport recovery and a real
+checks the UID, effective capabilities, missing catalog handling and a real
 stdio request. Any failed stage stops promotion. The staging directory contains
 the private archive, image and evidence. Keep those artifacts off GitHub.
 

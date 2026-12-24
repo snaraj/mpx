@@ -1,4 +1,5 @@
 import {savedItems,localAudio,localCover,audioUrl,save,rename} from './local.js';
+import {organize} from './organize.js';
 import {lists} from './lists.js';
 import {explore} from './explore.js';
 const $=id=>document.getElementById(id);
@@ -13,9 +14,10 @@ const format=t=>[codec(t),t.audio.bits&&t.audio.bits+' BIT',t.audio.sample_rate&
 const cache=new Map(),artUrls=new Map();
 let items=[],selected,current,saved=[],library=[],layout='grid',view='library',online=false;
 let shuffle=false,repeat='off',shuffled=[],reverse=false,fetching=false,searchIds=null,searchSerial=0;
+let libraryComplete=false;
 const collator=new Intl.Collator(undefined,{sensitivity:'base',numeric:true});
 const albumOrder=(a,b)=>a.disc_no-b.disc_no||a.track_no-b.track_no;
-const albumTracks=(t,offline)=> (offline?saved:library).filter(x=>x.release===t.release).sort(albumOrder);
+const albumTracks=({release},offline)=> (offline?saved:library).filter(x=>x.release===release).sort(albumOrder);
 let state={rev:-1,queue:[]},recoverLibrary=false,isLocal=false,busy=false,timer,serial=0,loading=0,changing=false;
 // Commands use the newest observed revision. Only a completed transition can
 // suppress another poll of that revision (detail may be temporarily unavailable).
@@ -28,7 +30,8 @@ const awaitingStart=()=>ownsTurn()&&(!loadedTurn()||!!preparing||!!pendingEnd);
 const remote=()=>state.owner&&state.owner!==id&&!isLocal;
 const collection=lists({panel,button,el,notify,command,track,remote,getState:()=>state,getItems:()=>items,
   lyrics:t=>details.lyrics(t),artist:t=>details.artist(t)});
-const details=explore({panel,el,button,call,notify,audio,select,items:()=>items,current:()=>current,remote});
+const details=explore({panel,el,button,call,audio,select,items:()=>items,current:()=>current,remote,
+  localCover,format,partial:()=>!libraryComplete});
 function notify(msg) {
   clearTimeout(timer); $('notice').hidden=false; $('notice').textContent=msg;
   timer=setTimeout(()=>$('notice').hidden=true,4000);
@@ -39,8 +42,8 @@ function connected(value) {
   $('connection').classList.toggle('online',value);
   $('connection').querySelector('b').textContent=value?'Connected':'Offline';
 }
-async function call(op,data={}) {
-  const response=await fetch('/api',{method:'POST',body:JSON.stringify({op,...data})});
+async function call(op,data={},signal) {
+  const response=await fetch('/api',{method:'POST',body:JSON.stringify({op,...data}),signal});
   if(response.status===503) throw Error('Server unavailable');
   const message=await response.json();
   if(!message.ok){
@@ -52,18 +55,21 @@ async function call(op,data={}) {
 }
 async function cover(node,item) {
   const key=item.cover;
-  if(node.dataset.key===String(key))return;
-  node.dataset.key=String(key); node.replaceChildren();
-  if(!key)return;
+  const offline=Boolean(item.sourceId), identity=(offline?'saved:':'library:')+key;
+  if(node.dataset.key===identity)return;
+  node.dataset.key=identity; node.replaceChildren();
+  if(typeof key!=='string'||!/^[a-f0-9]{64}$/.test(key))return;
   const image=new Image();
   image.alt='';image.loading='lazy';image.decoding='async';
-  if(!artUrls.has(key)&&saved.some(s=>s.cover===key)){
-    const blob=await localCover(key);
+  if(!artUrls.has(key)&&(offline||saved.some(s=>s.cover===key))){
+    const blob=await localCover(key).catch(()=>null);
+    if(node.dataset.key!==identity)return;
     if(blob&&!artUrls.has(key))artUrls.set(key,URL.createObjectURL(blob));
   }
+  if(offline&&!artUrls.has(key)){delete node.dataset.key;return;}
+  image.onerror=()=>{if(node.firstElementChild===image){image.remove();delete node.dataset.key;}};
   image.src=artUrls.get(key)||'/art/'+key+(node.id==='hero'?'':'/small');
-  image.onerror=()=>{image.remove();delete node.dataset.key;};
-  if(node.dataset.key===key)node.replaceChildren(image);
+  node.replaceChildren(image);
 }
 function trackRow(track,list=false) {
   const row=el('div',null,'track');
@@ -112,7 +118,25 @@ function updateControls(){
     $('download').querySelector('span').textContent=offline?'Edit copy':outdated?'Save new version':has?'Saved':'Save offline';
   }
 }
+// Keep small collections intact. Large collections use a fixed window, even
+// when the user visits every page or a single release contains thousands of rows.
+const smallCatalog=2048, windowSize=240;
+let releasePending=false;
+function showTracks(tracks,start=0){
+  const box=$('tracks'),batch=document.createDocumentFragment();
+  const end=tracks.length<=smallCatalog?tracks.length:Math.min(start+windowSize,tracks.length);
+  const move=offset=>{
+    showTracks(tracks,offset);
+    box.querySelector('.track button')?.focus({preventScroll:true});
+    box.scrollTop=0;
+  };
+  if(start)batch.append(button('Previous tracks',()=>move(start-windowSize)));
+  for(let i=start;i<end;i++)batch.append(trackRow(tracks[i]));
+  if(end<tracks.length)batch.append(button('Next tracks',()=>move(end)));
+  box.replaceChildren(batch);
+}
 function select(t) {
+  releasePending=false;
   selected=t;
   $('featured').hidden=!t;
   updateControls();
@@ -122,7 +146,8 @@ function select(t) {
   $('edition').textContent=[t.edition||'Album',t.year].filter(Boolean).join('  /  ');
   cover($('hero'),t);
   const tracks=albumTracks(t,view==='saved');
-  $('tracks').replaceChildren(...tracks.map(item=>trackRow(item)));
+  const index=tracks.length>smallCatalog?tracks.findIndex(row=>row.id===t.id):0;
+  showTracks(tracks,Math.floor(Math.max(0,index)/windowSize)*windowSize);
   document.querySelectorAll('.tile').forEach(tile=>attr(tile,'current',tile.dataset.release===t.release));
   document.querySelectorAll('#collection .track').forEach(row=>row.classList.toggle('active',row.dataset.track===t.id));
   if(!current)now(t);
@@ -133,22 +158,89 @@ function now(t) {
 }
 const fold=s=>s.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase();
 const count=(n,word)=>n.toLocaleString()+' '+word+(n===1?'':'s');
-const painted=new Set();
-function paint(rows,append){
+// The full items array stays in library order for playback, search and Organize.
+// Only this projection and the mounted window change with the display controls.
+let results,offset=0,painted=0;
+const pager=el('div',null,'collection-pages');
+const pageNumber=el('input'),pageCount=el('span'),more=$('more');
+const previousPage=button('Previous',()=>moveWindow(offset-windowSize));
+const nextPage=button('Next',()=>moveWindow(offset+windowSize));
+const go=button('Go',()=>{
+  if(pageNumber.reportValidity())moveWindow((pageNumber.valueAsNumber-1)*windowSize);
+});
+pager.hidden=true;
+pager.setAttribute('role','group');
+attr(pager,'label','Collection pages');
+pageNumber.type='number';
+pageNumber.min='1';
+pageNumber.required=true;
+pageNumber.id='collection-page';
+attr(pageNumber,'label','Collection page');
+pageNumber.onkeydown=event=>{
+  if(event.key==='Enter'){event.preventDefault();go.click();}
+};
+const pageLabel=el('label','Page ');
+pageLabel.append(pageNumber);
+pager.append(previousPage,pageLabel,pageCount,go,nextPage);
+$('collection').before(pager);
+more.onclick=()=>moveWindow(offset+windowSize);
+for(const control of [previousPage,nextPage,more,go])attr(control,'controls','collection');
+function visibleRows(){
+  return layout==='list'?results.songs:results.albums;
+}
+function moveWindow(start){
+  if(!Number.isSafeInteger(start)||start<0||start>=visibleRows().length)return;
+  offset=start;
+  paint(true);
+  const first=$('collection').firstElementChild;
+  (layout==='list'?first.firstElementChild:first).focus({preventScroll:true});
+  pager.scrollIntoView({block:'start'});
+}
+function paint(reset){
   const grid=$('collection');
-  if(!append){
+  const rows=visibleRows();
+  const size=!fetching&&items.length<=smallCatalog?smallCatalog:windowSize;
+  if(size===smallCatalog&&offset){offset=0;reset=true;}
+  if(reset){
     grid.replaceChildren();
     grid.classList.toggle('rows',layout==='list');
-    painted.clear();
+    painted=0;
   }
+  const end=Math.min(offset+size,rows.length);
+  const single=rows.length<=size,last=end>=rows.length,first=offset===0;
+  const showPager=reset||pager.hidden;
+  if(pager.hidden!==single)pager.hidden=single;
+  if(more.hidden!==last)more.hidden=last;
+  if(!pager.hidden){
+    const pages=Math.ceil(rows.length/size);
+    if(pageNumber.max!==String(pages)){
+      pageNumber.max=String(pages);
+      pageCount.textContent='of '+pages.toLocaleString();
+    }
+    if(showPager)pageNumber.value=String(offset/size+1);
+    if(previousPage.disabled!==first)previousPage.disabled=first;
+    if(nextPage.disabled!==last)nextPage.disabled=last;
+    const label='Show next '+count(Math.min(size,rows.length-end),layout==='list'?'song':'album');
+    if(!last&&more.textContent!==label)more.textContent=label;
+  }
+  const totals=[count(results.songs.length,'song'),count(results.albums.length,'album'),
+    count(results.artists.size,'artist')];
+  if(results.filtered)totals.push('of '+count(items.length,'song'));
+  if(!pager.hidden)totals.push((offset+1).toLocaleString()+'–'+end.toLocaleString()+' '+(layout==='list'?'songs':'albums'));
+  if(fetching)totals.push(results.ordered?'Loading before sorting…':'Loading…');
+  $('catalogCount').textContent=totals.join('  ·  ');
+  if(reset||!fetching){
+    attr(grid,'busy',fetching);
+    $('empty').hidden=rows.length>0||fetching;
+  }
+  if(offset+painted>=end)return;
   const batch=document.createDocumentFragment();
-  for(const t of rows){
-    const key=layout==='list'?t.id:t.release;
-    if(painted.has(key))continue;
-    painted.add(key);
+  for(let i=offset+painted;i<end;i++){
+    const t=rows[i];
     if(layout==='list'){batch.append(trackRow(t,true));continue;}
     const tile=el('button',null,'tile'),art=el('div',null,'art');
     tile.dataset.release=t.release;
+    attr(tile,'current',t.release===selected?.release);
     tile.title=[t.album,t.album_artist,t.edition,t.year].filter(Boolean).join(' · ');
     tile.append(art,el('strong',t.album),el('small',[t.album_artist,t.year,t.edition].filter(Boolean).join(' · ')));
     cover(art,t);
@@ -156,14 +248,23 @@ function paint(rows,append){
     batch.append(tile);
   }
   grid.append(batch);
+  painted=end-offset;
 }
 function render(keep=false,added=null){
   const query=$('query').value.trim(),scope=$('scope').value;
   const words=fold(query).split(/\s+/).filter(Boolean);
   const type=$('codec').value,sort=$('sort').value;
   const filtered=!!(query||type);
-  let rows=items;
-  if(filtered)rows=items.filter(t=>{
+  const ordered=sort!=='library'||reverse;
+  // Sort once when the last reply arrives. During a scan the projection is
+  // append-only, including when a field or format filter is active.
+  if(ordered&&!fetching)added=null;
+  // The featured release includes tracks excluded by the current search.
+  // Refresh it once at completion rather than rescanning on every reply.
+  const release=selected?.release;
+  if(added&&selected&&!releasePending&&added.some(t=>t.release===release))releasePending=true;
+  let rows=added||items;
+  if(filtered)rows=rows.filter(t=>{
     if(type&&codec(t)!==type)return false;
     if(!query||searchIds?.has(t.id))return true;
     const values=scope==='all'?[t.title,t.artist,t.album_artist,t.album,t.year,t.edition,codec(t)]:
@@ -171,34 +272,41 @@ function render(keep=false,added=null){
     const haystack=fold(values.join(' '));
     return words.every(word=>haystack.includes(word));
   });
-  if(sort!=='library'||reverse){
+  if(ordered&&!fetching){
     const value=t=>sort==='duration'?t.audio.duration:sort==='artist'&&layout==='grid'?t.album_artist:t[sort];
-    rows=rows.slice();
+    if(rows===items)rows=rows.slice();
     if(sort==='library')rows.reverse();
     else rows.sort((a,b)=>{
       const order=sort==='duration'?value(a)-value(b):collator.compare(value(a)||'',value(b)||'');
       return (reverse?-order:order)||collator.compare(a.album,b.album)||albumOrder(a,b);
     });
   }
-  $('heading').textContent=query?'Search results':view==='saved'?'Saved offline':'Your collection';
-  const totals=[count(rows.length,'song'),count(new Set(rows.map(t=>t.release)).size,'album'),
-    count(new Set(rows.map(t=>t.album_artist)).size,'artist')];
-  if(filtered)totals.push('of '+count(items.length,'song'));
-  if(fetching)totals.push('Loading…');
-  $('catalogCount').textContent=totals.join('  ·  ');
-  attr($('collection'),'busy',fetching);
-  $('empty').hidden=rows.length>0||fetching;
-  $('empty').textContent=filtered?'No matches. Try another search or format.':view==='saved'?'Save a track from your collection to listen here without a connection.':'No music found in this collection.';
-  // Ordinary pages only append new DOM. Sorted and filtered results always use
-  // the entire catalog loaded so far, including tracks from earlier pages.
-  const append=added&&rows===items;
-  paint(append?added:rows,append);
-  const target=(keep&&rows.find(t=>t.id===selected?.id))||rows[0];
-  if(!append||target!==selected||added.some(t=>t.release===target?.release))select(target);
+  if(!added){
+    // In library order, the backing array already grows with every reply.
+    results={songs:rows,albums:[],releases:new Set(),artists:new Set(),filtered,ordered};
+    offset=0;
+    $('heading').textContent=query?'Search results':view==='saved'?'Saved offline':'Your collection';
+    $('empty').textContent=filtered?'No matches. Try another search or format.':view==='saved'?'Save a track from your collection to listen here without a connection.':'No music found in this collection.';
+  }else if(results.songs!==items)results.songs.push(...rows);
+  for(const t of rows){
+    results.artists.add(t.album_artist);
+    if(!results.releases.has(t.release)){
+      results.releases.add(t.release);
+      results.albums.push(t);
+    }
+  }
+  paint(!added);
+  const target=(keep&&(added?selected:rows.find(t=>t.id===selected?.id)))||results.songs[0];
+  if(!added||target!==selected||(!fetching&&releasePending))select(target);
 }
-function formats(){
+const availableFormats=new Set();
+function formats(added=null){
+  if(!added)availableFormats.clear();
+  const size=availableFormats.size;
+  for(const t of added||items)availableFormats.add(codec(t));
+  if(added&&size===availableFormats.size)return;
   const selector=$('codec'),previous=selector.value;
-  const choices=[...new Set(items.map(codec))].sort();
+  const choices=[...availableFormats].sort();
   selector.replaceChildren(new Option('All formats',''),...choices.map(name=>new Option(name,name)));
   if(choices.includes(previous))selector.value=previous;
 }
@@ -233,6 +341,8 @@ function search(){
   },180);
 }
 async function browse(){
+  // A reconnect can replace saved copies with library rows while a folio is open.
+  if($('panel').open&&$('panel').querySelector('[data-explore]:not([data-explore=lyrics]),.artist-back'))$('panel').close();
   const tick=++serial;
   ++searchSerial;
   clearTimeout(debounce);
@@ -249,6 +359,7 @@ async function browse(){
       render();
     }else{
       fetching=true;
+      libraryComplete=false;
       attr($('collection'),'busy',true);
       $('catalogCount').textContent='Loading collection…';
       const seen=new Set();
@@ -261,8 +372,9 @@ async function browse(){
         }
         items.push(...added);
         fetching=more;
+        libraryComplete=!more;
         connected(true);
-        formats();
+        formats(first?null:added);
         render(!first,first?null:added);
         first=false;
       });
@@ -485,7 +597,10 @@ async function sync(){
   }catch{connected(false);}
 }
 function panel(title){
-  const body=$('body');body.replaceChildren(el('h2',title));
+  const body=$('body'),heading=el('h2',title);
+  heading.id='panel-title';
+  $('panel').setAttribute('aria-labelledby',heading.id);
+  body.replaceChildren(heading);
   if(!$('panel').open)$('panel').showModal();
   $('panel').scrollTop=0;
   return body;
@@ -515,15 +630,7 @@ $('download').onclick=async()=>{
   }catch(e){notify(e.message||'Could not save this copy.');}
   finally{busy=false;updateControls();}
 };
-$('info').onclick=async()=>{
-  const body=panel('Recording details');
-  try{
-    const t=view==='saved'?selected:await call('detail',{track:selected.id});
-    const fields=el('dl');
-    for(const [key,value] of Object.entries(t.tags||{}))fields.append(el('dt',key),el('dd',value.join(' · ')));
-    body.append(el('p',format(t)+' · '+t.audio.channels+' ch'),el('p',view==='saved'?'Offline copy':'Original file · Browser decoding'),fields);
-  }catch{body.append(el('p','Details unavailable')); }
-};
+$('info').onclick=()=>details.recording(selected,view==='saved');
 $('device').onclick=()=>{
   const body=panel('Playback');
   body.append(el('p',isLocal?'Offline copy on this device':remote()?'Controlling the other player':current?'Playing on this device':'Select a track to start playing.'));
@@ -536,6 +643,8 @@ $('addlist').onclick=()=>collection.add(selected);
 $('lyrics').onclick=()=>details.lyrics(current||selected,current?isLocal:view==='saved');
 $('artist').onclick=()=>details.artist(selected,view==='saved');
 $('artists').onclick=()=>details.artists();
+const openOrganizer=organize({panel,button,el,call,select,notify,items:()=>items,scope:()=>location.host});
+$('organize').onclick=()=>view==='saved'?notify('Choose Collection to organize the full library.'):openOrganizer();
 $('shuffle').onclick=()=>{
   shuffle=!shuffle;
   shuffled=[];

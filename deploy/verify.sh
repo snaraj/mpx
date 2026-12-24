@@ -33,7 +33,7 @@ verify_mode() {
     ($mode == "library") as $library |
     {"app.kubernetes.io/name":"mpx","app.kubernetes.io/instance":"trial"} as $labels |
     {matchLabels:$labels} as $selector |
-    ["/usr/bin/python3","-m","mpx.runtime"] as $cmd |
+    ["/app/mpx"] as $cmd |
     [{name:"state",mountPath:"/var/lib/mpx"},
      (if $library then {name:"media",mountPath:"/var/lib/mpx/media",readOnly:true} else empty end),
      {name:"tmp",mountPath:"/tmp"}] as $mounts |
@@ -66,8 +66,7 @@ verify_mode() {
     } and
     $c == {
       name:"mpx",image:$image,imagePullPolicy:"Never",workingDir:"/app",command:$cmd,
-      env:[{name:"PYTHONDONTWRITEBYTECODE",value:"1"},{name:"PYTHONUNBUFFERED",value:"1"},
-           {name:"TMPDIR",value:"/tmp"},{name:"HOME",value:"/tmp"}],
+      env:[{name:"TMPDIR",value:"/tmp"},{name:"HOME",value:"/tmp"},(if $library then empty else {name:"MPX_DISPOSABLE",value:"1"} end)],
       readinessProbe:{exec:{command:($cmd + ["health"])},periodSeconds:15,timeoutSeconds:5,failureThreshold:3},
       securityContext:{allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,capabilities:{drop:["ALL"]}},
       resources:{requests:{cpu:"50m",memory:"64Mi","ephemeral-storage":"64Mi"},
@@ -86,7 +85,8 @@ verify_mode() {
     reject "$@" --set-string "image=$bad"
   done
   for key in service.enabled imagePullPolicy replicas hostPath claimName mediaClaim catalogClaim \
-      volumes volumeMounts media.readOnly securityContext.fsGroup; do
+      volumes volumeMounts media.readOnly securityContext.fsGroup command args env workingDir \
+      readinessProbe.exec.command initContainers; do
     reject "$@" --set-string "image=$image" --set-string "$key=unexpected"
   done
   echo "PASS: $mode rejects invalid images, arbitrary claims and unsupported overrides"
