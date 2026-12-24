@@ -1,5 +1,5 @@
 import {savedItems,localAudio,localCover,audioUrl,save,rename} from './local.js';
-import {sleeve,resetSleeves,labels,restored,saveLabels} from './visual.js';
+import {sleeve,dropSleeve,resetSleeves,labels,restored,saveLabels} from './visual.js';
 import {organize} from './organize.js';
 import {lists} from './lists.js';
 import {explore} from './explore.js';
@@ -266,8 +266,9 @@ function paint(reset){
     attr(grid,'busy',fetching);
     $('empty').hidden=rows.length>0||fetching;
   }
-  if(!galleryGeneration||(!fetching&&grid.childElementCount>end-offset)){
-    while(grid.lastElementChild?.disabled&&(!galleryGeneration||grid.childElementCount>end-offset))grid.lastElementChild.remove();
+  while(grid.lastElementChild?.disabled&&(!galleryGeneration||(!fetching&&grid.childElementCount>end-offset))){
+    dropSleeve(grid.lastElementChild.firstElementChild);
+    grid.lastElementChild.remove();
   }
   if(offset+painted>=end)return;
   const batch=document.createDocumentFragment();
@@ -278,7 +279,10 @@ function paint(reset){
     if(cached?.disabled){
       if(cached.dataset.release===t.release&&cached.firstElementChild.dataset.sleeve===t.cover)
         albumTile(t,false,cached);
-      else cached.replaceWith(albumTile(t));
+      else {
+        dropSleeve(cached.firstElementChild);
+        cached.replaceWith(albumTile(t));
+      }
     }else batch.append(albumTile(t));
   }
   grid.append(batch);

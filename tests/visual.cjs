@@ -107,7 +107,7 @@ async function visual(browser) {
           req.postDataJSON().after===2),
         page.goto(origin,{waitUntil:'domcontentloaded'})
       ]);
-      if (mode==='warm' || mode==='changed') {
+      if (mode==='warm' || mode==='changed'||mode==='sparse') {
         await select(rows[1]);
         assert.equal(await page.getAttribute('#collection','aria-busy'),'true');
         if (mode==='warm') {
@@ -146,7 +146,7 @@ async function visual(browser) {
       await select(rows[2]);
       if (mode==='cold') await page.waitForFunction(persisted,{name:database,count:rows.length});
       if (mode==='denied') assert.ok(await page.evaluate(()=>window.visualDenied));
-      if (mode==='warm') {
+      if (mode==='warm'||mode==='sparse') {
         assert.deepEqual(small,[],'Warm gallery fetched thumbnails');
         assert.ok(await tiles.locator('img').evaluateAll(images=>images.every(img=>img.src.startsWith('blob:'))),
           'Warm grid bypassed stored thumbnails with full artwork URLs');
@@ -154,6 +154,60 @@ async function visual(browser) {
         assert.ok(small.includes(rows[2].cover),'Replacement cover was not requested');
         assert.ok(!small.includes(hashes[2]),'Old cover was requested');
       } else assert.deepEqual(new Set(small),new Set(rows.map(row=>row.cover)));
+      if (mode==='warm') {
+        const result=await page.evaluate(async ({name,key})=>{
+          const api=await import('/visual.js');
+          const memory=new api.PreviewCache();
+          const medium=new Blob([new Uint8Array(256*1024)]);
+          for(let i=0;i<96;i++)memory.set(i,medium);
+          for(let i=0;i<96;i++)memory.get(i);
+          for(let i=96;i<192;i++)memory.set(i,medium);
+          let bytes=0;
+          for(let i=0;i<192;i++)bytes+=memory.get(i)?.size||0;
+
+          // Do not allow an onload or onerror event before disposal.
+          const create=URL.createObjectURL,revoke=URL.revokeObjectURL;
+          const active=new Set();
+          let created=0;
+          URL.createObjectURL=blob=>{
+            const u=create.call(URL,blob);
+            created++;active.add(u);return u;
+          };
+          URL.revokeObjectURL=u=>{active.delete(u);revoke.call(URL,u);};
+          try {
+            const a=document.createElement('div'),b=document.createElement('div');
+            api.sleeve(a,key);
+            api.sleeve(b,key);
+            api.dropSleeve(a);
+            api.resetSleeves();
+          } finally { URL.createObjectURL=create;URL.revokeObjectURL=revoke; }
+
+          // One missing slot beyond the first live page must invalidate the strip.
+          await new Promise((resolve,reject)=>{
+            const request=indexedDB.open(name);
+            request.onerror=()=>reject(request.error);
+            request.onsuccess=()=>{
+              const db=request.result,tx=db.transaction('catalog','readwrite');
+              const store=tx.objectStore('catalog'),get=store.get('strip');
+              get.onsuccess=()=>{
+                const saved=get.result;
+                delete saved.cards[2];
+                store.put(saved,'strip');
+              };
+              tx.oncomplete=()=>{db.close();resolve();};
+              tx.onabort=()=>reject(tx.error);
+            };
+          });
+          return [bytes,created,active.size];
+        },{name:database,key:rows[0].cover});
+        assert.deepEqual(result,[24*1024*1024,2,0]);
+      }
+      if(mode==='denied'){
+        assert.equal(await page.evaluate(async()=>{
+          try { await (await import('/visual.js')).clearVisuals();return false; }
+          catch {return true;}
+        }),true);
+      }
       assert.deepEqual(errors,[]);
     } finally {
       resume();
@@ -165,6 +219,7 @@ async function visual(browser) {
     await attach(ctx,bridge);
     await visit('cold',albums(1));
     await visit('warm',albums(1));
+    await visit('sparse',albums(1));
     await visit('changed',albums(2));
     await visit('denied',albums(2));
   } finally { await ctx.close(); }

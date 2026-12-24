@@ -26,27 +26,38 @@ async function read(store,key){
     req.onerror=()=>resolve();
   });
 }
-const memory=new Map(),onDisk=new Set();
+export class PreviewCache {
+  #entries=new Map();
+  #bytes=0;
+  get(key){
+    const value=this.#entries.get(key);
+    if(value){
+      // Refresh recency without changing the number of resident bytes.
+      this.#entries.delete(key);
+      this.#entries.set(key,value);
+    }
+    return value;
+  }
+  delete(key){
+    const old=this.#entries.get(key);
+    if(old)this.#bytes-=old.size;
+    this.#entries.delete(key);
+  }
+  set(key,blob){
+    this.delete(key);
+    this.#entries.set(key,blob);
+    this.#bytes+=blob.size;
+    while(this.#bytes>MEMORY||this.#entries.size>384)
+      this.delete(this.#entries.keys().next().value);
+  }
+  clear(){this.#entries.clear();this.#bytes=0;}
+}
+const memory=new PreviewCache(),onDisk=new Set();
 void read('catalog','sizes').then(sizes=>{
   for(const key of Object.keys(sizes||{}))if(HASH.test(key))onDisk.add(key);
   pump();
 }).catch(()=>{});
-let used=0,epoch=0;
-function remember(key,blob){
-  if(memory.has(key)){
-    used-=memory.get(key).size;
-    used-=memory.get(key)?.size||0;
-    memory.delete(key);
-    onDisk.delete(key);
-  }
-  used+=blob.size;
-  memory.set(key,blob);
-  while(used>MEMORY||memory.size>384){
-    const first=memory.keys().next().value;
-    used-=memory.get(first).size;
-    memory.delete(first);
-  }
-}
+let epoch=0;
 
 // Serialize eviction and insertion in a single transaction across windows.
 // Only the compact length ledger is read when adding a new thumbnail.
@@ -121,16 +132,29 @@ function forget(node){
   nearby.delete(node);
   visible.delete(node);
 }
+// Lazy images can detach before either image event runs. Retire their
+// object URLs explicitly on every tile replacement and grid reset.
+const urls=new Map();
+export function dropSleeve(node){
+  forget(node);
+  urls.get(node)?.();
+}
 function show(node,key,blob){
   if(node.dataset.sleeve!==key)return;
   const img=new Image(),url=URL.createObjectURL(blob);
   img.alt='';
   img.decoding='async';
   if(document.getElementById('collection').childElementCount>CARD_LIMIT)img.loading='lazy';
-  img.onload=()=>URL.revokeObjectURL(url);
-  img.onerror=()=>{
+  urls.get(node)?.();
+  function release(){
+    img.onload=img.onerror=null;
     URL.revokeObjectURL(url);
-    used-=memory.get(key)?.size||0;
+    urls.delete(node);
+  }
+  urls.set(node,release);
+  img.onload=release;
+  img.onerror=()=>{
+    release();
     memory.delete(key);
     onDisk.delete(key);
     if(img.parentNode===node&&node.dataset.sleeve===key)fallback(node,key);
@@ -168,7 +192,7 @@ function start(key,local){
   if(!local)slow++;
   const job=load(key,stamp,local).catch(()=>null).then(blob=>{
     if(blob===false)return;
-    if(stamp===epoch&&blob&&blob.size<=MAX_PREVIEW)remember(key,blob);
+    if(stamp===epoch&&blob&&blob.size<=MAX_PREVIEW)memory.set(key,blob);
     for(const [node,hash] of pending){
       if(hash!==key)continue;
       forget(node);
@@ -218,7 +242,6 @@ export function sleeve(node,key){
   node.dataset.sleeve=key;
   const hit=memory.get(key);
   if(hit){
-    remember(key,hit);
     show(node,key,hit);
     return;
   }
@@ -228,18 +251,19 @@ export function sleeve(node,key){
   pump();
 }
 export function resetSleeves(){
+  for(const release of urls.values())release();
   screen.disconnect();
   ahead.disconnect();
   nearby.clear();visible.clear();pending.clear();background=0;
 }
 
-const validCard=t=>t&&/^[a-f0-9]{32}$/.test(t.release)&&
-  (!t.cover||HASH.test(t.cover))&&
+const validCard=t=>t&&typeof t.release==='string'&&/^[a-f0-9]{32}$/.test(t.release)&&
+  (t.cover===null||typeof t.cover==='string'&&HASH.test(t.cover))&&
   [t.album,t.album_artist,t.edition,t.year].every(v=>typeof v==='string'&&v.length<=1024);
 let strip;
 export const restored=read('catalog','strip').then(data=>{
   if(data?.scope===scope&&HASH.test(data.generation)&&Array.isArray(data.cards)&&
-     data.cards.length<=CARD_LIMIT&&data.cards.every(validCard))strip=data;
+     data.cards.length<=CARD_LIMIT&&Array.from(data.cards).every(validCard)&&epoch===0&&!strip)strip=data;
 }).catch(()=>{});
 export const labels=generation=>strip&&strip.generation===generation?strip.cards:[];
 export async function saveLabels(generation,albums){
@@ -253,9 +277,9 @@ export async function saveLabels(generation,albums){
 }
 export async function clearVisuals(){
   epoch++;
-  memory.clear();onDisk.clear();used=0;strip=null;
+  memory.clear();onDisk.clear();strip=null;
   const conn=await db;
-  if(!conn)return;
+  if(!conn)throw Error('Display store unavailable');
   const tx=conn.transaction(['pictures','catalog'],'readwrite');
   for(const name of ['pictures','catalog'])tx.objectStore(name).clear();
   return new Promise((resolve,reject)=>{tx.oncomplete=resolve;tx.onabort=()=>reject(tx.error);});
