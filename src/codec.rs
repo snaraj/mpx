@@ -31,14 +31,14 @@ pub fn digest(reader: &mut impl Read) -> io::Result<String> {
     }
 }
 
-struct Sha256 {
+pub(crate) struct Sha256 {
     state: [u32; 8],
     bytes: u64,
     tail: [u8; 64],
 }
 
 impl Sha256 {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: [
                 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
@@ -49,7 +49,7 @@ impl Sha256 {
         }
     }
 
-    fn update(&mut self, mut input: &[u8]) {
+    pub(crate) fn update(&mut self, mut input: &[u8]) {
         let used = (self.bytes % 64) as usize;
         self.bytes += input.len() as u64;
         if used != 0 {
@@ -69,7 +69,7 @@ impl Sha256 {
         self.tail[..input.len()].copy_from_slice(input);
     }
 
-    fn finish(mut self) -> String {
+    pub(crate) fn finish(mut self) -> String {
         let used = (self.bytes % 64) as usize;
         self.tail[used] = 0x80;
         self.tail[used + 1..].fill(0);

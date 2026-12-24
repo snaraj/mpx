@@ -64,7 +64,7 @@ const JPEG: &[u8] = b"\xff\xd8\xffplaceholder";
 
 // STREAMINFO describes the format only. The last byte of the final metadata
 // block is EOF. Lengths inside Vorbis comments are little endian.
-fn flac(tags: &[&str], picture: bool) -> Vec<u8> {
+pub(crate) fn flac(tags: &[&str], picture: bool) -> Vec<u8> {
     fn block(out: &mut Vec<u8>, kind: u8, payload: &[u8]) {
         out.push(kind);
         out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
@@ -1100,5 +1100,42 @@ fn organized_rows_follow_the_version_not_only_the_path() {
     let next = db.request(&req).unwrap();
     assert_eq!(first.get("ids"), next.get("ids"));
     assert_ne!(version(&first), version(&next));
+    assert_eq!(
+        original.get("catalog_generation"),
+        first.get("catalog_generation")
+    );
+    assert_ne!(
+        next.get("catalog_generation"),
+        first.get("catalog_generation")
+    );
     assert_ne!(first.get("revision"), next.get("revision"));
+}
+
+#[test]
+fn organizer_failure_does_not_prevent_preparing_or_reading_source_audio() {
+    let f = Fixture::new();
+    let bytes = flac(&["TITLE=Available"], false);
+    f.put("original.flac", &bytes);
+    let db = f.index(true, 1);
+    let page = search(&db, "available");
+    let id = text(&items(&page)[0], "id");
+    storage::store(&f.state.join("organize.mpx"), b"damaged override").unwrap();
+    let detail = db
+        .request(&object([
+            ("op", "detail".into()),
+            ("track", id.into()),
+            ("prepare", true.into()),
+        ]))
+        .unwrap();
+    assert_eq!(detail.get("source_tags_only"), Some(&true.into()));
+    assert_eq!(text(&detail, "sha256"), sha256(&bytes));
+    let res = db.request(&read(id, &sha256(&bytes), 0, 4)).unwrap();
+    assert_eq!(unbase64(text(&res, "data")).unwrap(), b"fLaC");
+    assert!(db
+        .request(&json::parse(r#"{"op":"organize","field":"genre"}"#).unwrap())
+        .is_err());
+    assert_eq!(
+        fs::read(f.state.join("organize.mpx")).unwrap(),
+        b"damaged override"
+    );
 }

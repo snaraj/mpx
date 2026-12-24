@@ -380,7 +380,7 @@ impl<C: Connection> Hosted<C> {
         connect: impl FnOnce(&Request) -> Result<C>,
     ) -> Result<V> {
         let op = string(req, "op")?;
-        let pipeline = if op == "organize" {
+        let pipeline = if matches!(op, "organize" | "detail") {
             &self.organizer
         } else {
             &self.main
@@ -707,6 +707,27 @@ mod tests {
         host.close();
         assert_eq!(playback.read(&mut [0; 1]).unwrap(), 0);
         assert_eq!(bulk.read(&mut [0; 1]).unwrap(), 0);
+    }
+
+    #[test]
+    fn preparation_cannot_expire_the_playback_lease() {
+        let host = Hosted::new();
+        let (main, mut controls, mut ack) = connection();
+        let (slow, mut input, mut reply) = connection();
+        let prep = json::parse(r#"{"op":"detail","prepare":true}"#).unwrap();
+        let heartbeat = json::parse(r#"{"op":"state","client":"test"}"#).unwrap();
+        thread::scope(|scope| {
+            let active = scope.spawn(|| host.request(&prep, &timed(5000), |_| Ok(slow)));
+            received(&mut input, &prep);
+            ack.write_all(OK).unwrap();
+            assert_eq!(
+                host.request(&heartbeat, &timed(500), |_| Ok(main)),
+                Ok(V::Bool(true))
+            );
+            received(&mut controls, &heartbeat);
+            reply.write_all(OK).unwrap();
+            assert_eq!(active.join().unwrap(), Ok(V::Bool(true)));
+        });
     }
 
     #[test]

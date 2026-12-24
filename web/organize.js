@@ -51,7 +51,7 @@ function readViews(key) {
 function checked(reply) {
   if (!reply || !integer(reply.total) || !clean(reply.revision,512) || !reply.revision ||
       !Array.isArray(reply.fields) || !Array.isArray(reply.values) ||
-      !Array.isArray(reply.ids) || !Array.isArray(reply.versions) ||
+      !/^[0-9a-f]{64}$/.test(reply.catalog_generation) || !Array.isArray(reply.ids) || !Array.isArray(reply.versions) ||
       reply.ids.length !== reply.versions.length || !reply.versions.every(v=>/^[0-9a-f]{64}$/.test(v)) ||
       reply.ids.length > PAGE || reply.ids.length > reply.total ||
       !reply.ids.every(id => clean(id,128) && id) || new Set(reply.ids).size !== reply.ids.length ||
@@ -159,7 +159,7 @@ export function organize({panel,button,el,call,select,items,scope=defaultScope})
     const message = value => {status.textContent = value;};
     let generation = 0, timer, closed = false, pageSource, pendingPage;
     let filters = [], views = [], result = null, current = {offset:0}, previous = [];
-    let fields = [...common], indexed = 0;
+    let fields = [...common], indexed = 0, mixedCatalog = false;
     const tracks = new Map();
     const facets = [];
     function invalidate() {
@@ -626,9 +626,15 @@ export function organize({panel,button,el,call,select,items,scope=defaultScope})
       // rendering and changing pages thereafter cost at most PAGE lookups.
       while (indexed < rows.length) {
         const t = rows[indexed++];
-        if (t && !t.sourceId) tracks.set(t.id,t);
+        if (t && !t.sourceId) {
+          if (t.catalog_generation!==rows[0]?.catalog_generation) mixedCatalog=true;
+          tracks.set(t.id,t);
+        }
       }
-      if (result.ids.some((id,i)=>tracks.has(id) && tracks.get(id).version!==result.versions[i])) {
+      // All pages share a single snapshot. A replacement on a hidden page
+      // invalidates the whole selection, even when page one is identical.
+      if (mixedCatalog || (result.total && rows[0]?.catalog_generation!==result.catalog_generation) ||
+          result.ids.some((id,i)=>tracks.has(id) && tracks.get(id).version!==result.versions[i])) {
         dispose();
         root.replaceChildren(el('p','A recording changed. Refresh the collection before editing.','org-empty'));
         return;

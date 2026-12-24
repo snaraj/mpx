@@ -12,7 +12,7 @@ function row(n,total) {
   const albums = total === large ? 10_000 : 176;
   const album = (n-1)%albums+1;
   const artist = 'Artist '+((album-1)%1000+1);
-  return {seq:n,id:id(n),version:version(n),title:'Row '+n,album:'Album '+album,release:id(album),
+  return {catalog_generation:version(1),seq:n,id:id(n),version:version(n),title:'Row '+n,album:'Album '+album,release:id(album),
     artist,album_artist:artist,year:'2000',edition:'',disc_no:1,track_no:Math.ceil(n/albums),
     mime:n===total?'audio/flac':'audio/mpeg',audio:{duration:n},cover:null,sha256:''};
 }
@@ -46,7 +46,7 @@ function measure() {
 }
 
 async function run() {
-  let total = large, pages = 0, blocked = 0, errors = 0, resume;
+  let generation = 1, total = large, pages = 0, blocked = 0, errors = 0, resume;
   const hold = new Promise(resolve=>{resume=resolve;});
   const ok = result => ({ok:true,result});
   const bridge = {
@@ -70,7 +70,7 @@ async function run() {
       }
       if (req.op==='organize' && !req.edit) {
         // Return the tail first so a jump needs data outside the mounted page.
-        return ok({revision:'test',total,fields:['artist'],values:[],next:40,
+        return ok({catalog_generation:version(generation),revision:'test',total,fields:['artist'],values:[],next:40,
           versions:Array.from({length:40},(_,i)=>version(total-i)),
           ids:Array.from({length:40},(_,i)=>id(total-i))});
       }
@@ -156,6 +156,12 @@ async function run() {
     await p.click('#artist');
     await p.waitForSelector('#panel .artist-release');
     assert.equal(await p.locator('#panel .artist-release').count(),10);
+    await p.keyboard.press('Escape');
+    // Only a hidden match changed. The 40 visible versions are unchanged.
+    generation=2;
+    await p.click('#organize');
+    await p.getByText('A recording changed.',{exact:false}).waitFor();
+    assert.equal(await p.locator('#panel [data-action=edit]').count(),0);
     await p.keyboard.press('Escape');
     // A shorter refresh must discard page cursors and all old aggregates.
     total=small;

@@ -268,7 +268,7 @@ fn frame(out: &mut File, bytes: &[u8]) -> Result<()> {
         .and_then(|_| out.write_all(bytes))
         .map_err(|_| IO)
 }
-fn read_frame(f: &mut impl Read) -> Result<Vec<u8>> {
+fn read_frame(f: &mut impl Read, hash: Option<&mut crate::codec::Sha256>) -> Result<Vec<u8>> {
     let mut marker = [0; 68];
     f.read_exact(&mut marker).map_err(|_| IO)?;
     let size = u32::from_le_bytes(marker[..4].try_into().map_err(|_| IO)?) as usize;
@@ -279,6 +279,9 @@ fn read_frame(f: &mut impl Read) -> Result<Vec<u8>> {
     f.read_exact(&mut b).map_err(|_| IO)?;
     if sha256(&b).as_bytes() != &marker[4..] {
         return Err(CHANGED);
+    }
+    if let Some(hash) = hash {
+        hash.update(&marker);
     }
     Ok(b)
 }
@@ -335,6 +338,7 @@ struct Index {
     facets: std::sync::OnceLock<Result<crate::organize::Organizer>>,
     file: File,
     stamp: String,
+    generation: String,
     root: PathBuf,
     identity: String,
     rows: Vec<Row>,
@@ -353,7 +357,8 @@ impl Index {
         if magic != MAGIC && magic != *b"MPXIDX01" {
             return Err(IO);
         }
-        let header = parse(&read_frame(&mut f)?)?;
+        let mut generation = crate::codec::Sha256::new();
+        let header = parse(&read_frame(&mut f, Some(&mut generation))?)?;
         let root = PathBuf::from(string(&header, "root")?);
         let mut ids = HashMap::new();
         let mut rows = Vec::new();
@@ -363,7 +368,7 @@ impl Index {
         f.read_exact(&mut count).map_err(|_| IO)?;
         for _ in 0..u64::from_le_bytes(count) {
             let offset = f.stream_position().map_err(|_| IO)?;
-            let item = parse(&read_frame(&mut f)?)?;
+            let item = parse(&read_frame(&mut f, Some(&mut generation))?)?;
             let data = item.get("data").ok_or(IO)?;
             let id = string(data, "id")?.to_owned();
             let seq = usize::try_from(number(data, "seq", None)?).map_err(|_| BAD)?;
@@ -405,7 +410,7 @@ impl Index {
         if magic == MAGIC {
             f.read_exact(&mut count).map_err(|_| IO)?;
             for _ in 0..u64::from_le_bytes(count) {
-                let tombstone = parse(&read_frame(&mut f)?)?;
+                let tombstone = parse(&read_frame(&mut f, Some(&mut generation))?)?;
                 let key = string(&tombstone, "path")?;
                 let id = string(&tombstone, "id")?;
                 let seq = number(&tombstone, "seq", None)? as usize;
@@ -430,6 +435,7 @@ impl Index {
             facets: std::sync::OnceLock::new(),
             file,
             stamp: signature(&m),
+            generation: generation.finish(),
             identity: string(&header, "identity")?.into(),
             root,
             rows,
@@ -471,7 +477,7 @@ impl Index {
                 Ok(n)
             }
         }
-        parse(&read_frame(&mut Cursor(&self.file, row.offset))?)
+        parse(&read_frame(&mut Cursor(&self.file, row.offset), None)?)
     }
     fn detail(&self, row: &Row) -> Result<V> {
         let entry = self.raw(row)?;
@@ -495,6 +501,7 @@ impl Index {
             None | Some(V::Null) => None,
             Some(x) => Some(x.as_str().ok_or(BAD)?),
         };
+        let generation = &self.generation;
         let q = fold(query);
         let mut items = Vec::new();
         let mut next = V::Null;
@@ -519,6 +526,9 @@ impl Index {
                 if let (Some(sha), V::Object(ref mut fields)) = (hash, &mut item) {
                     fields.insert("sha256".into(), sha.into());
                 }
+            }
+            if let V::Object(ref mut fields) = item {
+                fields.insert("catalog_generation".into(), generation.as_str().into());
             }
             items.push(item);
             last = r.seq;
@@ -863,7 +873,11 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
     subdir(&dir.join("verified"))?;
     let _guard = lock(&artdir)?;
     if let Some(count) = crate::runtime::resume_catalog(dir, source)? {
-        return Ok(count);
+        if defer {
+            return Ok(count);
+        }
+        // A recovered first start may contain only deferred digests.
+        // Finish the full scan requested by the operator after recovery.
     }
     let old = match Index::read(dir) {
         Ok(i) => Some(i),
@@ -1070,6 +1084,10 @@ impl Engine {
                     .collect::<Result<Vec<_>>>()?;
                 if let V::Object(ref mut fields) = reply {
                     fields.insert("versions".into(), V::Array(versions));
+                    fields.insert(
+                        "catalog_generation".into(),
+                        index.generation.as_str().into(),
+                    );
                 }
                 Ok(reply)
             }
@@ -1077,12 +1095,25 @@ impl Engine {
                 let r = row()?;
                 let mut data = index.detail(r)?;
                 if let V::Object(ref mut d) = data {
-                    if self.dir.join("organize.mpx").try_exists().map_err(|_| IO)? {
-                        let merged =
-                            index
-                                .organizer()?
-                                .tags(&self.dir, &r.id, d.get("tags").ok_or(IO)?)?;
-                        d.insert("tags".into(), merged);
+                    // A failed overlay or a collection beyond the facet
+                    // budget must never prevent an original from playing.
+                    match self.dir.join("organize.mpx").try_exists() {
+                        Ok(false) => {}
+                        present => {
+                            let tags = d.get("tags").ok_or(IO)?;
+                            let merged = present
+                                .map_err(|_| IO)
+                                .and_then(|_| index.organizer())
+                                .and_then(|org| org.tags(&self.dir, &r.id, tags));
+                            match merged {
+                                Ok(tags) => {
+                                    d.insert("tags".into(), tags);
+                                }
+                                Err(_) => {
+                                    d.insert("source_tags_only".into(), true.into());
+                                }
+                            }
+                        }
                     }
                     let prepare = req.get("prepare").and_then(V::as_bool) == Some(true);
                     d.insert("sha256".into(), self.checksum(&index, r, prepare)?.into());

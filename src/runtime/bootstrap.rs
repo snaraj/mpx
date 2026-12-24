@@ -48,6 +48,15 @@ fn hex(s: &str, size: usize) -> bool {
 // A crash in the first store() can leave a partial record before PENDING
 // exists. Never promote or delete it, or accept named transaction outputs.
 pub(super) fn orphan_marker(dir: &Path, name: &str) -> Result<bool> {
+    // A stopped exporter may leave an unpublished partial file.
+    // Never read it as a manifest or remove it during bootstrap.
+    if name
+        .strip_prefix(".mpx-export-")
+        .is_some_and(|id| hex(id, 32))
+    {
+        let m = private_file(&dir.join(name))?.metadata().map_err(|_| IO)?;
+        return Ok(m.mode() & 0o7777 == 0o600);
+    }
     if !name.strip_prefix(".mpx-").is_some_and(|id| hex(id, 32)) {
         return Ok(false);
     }

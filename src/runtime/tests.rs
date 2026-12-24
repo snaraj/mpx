@@ -91,6 +91,11 @@ fn first_scan_ignores_only_private_marker_temporaries() {
     let dir = migration_volume();
     let root = &dir.0;
     let name = format!(".mpx-{}", storage::nonce().unwrap());
+    let partial = root.join(format!(".mpx-export-{}", storage::nonce().unwrap()));
+    storage::store(&partial, b"unfinished legacy export").unwrap();
+    fs::set_permissions(&partial, fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(first_scan(root, true).is_err());
+    fs::set_permissions(&partial, fs::Permissions::from_mode(0o600)).unwrap();
     let orphan = root.join(&name);
     storage::store(&orphan, b"MPXBOOT1\npartial").unwrap();
     for extra in [".mpx-short".to_owned(), format!("{name}-room.json")] {
@@ -226,6 +231,26 @@ fn interrupted(root: &Path, step: &'static str) -> String {
     let id = marker.lines().nth(1).unwrap();
     assert_eq!(id.len(), 32);
     id.to_owned()
+}
+
+#[test]
+fn explicit_recovery_finishes_deferred_hashes() {
+    for step in ["ready", "room", "catalog"] {
+        let dir = migration_volume();
+        let root = &dir.0;
+        let bytes = crate::catalog_tests::flac(&["TITLE=Recovered"], false);
+        fs::write(root.join("media/new.flac"), &bytes).unwrap();
+        interrupted(root, step);
+        let engine = rescan(root, false).unwrap();
+        let answer = engine
+            .request(&crate::json::parse(r#"{"op":"search"}"#).unwrap())
+            .unwrap();
+        let track = &answer.get("items").unwrap().as_array().unwrap()[0];
+        assert_eq!(
+            track.get("sha256").unwrap().as_str().unwrap(),
+            crate::codec::sha256(&bytes)
+        );
+    }
 }
 
 #[test]

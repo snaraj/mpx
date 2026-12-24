@@ -737,6 +737,7 @@ export function explore({panel, el, button, call, audio, select, items, current,
       if (!alive()) return;
       waiting.remove();
     }
+    if (t.source_tags_only && !status) status = 'Showing source tags. MPX edits are unavailable.';
     const {tracks, releases, editions, namesakes, nearby} = connections(t, items());
     const heading = words('h3', t.title || 'Untitled recording', 'explore-title');
     const position = [t.disc_no && 'Disc ' + t.disc_no, t.track_no && 'Track ' + t.track_no].filter(Boolean).join(' / ');
