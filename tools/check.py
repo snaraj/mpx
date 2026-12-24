@@ -47,7 +47,7 @@ def snapshot(dest):
                 if (entry.name not in names and not entry.name.startswith(".")
                         and entry.suffix in {".py", ".js", ".mjs", ".cjs", ".sh"}):
                     raise SystemExit(f"Review new source in {folder}/ and update PUBLIC")
-        (dest / folder).mkdir(exist_ok=True)
+        (dest / folder).mkdir(parents=True, exist_ok=True)
         for name in names:
             rel = Path(folder) / name
             path = ROOT / rel
