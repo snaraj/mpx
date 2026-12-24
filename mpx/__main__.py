@@ -13,7 +13,10 @@ def main():
     parser = argparse.ArgumentParser(prog='python3 -m mpx')
     parser.add_argument('--db',type=Path, default=Path('.local/library.sqlite'))
     actions = parser.add_subparsers(dest='command', required=True)
-    actions.add_parser('scan',help='Index a dedicated media folder read-only').add_argument('folder')
+    scanner = actions.add_parser('scan',help='Index a dedicated media folder read-only')
+    scanner.add_argument('folder')
+    scanner.add_argument('--defer-hash', action='store_true',
+                         help='Read metadata now and hash each recording before first playback')
     actions.add_parser('serve',help='Run the private server on stdin and stdout')
     actions.add_parser('summary',help='Report aggregate counts only')
     args = parser.parse_args()
@@ -25,7 +28,7 @@ def main():
     try:
         with closing(connect(args.db)) as db:
             if args.command == 'scan':
-                print(json.dumps(scan(db,args.folder)))
+                print(json.dumps(scan(db,args.folder,defer_hash=args.defer_hash)))
             elif args.command == 'serve':
                 with closing(room(str(args.db)+".room.sqlite")) as channel:
                     serve(db,channel)

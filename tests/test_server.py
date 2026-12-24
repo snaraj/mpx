@@ -193,6 +193,191 @@ class ServerTests(TestCase):
         return service.handle(self.db, self.channel,
                               dict(op='control', action=action, client=client, rev=rev, **kwargs))
 
+    def call(self, op, **params):
+        return service.handle(self.db, self.channel, dict(op=op, **params))
+
+    def test_search_cursor_and_explicit_detail_preparation(self):
+        track = self.a['id']
+        with self.db:
+            self.db.execute("UPDATE copies SET sha256='' WHERE id=?", (track,))
+        first = self.call('search', query='café', limit=1)
+        second = self.call('search', query='café', after=first['next'], limit=200)
+        self.assertEqual([row['id'] for row in first['items'] + second['items']],
+                         [track, self.b['id']])
+        self.assertIsNone(second['next'])
+        for limit in (201, True, 0):
+            with self.assertRaises(ValueError):
+                self.call('search', limit=limit)
+        for params in ({}, {'prepare': False}, {'prepare': 1}, {'prepare': 'true'}):
+            self.assertEqual(self.call('detail', track=track, **params)['sha256'], '')
+        self.assertEqual(self.call('detail', track=track, prepare=True)['sha256'], self.a['sha256'])
+
+    def test_lyrics_preserve_timing_and_prefer_embedded_text(self):
+        track = self.a['id']
+        self.assertEqual(self.call('lyrics', track=track), dict(source='none', text=''))
+        with self.db:
+            self.db.execute('UPDATE copies SET tags=? WHERE id=?',
+                            (json.dumps({'lyrics_url': ['https://example.invalid/']}), track))
+        self.assertEqual(self.call('lyrics', track=track), dict(source='none', text=''))
+        timed = '[00:01.25]Fixture\r\n[00:02.00]β\r\n'
+        for encoding in ('utf-8-sig', 'utf-16'):
+            self.one.with_suffix('.LRC').write_bytes(timed.encode(encoding))
+            self.assertEqual(self.call('lyrics', track=track), dict(source='sidecar', text=timed))
+        for key in ('LYRICS', 'UNSYNCED LYRICS', 'lyrics-eng', 'USLT'):
+            embedded = '  [00:10]Embedded\n'
+            with self.db:
+                self.db.execute('UPDATE copies SET tags=? WHERE id=?',
+                                (json.dumps({key: ['', embedded]}), track))
+            self.assertEqual(self.call('lyrics', track=track), dict(source='embedded', text=embedded))
+        with self.assertRaises(LookupError):
+            self.call('lyrics', track='absent')
+        for bad in ('../path', '', True, [], 'x' * 65):
+            with self.assertRaises(ValueError):
+                self.call('lyrics', track=bad)
+
+    def test_lyrics_sidecars_are_bounded_and_never_follow_links(self):
+        track = self.a['id']
+        side = self.one.with_suffix('.lrc')
+        absent = dict(text='', source='none')
+        with mock.patch.object(service, 'MAX_LYRICS', 8):
+            for data in (b'X' * 9, b'\xff', b'a\0b', b'  '):
+                side.write_bytes(data)
+                self.assertEqual(self.call('lyrics', track=track), absent)
+            side.write_bytes(b'X' * 8)
+            self.assertEqual(self.call('lyrics', track=track)['text'], 'X' * 8)
+            with self.db:
+                self.db.execute('UPDATE copies SET tags=? WHERE id=?',
+                                (json.dumps({'lyrics': ['é' * 5]}), track))
+            self.assertEqual(self.call('lyrics', track=track)['source'], 'sidecar')
+        with self.db:
+            self.db.execute("UPDATE copies SET tags='{}' WHERE id=?", (track,))
+        side.unlink()
+        outside = self.root.parent / 'unrelated'
+        outside.write_bytes(b'unrelated')
+        side.symlink_to(outside)
+        self.assertEqual(self.call('lyrics', track=track), absent)
+        side.unlink()
+        side.hardlink_to(outside)
+        self.assertEqual(self.call('lyrics', track=track), absent)
+        side.unlink()
+        side.write_bytes(b'changed')
+        self.one.parent.rename(self.root / 'moved')
+        self.one.parent.symlink_to(self.root / 'moved', target_is_directory=True)
+        with self.assertRaises(OSError):
+            self.call('lyrics', track=track)
+
+    def test_sidecar_read_rechecks_both_snapshots(self):
+        side = self.one.with_suffix('.lrc')
+        snapshot = catalog.snapshot
+        for changed in (side, self.one):
+            side.write_bytes(b'fixture')
+
+            @contextmanager
+            def replace(root, path, expected):
+                with snapshot(root, path, expected) as stream:
+                    yield stream
+                    if path.samefile(side):
+                        changed.write_bytes(b'replaced')
+
+            with mock.patch.object(catalog, 'snapshot', replace), self.assertRaises(OSError):
+                self.call('lyrics', track=self.a['id'])
+        with self.assertRaises(OSError):
+            self.call('lyrics', track=self.a['id'])
+
+    def test_artist_aggregates_present_copies_and_only_explicit_metadata(self):
+        tags = dict(genre=['Rock', 'Ambient'], publisher=['Example'], composer=['One'],
+                    artist_bio=['  Fixture biography  '], comment=['Unrelated comment'],
+                    artist_url=['https://example.invalid/group', 'file:///private', 'javascript:bad',
+                                'https://user:pass@example.invalid', 'https://[', 'https://bad host/'])
+        with self.db:
+            self.db.execute("UPDATE copies SET artist='Band',album_artist='Band',year='2003',tags=? WHERE id=?",
+                            (json.dumps(tags), self.a['id']))
+            self.db.execute("UPDATE copies SET artist='Guest',album_artist='Band',year='1999',tags=? WHERE id=?",
+                            (json.dumps(dict(genre=['Rock'], label=['Example'], producer=['Two'])), self.b['id']))
+        self.assertEqual(self.call('artist', name='Band'), dict(
+            name='Band', tracks=2, releases=2, years=['1999', '2003'], genres=['Ambient', 'Rock'],
+            labels=['Example'], credits=['Composer — One', 'Producer — Two'], bio='Fixture biography',
+            links=['https://example.invalid/group']))
+        self.assertEqual(self.call('artist', name='Guest')['bio'], '')
+        with self.db:
+            self.db.execute('UPDATE copies SET release=?', (self.a['release'],))
+        self.assertEqual(self.call('artist', name='Band')['releases'], 1)
+        with self.db:
+            self.db.execute('UPDATE copies SET present=0 WHERE id=?', (self.a['id'],))
+        result = self.call('artist', name='Band')
+        self.assertEqual((result['tracks'], result['years'], result['links']), (1, ['1999'], []))
+        self.assertEqual(self.call('artist', name="Band' OR 1=1 --")['tracks'], 0)
+        for name in ([], True, None, ' ', 'A\0B', 'x' * 1025):
+            with self.assertRaises(ValueError):
+                self.call('artist', name=name)
+
+    def test_sequence_and_zero_based_edits_preserve_repeats_and_ownership(self):
+        a, b = self.a['id'], self.b['id']
+        self.command('select', track=b)
+        self.command('enqueue', track=b)
+        started = self.command('sequence', 'phone', tracks=[a, b, a, a], here=False)
+        self.assertEqual((started['track'], started['queue'], started['owner']), (a, [b, a, a], 'speaker'))
+        self.assertTrue(started['playing'])
+        steps = [
+            ('prepend', dict(track=a), [a, b, a, a]),
+            ('move', dict(index=1, to=3), [a, a, a, b]),
+            ('move', dict(index=3, to=0), [b, a, a, a]),
+            ('remove', dict(index=1), [b, a, a]),
+        ]
+        for offset, (action, params, expected) in enumerate(steps, 1):
+            state = self.command(action, 'phone', **params)
+            self.assertEqual(state, dict(started, queue=expected, rev=started['rev'] + offset))
+        repeated = self.command('sequence', 'phone', tracks=[a], here=True)
+        self.assertEqual(repeated['owner'], 'phone')
+        self.assertEqual(repeated['occurrence'], started['occurrence'] + 1)
+        self.assertEqual(repeated['queue'], [])
+        self.assertTrue(repeated['playlist'])
+        self.assertFalse(self.command('next', 'phone')['playing'])
+        self.assertFalse(self.command('select', 'phone', track=b).get('playlist'))
+
+    def test_queue_validation_and_stale_revisions_are_atomic(self):
+        a, b = self.a['id'], self.b['id']
+        before = self.command('sequence', tracks=[a, a, a], here=True)
+        with self.db:
+            self.db.execute('UPDATE copies SET present=0 WHERE id=?', (b,))
+        for action, params in [('sequence', dict(tracks=[a])), ('prepend', dict(track=a)),
+                               ('move', dict(index=0, to=1)), ('remove', dict(index=1))]:
+            with self.assertRaises(RuntimeError):
+                self.call('control', client='other', rev=0, action=action, **params)
+        for tracks in ([], 'abc', [a, False], [None], [[]], [a] * 501, ['x' * 65]):
+            with self.assertRaises(ValueError):
+                self.command('sequence', tracks=tracks)
+        with self.assertRaises(ValueError):
+            self.command('sequence', tracks=[a], here=1)
+        for bad in (-1, 2, 0.0, False, None, '1'):
+            with self.assertRaises(ValueError):
+                self.command('remove', index=bad)
+            with self.assertRaises(ValueError):
+                self.command('move', index=0, to=bad)
+        with self.assertRaises(LookupError):
+            self.command('sequence', tracks=[a, b], here=True)
+        with self.assertRaises(LookupError):
+            self.command('prepend', track=b)
+        self.assertEqual(self.call('state'), before)
+
+    def test_wire_accepts_full_sequence_and_observes_new_labels(self):
+        a = self.a['id']
+        commands = [('sequence', dict(tracks=[a] * 500, here=True)), ('prepend', dict(track=a)),
+                    ('move', dict(index=499, to=0)), ('remove', dict(index=499))]
+        requests = [dict(op='control', action=action, client='speaker', rev=i, **params)
+                    for i, (action, params) in enumerate(commands)]
+        requests.extend([dict(op='lyrics', track=a), dict(op='artist', name=self.a['artist'])])
+        source = io.BytesIO(b''.join(json.dumps(req).encode() + b'\n' for req in requests))
+        output, labels = io.StringIO(), []
+        service.serve(self.db, self.channel, source, output, observer=lambda *args: labels.append(args[:2]))
+        results = [json.loads(line)['result'] for line in output.getvalue().splitlines()]
+        self.assertEqual([len(result['queue']) for result in results[:4]], [499, 500, 500, 499])
+        self.assertEqual(labels, [('control', action) for action, _ in commands]
+                         + [('lyrics', 'unknown'), ('artist', 'unknown')])
+        self.command('prepend', track=a)
+        with self.assertRaises(ValueError):
+            self.command('prepend', track=a)
+
     def test_next_skips_missing_entries_in_order_and_keeps_tail(self):
         write_wav(self.root / 'C' / 'Another.wav')
         catalog.scan(self.db, self.root)

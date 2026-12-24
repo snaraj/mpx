@@ -2,10 +2,13 @@
 from __future__ import annotations
 from base64 import b64encode
 import json
+from pathlib import Path
 import re
 import sqlite3
+import stat
 import sys
 import time
+from urllib.parse import urlsplit
 from . import catalog
 
 ROOM_SCHEMA = """
@@ -17,9 +20,12 @@ INSERT OR IGNORE INTO transport VALUES(1,0,'{"track":null,"playing":false,"queue
 LEASE_SECONDS = 15
 HEARTBEAT_SECONDS = 3
 HEALTH_REQUEST = {'op': 'search', 'after': 2**63 - 1, 'limit': 1}
-OPERATIONS = ('search', 'detail', 'cover', 'read', 'state', 'control')
-CONTROLS = ('select', 'enqueue', 'next', 'clear', 'take', 'play', 'pause')
+OPERATIONS = ('search', 'detail', 'lyrics', 'artist', 'cover', 'read', 'state', 'control')
+CONTROLS = ('select', 'enqueue', 'prepend', 'sequence', 'move', 'remove',
+            'next', 'clear', 'take', 'play', 'pause')
 REQUEST_ERRORS = ('invalid', 'range', 'missing', 'changed', 'unavailable', 'internal')
+MAX_QUEUE = 500
+MAX_LYRICS = 256 * 1024
 
 
 def room(path):
@@ -65,6 +71,32 @@ def _start(current, item):
     current.update(track=item, playing=True, occurrence=current['occurrence'] + 1)
 
 
+def _track_id(item):
+    if not isinstance(item, str) or not re.fullmatch('[a-zA-Z0-9-]{1,64}', item):
+        raise ValueError
+    return item
+
+
+def _sequence(db, tracks):
+    if not isinstance(tracks, list) or not 1 <= len(tracks) <= MAX_QUEUE:
+        raise ValueError
+    # Check the whole selection against one catalog snapshot. Repeats matter
+    # for playback, but only need one availability check.
+    unique = {_track_id(item) for item in tracks}
+    placeholders = ','.join('?' for _ in unique)
+    found = db.execute(f'SELECT count(*) FROM copies WHERE present=1 AND id IN ({placeholders})',
+                       tuple(unique)).fetchone()[0]
+    if found != len(unique):
+        raise LookupError
+    return tracks
+
+
+def _position(index, queue):
+    if type(index) is not int or not 0 <= index < len(queue):
+        raise ValueError
+    return index
+
+
 def control(db, channel, req, *, now=None):
     """Commands are conditional on the last state observed by this client."""
     now = time.time() if now is None else now
@@ -78,20 +110,38 @@ def control(db, channel, req, *, now=None):
         current = _decode_room(data)
         if type(req['rev']) is not int or rev != req['rev']:
             raise RuntimeError
-        if action in ('select','enqueue'):
-            item = req['track']
-            if not isinstance(item, str) or not catalog.available(db, item):
-                raise LookupError
-            if action == 'select':
-                _start(current, item)
-                if req.get('here'):
-                    current['owner'] = client
-            elif len(current['queue']) < 500:
-                current['queue'].append(item)
-            else:
+        queue = current['queue']
+        if action in ('select', 'sequence'):
+            if type(req.get('here', False)) is not bool:
                 raise ValueError
+            if action == 'sequence':
+                tracks = _sequence(db, req.get('tracks'))
+                item = tracks[0]
+                current['queue'] = tracks[1:]
+                current['playlist'] = True
+            else:
+                current.pop('playlist', None)
+                item = _track_id(req.get('track'))
+                if not catalog.available(db, item):
+                    raise LookupError
+            _start(current, item)
+            if req.get('here'):
+                current['owner'] = client
+        elif action in ('enqueue', 'prepend'):
+            item = _track_id(req.get('track'))
+            if len(queue) >= MAX_QUEUE:
+                raise ValueError
+            if not catalog.available(db, item):
+                raise LookupError
+            queue.insert(0 if action == 'prepend' else len(queue), item)
+        elif action in ('move', 'remove'):
+            index = _position(req.get('index'), queue)
+            if action == 'move':
+                to = _position(req.get('to'), queue)
+                queue.insert(to, queue.pop(index))
+            else:
+                queue.pop(index)
         elif action == 'next':
-            queue = current['queue']
             for index, item in enumerate(queue):
                 if catalog.available(db, item):
                     _start(current, item)
@@ -117,12 +167,127 @@ def control(db, channel, req, *, now=None):
         return dict(current,rev=rev+1)
 
 
+def _tags(raw):
+    for key, values in json.loads(raw).items():
+        key = key.casefold()
+        # FFprobe can suffix lyrics with an ID3 language. Do not mistake a
+        # separate lyrics URL field for the text itself.
+        if re.fullmatch(r'lyrics[-_](?!url)[a-z]{3}', key):
+            key = 'lyrics'
+        key = re.sub(r'[-_ ]', '', key)
+        for value in values:
+            if isinstance(value, str) and value.strip():
+                yield key, value
+
+
+def _lyrics(db, track):
+    row = db.execute('SELECT path,sig,tags FROM copies WHERE id=? AND present=1',
+                     (_track_id(track),)).fetchone()
+    if not row:
+        raise LookupError
+    for key, value in _tags(row['tags']):
+        if key in ('lyrics', 'uslt', 'unsyncedlyrics', 'unsynchronizedlyrics',
+                   'syncedlyrics', 'synchronizedlyrics', 'lrc', '©lyr'):
+            if '\0' not in value and len(value.encode('utf-8')) <= MAX_LYRICS:
+                return dict(text=value, source='embedded')
+
+    root = Path(db.execute("SELECT value FROM settings WHERE key='root'").fetchone()[0])
+    path = root / row['path']
+    # Keep the indexed copy pinned throughout the sidecar read. Neither the
+    # caller nor the tags can supply a filename, directory or URL.
+    with catalog.snapshot(root, path, row['sig']):
+        for suffix in ('.lrc', '.LRC'):
+            sidecar = path.with_suffix(suffix)
+            try:
+                info = sidecar.lstat()
+            except FileNotFoundError:
+                continue
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or not 0 < info.st_size <= MAX_LYRICS):
+                continue
+            with catalog.snapshot(root, sidecar, catalog.signature(info)) as stream:
+                data = stream.read(MAX_LYRICS + 1)
+            if len(data) != info.st_size:
+                raise OSError
+            try:
+                text = data.decode('utf-16' if data.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig')
+            except UnicodeDecodeError:
+                continue
+            if text.strip() and '\0' not in text:
+                return dict(text=text, source='sidecar')
+    return dict(text='', source='none')
+
+
+_CREDITS = {
+    'composer': 'Composer', 'lyricist': 'Lyricist', 'writer': 'Writer',
+    'performer': 'Performer', 'conductor': 'Conductor', 'producer': 'Producer',
+    'engineer': 'Engineer', 'arranger': 'Arranger', 'remixer': 'Remixer',
+}
+
+
+def _web_link(value):
+    # Return explicit web references as data only. Never follow a link.
+    if len(value) > 2048 or re.search(r'[\s\x00-\x1f\x7f\\]', value):
+        return False
+    try:
+        url = urlsplit(value)
+        return (url.scheme in ('http', 'https') and url.hostname and url.username is None
+                and url.port != 0)
+    except ValueError:
+        return False
+
+
+def _artist(db, name):
+    if not isinstance(name, str) or not 1 <= len(name) <= 1024 or '\0' in name or not name.strip():
+        raise ValueError
+    name = name.strip()
+    # Stream in release order to count distinct releases without retaining
+    # every track, tag map or identifier. Match whole artist credits only.
+    rows = db.execute('''SELECT release,year,tags FROM copies WHERE present=1
+                         AND (artist=? COLLATE NOCASE OR album_artist=? COLLATE NOCASE)
+                         ORDER BY release,disc_no,track_no''', (name, name))
+    tracks = releases = 0
+    previous = None
+    years, genres, labels, credits, links = set(), set(), set(), set(), set()
+    bio = ''
+    for row in rows:
+        tracks += 1
+        if row['release'] != previous:
+            previous = row['release']
+            releases += 1
+        if re.fullmatch('[0-9]{4}', row['year']):
+            years.add(row['year'])
+        for key, raw in _tags(row['tags']):
+            value = raw.strip()
+            if key in ('artistbio', 'artistbiography', 'biography', 'bio') and not bio:
+                bio = value[:8192]
+            elif key in ('artisturl', 'artistwebsite', 'website', 'url', 'woar', 'www'):
+                if len(links) < 16 and _web_link(value):
+                    links.add(value)
+            elif len(value) <= 256:
+                if key == 'genre' and len(genres) < 64:
+                    genres.add(value)
+                elif key in ('label', 'recordlabel', 'organization', 'publisher') and len(labels) < 64:
+                    labels.add(value)
+                elif key in _CREDITS and len(credits) < 64:
+                    credits.add(f'{_CREDITS[key]} — {value}')
+                elif key == 'credits' and len(credits) < 64:
+                    credits.add(value)
+    return dict(name=name, tracks=tracks, releases=releases, years=sorted(years),
+                genres=sorted(genres), labels=sorted(labels), credits=sorted(credits),
+                bio=bio, links=sorted(links))
+
+
 def handle(db, channel, req):
     op = req['op']
     if op == 'search':
         return catalog.lookup(db, req.get('query',''), req.get('after',0), req.get('limit',48),req.get('release'))
     if op == 'detail':
-        return catalog.detail(db,req['track'])
+        return catalog.detail(db, req['track'], prepare=req.get('prepare') is True)
+    if op == 'lyrics':
+        return _lyrics(db, req.get('track'))
+    if op == 'artist':
+        return _artist(db, req.get('name'))
     if op == 'cover':
         if req.get('preview') is True:
             preview = db.execute('SELECT data FROM previews WHERE hash=?',(req['hash'],)).fetchone()

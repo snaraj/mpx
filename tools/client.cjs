@@ -5,7 +5,10 @@ const {readFileSync} = require('node:fs');
 const path = require('node:path');
 const root = path.resolve(__dirname,'..');
 const origin = 'https://mpx.invalid';
-const files = {'/':'index.html','/style.css':'style.css','/app.js':'app.js','/local.js':'local.js'};
+const folderOrigin = 'https://folder.mpx.invalid';
+const files = {
+  '/explore.js':'explore.js','/lists.js':'lists.js','/explore.css':'explore.css',
+  '/lists.css':'lists.css','/sources.js':'sources.js','/':'index.html','/style.css':'style.css','/app.js':'app.js','/local.js':'local.js'};
 const mime = {css:'text/css',js:'text/javascript',html:'text/html'};
 const policy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 function childEnv() {
@@ -90,11 +93,16 @@ function byteRange(value,size) {
   const end = Math.min(size-1,start+524287,match[1]&&match[2]?+match[2]:size-1);
   return Number.isSafeInteger(start)&&Number.isSafeInteger(end)&&end>=start?[start,end]:null;
 }
-async function attach(context,bridge) {
+async function attach(context,hosted,folder=null) {
   await context.route('**/*',async route=>{
     const req = route.request();
     const url = new URL(req.url());
-    if(url.origin!==origin) return route.abort();
+    const bridge=url.origin===origin ? hosted : url.origin===folderOrigin ? folder : null;
+    if(!bridge)return route.abort();
+    // Both origins are synthetic and served only by this local route. Keep their
+    // storage and control channels separate even when a second window is open.
+    if(folder&&!req.isNavigationRequest()&&req.frame().url()&&
+       new URL(req.frame().url()).origin!==url.origin)return route.abort();
     const name = url.pathname;
     function send(status,body='',headers={}) {
       return route.fulfill({status,body,headers:{'Cache-Control':'no-store','X-Content-Type-Options':'nosniff',
@@ -103,14 +111,22 @@ async function attach(context,bridge) {
     try {
       if (Object.hasOwn(files,name)) {
         const file=files[name];
-        return send(200,readFileSync(path.join(root,'web',file)),{'Content-Type':mime[file.split('.')[1]]+'; charset=utf-8'});
+        let body=readFileSync(path.join(root,'web',file));
+        if(folder&&file==='index.html')body=body.toString('utf8').replace('</head>',
+          '<script type="module" src="/sources.js"></script></head>');
+        return send(200,body,{'Content-Type':mime[file.split('.')[1]]+'; charset=utf-8'});
       }
       if(name==='/favicon.ico') return send(204);
+      if(folder&&bridge===folder&&name==='/rescan'&&req.method()==='POST'&&
+         req.headers().origin===folderOrigin&&typeof folder.rescan==='function'){
+        const ok=await folder.rescan();
+        return send(ok?204:503);
+      }
       if(name==='/api' && req.method()==='POST') {
         const data = req.postData();
-        if(!data || Buffer.byteLength(data)>8192) return send(400);
+        if(!data || Buffer.byteLength(data)>65535) return send(400);
         const request = JSON.parse(data);
-        if(!['search','control','state','detail'].includes(request.op)) return send(400);
+        if(!['search','control','state','detail','artist','lyrics'].includes(request.op)) return send(400);
         const reply = await bridge.call(request);
         return send(reply.ok?200:(reply.error==='changed'?409:400),JSON.stringify(reply),{'Content-Type':'application/json'});
       }
@@ -132,7 +148,7 @@ async function attach(context,bridge) {
     } catch {return send(503);}
   });
 }
-module.exports={Bridge,attach,origin,byteRange,childEnv};
+module.exports={Bridge,attach,origin,folderOrigin,byteRange,childEnv};
 if(require.main===module) {
   (async()=>{
     const {chromium}=require('playwright');

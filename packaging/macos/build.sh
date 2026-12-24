@@ -15,12 +15,21 @@ resources="$app/Contents/Resources"
 mkdir -p "$resources/web" "$resources/tools" "$app/Contents/MacOS" "$staging/Mark.iconset" "$PWD/.local/profiles"
 cp packaging/macos/Info.plist "$app/Contents/"
 cp packaging/macos/desktop.cjs "$resources/"
-cp web/index.html web/style.css web/app.js web/local.js "$resources/web/"
+cp web/index.html web/style.css web/app.js web/local.js web/explore.js web/lists.js \
+   web/explore.css web/lists.css web/sources.js "$resources/web/"
+if [ -n "${MPX_FOLDER_INDEX:-}" ]; then
+    case "$MPX_FOLDER_INDEX" in /*) test -f "$MPX_FOLDER_INDEX" ;; *) exit 2 ;; esac
+    test ! -L "$MPX_FOLDER_INDEX"
+    mkdir "$resources/mpx"
+    cp mpx/__init__.py mpx/catalog.py mpx/probe.py mpx/service.py mpx/sleeves.py "$resources/mpx/"
+    cp packaging/macos/folder.py "$resources/"
+fi
 cp tools/client.cjs "$resources/tools/"
 cp '.local/MPX Portable.html' "$resources/"
 jq -n --arg node "$(command -v node)" --arg profile "$PWD/.local/profiles/music" \
     --arg modules "$NODE_PATH" --arg transport "$MPX_TRANSPORT" \
-    '{node:$node,transport:$transport,profile:$profile,modules:$modules}' > "$resources/configuration.json"
+    --arg folderIndex "${MPX_FOLDER_INDEX:-}" --arg python "$(command -v python3)" \
+    '{node:$node,transport:$transport,profile:$profile,modules:$modules,folderIndex:$folderIndex,python:$python}' > "$resources/configuration.json"
 plutil -lint "$app/Contents/Info.plist"
 clang -fobjc-arc -framework Cocoa -mmacosx-version-min=13 -o "$staging/Mark" packaging/macos/Mark.m
 (cd "$staging" && ./Mark && iconutil -c icns Mark.iconset -o "$resources/Mark.icns")

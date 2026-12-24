@@ -289,6 +289,40 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(result["art"], JPEG)
 
     @patch("mpx.probe.shutil.which", return_value=None)
+    def test_id3_lyrics_credits_and_artist_link(self, _):
+        text = "[00:01.02]α\r\n[00:03.00]β\n"
+        for version, frame in (
+                (3, b"\x01eng" + "caption\0".encode("utf-16") + text.encode("utf-16")),
+                (4, b"\x03eng\0" + text.encode())):
+            tag = _id3(version, (b"USLT", frame), (b"WOAR", b"https://example.invalid/artist\0"),
+                       (b"TEXT", b"\x00Writer"), (b"TPE3", b"\x00Conductor"),
+                       (b"TPE4", b"\x00Remixer"), (b"TXXX", b"\x00Artist Bio\0Fixture"))
+            with self.subTest(version=version):
+                tags = self.check_probe(tag + _mpeg(), ".mp3")["tags"]
+                self.assertEqual(tags["lyrics"], [text])
+                self.assertEqual(tags["artist_url"], ["https://example.invalid/artist"])
+                self.assertEqual(tags["lyricist"], ["Writer"])
+                self.assertEqual(tags["conductor"], ["Conductor"])
+                self.assertEqual(tags["remixer"], ["Remixer"])
+                self.assertEqual(tags["artist bio"], ["Fixture"])
+
+    @patch("mpx.probe.shutil.which", return_value=None)
+    def test_id3_lyrics_respect_encoding_description_and_metadata_budget(self, _):
+        for frame in (b"\x03ab", b"\x03engno-terminator", b"\x03eng\0\xff", b"\x04eng\0x"):
+            self.check_probe(_id3(4, (b"USLT", frame)) + _mpeg(), ".mp3", reject=True)
+        with patch.object(reader, "_TEXT_LIMIT", 16):
+            for key, frame in ((b"USLT", b"\x03eng\0"), (b"WOAR", b"")):
+                self.check_probe(_id3(4, (key, frame + bytes(20))) + _mpeg(), ".mp3", reject=True)
+
+    def test_raw_timed_text_tags_across_formats(self):
+        text = b"[00:02.5]Fixture\n"
+        info = b"INFO" + _chunk(b"ILYR", text + b"\0") + _chunk(b"IURL", b"https://example.invalid/")
+        tags = self.check_probe(_wav(_chunk(b"LIST", info)), ".wav")["tags"]
+        self.assertEqual(tags, {"lyrics": [text.decode()], "url": ["https://example.invalid/"]})
+        tags = self.check_probe(_flac((4, _comments(b"LYRICS=" + text))), ".flac")["tags"]
+        self.assertEqual(tags["lyrics"], [text.decode()])
+
+    @patch("mpx.probe.shutil.which", return_value=None)
     def test_native_mp3_rejects_bad_id3_and_unsupported_streams(self, _):
         tag = _id3(4, (b"TIT2", b"\x03Example"))
         audio = _mpeg()

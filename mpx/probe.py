@@ -174,6 +174,7 @@ _INFO_KEYS = {
     b"ITRK": "track", b"IPRT": "track", b"ISFT": "software", b"IENG": "engineer",
     b"IMUS": "composer", b"IWRI": "writer", b"ISRC": "source", b"ISBJ": "subject",
     b"IKEY": "keywords", b"ILNG": "language", b"IPUB": "publisher",
+    b"ILYR": "lyrics", b"IURL": "url",
 }
 
 
@@ -246,6 +247,7 @@ _ID3_KEYS = {
     b"TYER": "date", b"TDRC": "date", b"TDAT": "tdat", b"TCON": "genre",
     b"TRCK": "track", b"TPOS": "disc", b"TCOM": "composer", b"TSSE": "encoder",
     b"TBPM": "bpm", b"TPUB": "publisher", b"TCOP": "copyright", b"COMM": "comment",
+    b"USLT": "lyrics", b"TEXT": "lyricist", b"TPE3": "conductor", b"TPE4": "remixer",
 }
 _MP3_KBPS = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
 
@@ -259,14 +261,14 @@ def _id3_text(name, frame, meta):
     _require(0 < frame.left <= meta.text_left)
     encoding = frame.read(1)[0]
     _require(encoding <= 3)
-    if name == b"COMM":
+    if name in (b"COMM", b"USLT"):
         frame.read(3)  # language
     data = frame.read(frame.left)
     if encoding == 1:
         _require(data.startswith((b"\xff\xfe", b"\xfe\xff")))
     text = data.decode(("latin-1", "utf-16", "utf-16-be", "utf-8")[encoding])
     key = _ID3_KEYS.get(name, name.decode("ascii"))
-    if name in (b"TXXX", b"COMM"):
+    if name in (b"TXXX", b"COMM", b"USLT"):
         description, separator, text = text.partition("\0")
         _require(separator)
         if name == b"TXXX":
@@ -322,8 +324,12 @@ def _id3(source, meta):
         length = _syncsafe(tag.read(4)) if version == 4 else tag.u32("big")
         _require(length and tag.read(2) == b"\0\0")
         frame = tag.subregion(length)
-        if name.startswith(b"T") or name == b"COMM":
+        if name.startswith(b"T") or name in (b"COMM", b"USLT"):
             _id3_text(name, frame, meta)
+        elif name == b"WOAR":
+            _require(frame.left <= meta.text_left)
+            value = frame.read(frame.left).decode("latin-1").rstrip("\0")
+            meta.tag("artist_url", value, stored_size=length)
         elif name == b"APIC":
             _id3_picture(frame, meta)
         frame.skip()
