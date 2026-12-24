@@ -146,7 +146,7 @@ class PrivateDaemon(unittest.TestCase):
             stale.bind(str(self.path))
             self.path.chmod(0o600)
         self.start()
-        self.assertEqual(stat.S_IMODE(self.path.parent.stat().st_mode), 0o700)
+        self.assertIn(stat.S_IMODE(self.path.parent.stat().st_mode), (0o700, 0o2700))
         self.assertEqual(self.path.lstat().st_mode, stat.S_IFSOCK | 0o600)
         self.assertEqual(self.action('start', code=1), b'')
         self.ready()
@@ -158,6 +158,82 @@ class PrivateDaemon(unittest.TestCase):
         self.assertFalse(self.path.parent.exists())
         self.assertEqual(run('check', self.root), 0)
         self.assertEqual(run('health', self.root), 1)
+
+    def test_directory_mode_and_owner_policy(self):
+        # Some non-Linux filesystems silently clear setgid on chmod.
+        info = list(self.root.lstat())
+        for mode in (0o700, 0o2700, 0o1700, 0o4700, 0o2710, 0o701):
+            info[stat.ST_MODE] = stat.S_IFDIR | mode
+            with patch.object(Path, 'lstat', return_value=os.stat_result(info)):
+                if mode in (0o700, 0o2700):
+                    runtime._private(self.root, stat.S_IFDIR, 0o700)
+                else:
+                    with self.assertRaises(PermissionError):
+                        runtime._private(self.root, stat.S_IFDIR, 0o700)
+        info[stat.ST_MODE] = stat.S_IFDIR | 0o2700
+        info[stat.ST_UID] += 1
+        with patch.object(Path, 'lstat', return_value=os.stat_result(info)), self.assertRaises(PermissionError):
+            runtime._private(self.root, stat.S_IFDIR, 0o700)
+
+    def test_setgid_directory_restart_and_strict_socket_permissions(self):
+        for _ in range(2):
+            self.path.parent.mkdir(mode=0o700)
+            self.path.parent.chmod(0o2700)
+            self.start()
+            if sys.platform == 'linux':
+                self.assertEqual(self.path.parent.lstat().st_mode, stat.S_IFDIR | 0o2700)
+            self.assertTrue(json.loads(self.action('proxy', b'{"op":"state"}\n'))['ok'])
+            self.path.chmod(0o660)
+            self.assertEqual(run('health', self.root), 1)
+            self.assertEqual(self.action('proxy', code=1), b'')
+            self.path.chmod(0o600)
+            self.ready()
+            self.stop(self.process)
+            self.assertFalse(self.path.parent.exists())
+
+    def test_missing_half_never_rebuilds_or_changes_the_survivor(self):
+        self.root.joinpath('media').mkdir()
+        fixture(self.root / 'media' / 'fixture.wav')
+        self.start()
+        search = b'{"op":"search"}\n'
+        track = json.loads(self.action('proxy', search))['result']['items'][0]['id']
+        request = dict(op='control', client='one', action='enqueue', rev=0, track=track)
+        state = json.loads(self.action('proxy', json.dumps(request).encode() + b'\n'))
+        self.assertEqual(state['result']['queue'], [track])
+        self.assertEqual(state['result']['rev'], 1)
+        self.stop(self.process)
+        for name in ('catalog.sqlite', 'transport.sqlite'):
+            with self.subTest(missing=name):
+                missing = self.root / name
+                saved = missing.rename(self.root / 'saved')
+                self.assert_storage_refused()
+                self.assertFalse(missing.exists())
+                saved.rename(missing)
+        catalog = (self.root / 'catalog.sqlite').rename(self.root / 'saved-catalog')
+        channel = (self.root / 'transport.sqlite').rename(self.root / 'saved-transport')
+        self.assert_storage_refused()
+        catalog.rename(self.root / 'catalog.sqlite')
+        channel.rename(self.root / 'transport.sqlite')
+        self.start()
+        self.assertEqual(json.loads(self.action('proxy', search))['result']['items'][0]['id'], track)
+        self.assertEqual(json.loads(self.action('proxy', b'{"op":"state"}\n')), state)
+
+    def assert_storage_refused(self):
+        def snapshot():
+            return {p.name: (p.stat().st_mtime_ns, p.read_bytes())
+                    for p in self.root.iterdir() if p.is_file()}
+
+        before = snapshot()
+        for action in ('init', 'scan', 'start'):
+            self.assertEqual(self.action(action, code=1), b'')
+            self.assertEqual(snapshot(), before)
+
+    def test_interrupted_bootstrap_before_second_database(self):
+        with patch.object(runtime, 'room', side_effect=OSError):
+            self.assertEqual(run('start', self.root), 1)
+        self.assertTrue((self.root / 'catalog.sqlite').exists())
+        self.assertFalse((self.root / 'transport.sqlite').exists())
+        self.assert_storage_refused()
 
     def test_termination_during_initial_scan_rolls_back_and_cleans_up(self):
         previous = signal.getsignal(signal.SIGTERM)
@@ -175,6 +251,7 @@ class PrivateDaemon(unittest.TestCase):
         self.assertFalse(self.path.parent.exists())
         with closing(sqlite3.connect(self.root / 'catalog.sqlite')) as db:
             self.assertIsNone(db.execute("SELECT value FROM settings WHERE key='temporary'").fetchone())
+        self.assert_storage_refused()
 
     def test_unsafe_socket_paths_are_left_untouched(self):
         self.path.parent.mkdir(mode=0o700)
@@ -186,9 +263,14 @@ class PrivateDaemon(unittest.TestCase):
         self.assertEqual(self.action('start', code=1), b'')
         self.assertTrue(self.path.is_symlink())
         self.path.unlink()
-        self.path.parent.chmod(0o755)
+        for mode in (0o755, 0o2770, 0o1700):
+            self.path.parent.chmod(mode)
+            self.assertEqual(self.action('start', code=1), b'')
+            self.assertFalse(self.path.exists())
+        self.path.parent.rmdir()
+        self.path.parent.symlink_to(self.root)
         self.assertEqual(self.action('start', code=1), b'')
-        self.assertFalse(self.path.exists())
+        self.assertTrue(self.path.parent.is_symlink())
 
     def test_proxy_preserves_protocol_and_streams_large_replies(self):
         self.start()
@@ -216,6 +298,24 @@ class PrivateDaemon(unittest.TestCase):
                     self.assertTrue(json.loads(proxy.stdout.readline())['ok'])
                 self.stop(self.process)
                 self.assertEqual(proxy.wait(timeout=2), 1)
+                self.assertEqual(proxy.stderr.read(), b'')
+            finally:
+                if proxy.poll() is None:
+                    proxy.kill()
+
+    def test_stalled_interactive_stdout_cannot_prevent_shutdown(self):
+        self.start()
+        with closing(sqlite3.connect(self.root / 'catalog.sqlite')) as db, db:
+            db.execute("INSERT INTO art VALUES('large','image/png',zeroblob(4194304))")
+        with subprocess.Popen([*self.command, 'proxy'], stdin=subprocess.PIPE,
+                              **self.options) as proxy:
+            try:
+                proxy.stdin.write(b'{"op":"cover","hash":"large"}\n')
+                proxy.stdin.flush()
+                self.assertTrue(select.select([proxy.stdout], [], [], 3)[0])
+                # Keep stdin open and never drain the response.
+                self.stop(self.process)
+                self.assertEqual(proxy.wait(timeout=runtime.OUTPUT_TIMEOUT + 2), 1)
                 self.assertEqual(proxy.stderr.read(), b'')
             finally:
                 if proxy.poll() is None:

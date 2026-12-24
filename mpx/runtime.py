@@ -12,6 +12,7 @@ import socket
 import sqlite3
 import stat
 import sys
+import time
 
 from .catalog import connect, lookup, scan
 from .service import room, serve
@@ -19,6 +20,7 @@ from .service import room, serve
 SOCKET_ROOT = Path('/tmp')
 MAX_CLIENTS = 4
 CLIENT_TIMEOUT = 60
+OUTPUT_TIMEOUT = 2
 
 
 def _socket_path(volume):
@@ -29,7 +31,11 @@ def _socket_path(volume):
 
 def _private(path, kind, mode):
     info = path.lstat()
-    if info.st_uid != os.geteuid() or info.st_mode != (kind | mode):
+    # A setgid /tmp (Kubernetes fsGroup) passes that bit to new directories.
+    allowed = (mode, mode | stat.S_ISGID) if kind == stat.S_IFDIR else (mode,)
+    if (info.st_uid != os.geteuid() or stat.S_IFMT(info.st_mode) != kind
+            or stat.S_IMODE(info.st_mode) not in allowed
+            or (kind == stat.S_IFSOCK and info.st_nlink != 1)):
         raise PermissionError
 
 
@@ -141,13 +147,36 @@ def _start(volume):
         signal.signal(signal.SIGTERM, previous)
 
 
+@contextmanager
+def _nonblocking_output():
+    fd = sys.stdout.fileno()
+    blocking = os.get_blocking(fd)
+    os.set_blocking(fd, False)
+    try:
+        yield fd
+    finally:
+        os.set_blocking(fd, blocking)
+
+
+def _write_output(fd, block):
+    deadline = time.monotonic() + OUTPUT_TIMEOUT
+    data = memoryview(block)
+    while data:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([], [fd], [], left)[1]:
+            raise TimeoutError
+        try:
+            data = data[os.write(fd, data):]
+        except BlockingIOError:
+            continue
+
+
 def _proxy(volume):
     # Stream bounded chunks in both directions. The daemon frames requests
     # (64 KiB maximum), while cover and audio responses can span many chunks.
-    with _client(volume, 2) as peer:
+    with _client(volume, 2) as peer, _nonblocking_output() as output:
         peer.setblocking(False)
         source = sys.stdin.fileno()
-        output = sys.stdout.fileno()
         pending = b''
         outstanding = 0
         partial = False
@@ -161,9 +190,7 @@ def _proxy(volume):
                 if not block:
                     return int(source is not None or outstanding != 0)
                 outstanding -= block.count(b'\n')
-                data = memoryview(block)
-                while data:
-                    data = data[os.write(output, data):]
+                _write_output(output, block)
             if source in ready:
                 pending = os.read(source, 65536)
                 if pending:
@@ -189,33 +216,71 @@ def _health(volume):
         return int(not reply.endswith(b'\n') or json.loads(reply) != expected)
 
 
-def _storage(action, volume):
-    library = volume / 'media'
-    dbfile = volume / 'catalog.sqlite'
-    channel = volume / 'transport.sqlite'
-    if action == 'check':
-        # Verify the mounted source and schema without creating missing files.
-        if not library.is_dir() or not dbfile.is_file() or not channel.is_file():
-            return 1
+def _ready(dbfile, channel):
+    # Both settings are committed with the first successful scan. An interrupted
+    # bootstrap can leave two databases with schemas but no catalog identity.
+    try:
         with closing(_existing(dbfile)) as db:
+            keys = db.execute("SELECT count(*) FROM settings WHERE key IN ('root','source_identity')")
+            if keys.fetchone()[0] != 2:
+                return False
             db.execute('SELECT id FROM copies LIMIT 1').fetchone()
             db.execute("SELECT rowid FROM words WHERE words MATCH 'mpx' LIMIT 1").fetchone()
         with closing(_existing(channel)) as ctl:
-            if not ctl.execute('SELECT rev FROM transport WHERE slot=1').fetchone():
-                return 1
-        return 0
-    if action not in ('scan', 'serve', 'init'):
+            return ctl.execute('SELECT rev,state FROM transport WHERE slot=1').fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+
+def _storage(action, volume):
+    if action not in ('scan', 'serve', 'init', 'check'):
         return 2
-    if action == 'init':
+    library = volume / 'media'
+    dbfile = volume / 'catalog.sqlite'
+    channel = volume / 'transport.sqlite'
+    pending = volume / '.mpx-bootstrap'
+    initialized = volume / '.mpx-initialized'
+    if os.path.lexists(pending):
+        return 1
+    # Inspect both names before opening either. Never recreate one half of a
+    # retained pair, even if a previous bootstrap left only an empty file.
+    present = []
+    for path in (dbfile, channel):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or not info.st_size:
+            return 1
+        present.append(path)
+    if not present:
+        if action in ('check', 'serve') or (action == 'scan' and not library.is_dir()):
+            return 1
+        if os.path.lexists(initialized) or any(volume.glob('*.sqlite-*')):
+            return 1
+        # An interrupted first scan leaves a pending marker. Refuse even a
+        # read-only SQLite open in that case, since it can create WAL sidecars.
+        try:
+            pending.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            return 1
         library.mkdir(mode=0o700, exist_ok=True)
-    if not library.is_dir():
+        with closing(connect(dbfile)) as db, closing(room(channel)):
+            scan(db, library)
+            lookup(db, limit=1)
+        pending.rename(initialized)
+        return 0
+    if len(present) != 2 or not library.is_dir() or not _ready(dbfile, channel):
         return 1
-    if action == 'serve' and (not dbfile.is_file() or not channel.is_file()):
-        return 1
-    with closing(connect(dbfile)) as db, closing(room(channel)) as ctl:
+    if action == 'check':
+        return 0
+    with closing(_existing(dbfile, 'ro' if action == 'serve' else 'rw', 8)) as db:
+        db.row_factory = sqlite3.Row
         if action == 'serve':
-            serve(db, ctl)
+            with closing(_existing(channel, 'rw', 4)) as ctl:
+                serve(db, ctl)
             return 0
+        db.execute('PRAGMA foreign_keys=ON')
         scan(db, library)
         lookup(db, limit=1)
     return 0

@@ -1,5 +1,9 @@
 """Operator-run private development reconciliation. Only signed local Git objects."""
 import argparse
+from contextlib import contextmanager
+from copy import deepcopy
+import fcntl
+import stat
 import hashlib
 import json
 import os
@@ -81,6 +85,30 @@ def matches(expected, actual):
     return type(expected) is type(actual) and expected == actual
 
 
+def verify_pod(expected, actual, node=None):
+    # Compare complete nested security contexts, volumes, mounts and container
+    # definitions. Permit only known defaults added by the API server.
+    normalized = deepcopy(actual)
+    defaults = dict(dnsPolicy='ClusterFirst', restartPolicy='Always',
+                    schedulerName='default-scheduler', terminationGracePeriodSeconds=30)
+    if node is not None:
+        require(normalized.get('nodeName') == node, 'Unexpected placement')
+        defaults.update(serviceAccount='default', serviceAccountName='default', nodeName=node,
+                        preemptionPolicy='PreemptLowerPriority', priority=0)
+        allowed = [dict(effect='NoExecute', key='node.kubernetes.io/'+key,
+                        operator='Exists', tolerationSeconds=300)
+                   for key in ('not-ready', 'unreachable')]
+        require(all(t in allowed for t in normalized.pop('tolerations', [])), 'Unexpected toleration')
+    for key, value in defaults.items():
+        require(normalized.pop(key, value) == value, 'Unexpected pod default')
+    for c in normalized['containers']:
+        require(c.pop('terminationMessagePath', '/dev/termination-log') == '/dev/termination-log'
+                and c.pop('terminationMessagePolicy', 'File') == 'File'
+                and c.get('readinessProbe', {}).pop('successThreshold', 1) == 1,
+                'Unexpected container defaults')
+    require(normalized == expected, 'Pod differs from approved workload')
+
+
 def verify(item, live):
     require(live['metadata']['namespace'] == 'mpx' and live['metadata']['name'] == NAME
             and live['kind'] == item['kind'], 'Object identity changed')
@@ -90,35 +118,102 @@ def verify(item, live):
         require(actual == item['spec'], 'Network isolation drift')
         return
     require(matches(item['spec'], actual), 'Deployment drift')
-    pod = actual['template']['spec']
-    container = pod['containers'][0]
-    require(not any(pod.get(k) for k in ('initContainers', 'ephemeralContainers', 'hostNetwork',
-            'hostPID', 'hostIPC', 'imagePullSecrets', 'shareProcessNamespace', 'hostAliases'))
-            and pod.get('serviceAccountName', 'default') == 'default'
-            and not any(container.get(k) for k in ('args', 'lifecycle', 'ports', 'envFrom', 'stdin', 'tty'))
-            and not container['securityContext'].get('privileged')
-            and not container['securityContext']['capabilities'].get('add')
-            and actual['template']['metadata']['labels'] == LABELS, 'Unexpected workload authority')
+    require(actual['template']['metadata']['labels'] == LABELS, 'Unexpected selector')
+    verify_pod(item['spec']['template']['spec'], actual['template']['spec'])
+
+
+def binding(volume, access, claim, pv, local):
+    path, identity, uid = local[volume]
+    spec = pv['spec']
+    binding = spec['claimRef']
+    affinity = {'required': {'nodeSelectorTerms': [{'matchExpressions': [
+        {'key': 'kubernetes.io/hostname', 'operator': 'In', 'values': [local['hostname']]}]}]}}
+    require(claim['status']['phase'] == pv['status']['phase'] == 'Bound'
+            and claim['spec']['volumeName'] == volume
+            and spec['persistentVolumeReclaimPolicy'] == 'Retain'
+            and spec['local']['path'] == path and spec['nodeAffinity'] == affinity
+            and spec['storageClassName'] == claim['spec']['storageClassName'] == local['class']
+            and binding['name'] == volume and binding['namespace'] == 'mpx'
+            and pv['metadata']['uid'] == identity
+            and binding['uid'] == claim['metadata']['uid'] == uid
+            and spec['accessModes'] == claim['spec']['accessModes'] == [access],
+            'Unexpected storage binding')
+
+
+def storage_inputs():
+    policy = Path(os.environ['MPX_STORAGE_FILE'])
+    info = policy.lstat()
+    require(policy.is_absolute() and stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+            and info.st_mode & 0o077 == 0, 'Private operator storage policy required')
+    profile = json.loads(policy.read_bytes())
+    media, catalog = [Path(profile[key][0]) for key in ('mpx-media','mpx-catalog')]
+    require(all(p.is_absolute() and '..' not in p.parts for p in (media, catalog))
+            and not media.is_relative_to(catalog) and not catalog.is_relative_to(media)
+            and profile['node'] and profile['hostname'] and profile['class'], 'Invalid storage boundary')
+    return profile
 
 
 def preflight(request):
     ns = request('get namespace mpx')
     require(ns['metadata']['labels'].get('pod-security.kubernetes.io/enforce') == 'restricted'
             and ns['status']['phase'] == 'Active', 'Restricted namespace required')
+    local = storage_inputs()
     for volume, access in [('mpx-media', 'ReadOnlyMany'), ('mpx-catalog', 'ReadWriteOnce')]:
-        claim = request('get pvc '+volume)
-        pv = request('get pv '+volume)
-        binding = pv['spec']['claimRef']
-        require(claim['status']['phase'] == pv['status']['phase'] == 'Bound'
-                and claim['spec']['volumeName'] == volume
-                and pv['spec']['persistentVolumeReclaimPolicy'] == 'Retain'
-                and 'local' in pv['spec'] and 'nodeAffinity' in pv['spec']
-                and binding['name'] == volume and binding['namespace'] == 'mpx'
-                and binding['uid'] == claim['metadata']['uid']
-                and pv['spec']['accessModes'] == claim['spec']['accessModes'] == [access],
-                'Unexpected storage binding')
+        binding(volume, access, request('get pvc '+volume), request('get pv '+volume), local)
     require(not request('get services')['items'] and not request('get rolebindings')['items'],
             'Unexpected service or namespace grant')
+    for policy in request('get networkpolicies')['items']:
+        if policy['metadata']['name'] != NAME:
+            labels = policy['spec']['podSelector'].get('matchLabels', {})
+            require(any(k in LABELS and LABELS[k] != value for k, value in labels.items()),
+                    'Another policy may select the library')
+    return local['node']
+
+
+def verify_running(request, items):
+    node = preflight(request)
+    verify(items[0], request('get networkpolicy '+NAME))
+    deployment = request('get deployment '+NAME)
+    verify(items[1], deployment)
+    def owned(child, parent):
+        refs = child['metadata'].get('ownerReferences', [])
+        return len(refs) == 1 and refs[0].get('controller') and refs[0]['uid'] == parent['metadata']['uid']
+    pods = request('get pods -l app.kubernetes.io/instance=library')['items']
+    require(len(pods) == 1, 'Expected one library pod')
+    pod = pods[0]
+    rs = request('get replicasets -l app.kubernetes.io/instance=library')['items']
+    require(any(owned(pod, obj) and owned(obj, deployment) for obj in rs), 'Unexpected pod owner')
+    labels = dict(pod['metadata']['labels'])
+    require(labels.pop('pod-template-hash', None) and labels == LABELS, 'Unexpected pod labels')
+    expected = items[1]['spec']['template']['spec']
+    verify_pod(expected, pod['spec'], node)
+    status = pod['status']['containerStatuses']
+    require(len(status) == 1 and status[0]['ready'] and status[0]['name'] == 'mpx'
+            and status[0]['imageID'].split('@')[-1] == expected['containers'][0]['image'].split('@')[1],
+            'Running image or readiness mismatch')
+
+
+def owner(old):
+    fields = old['metadata'].get('managedFields', [])
+    owners = [m for m in fields if 'f:spec' in m.get('fieldsV1', {})]
+    require(owners and all(m['manager'] == MANAGER and m['operation'] == 'Apply' for m in owners)
+            and not old['metadata'].get('ownerReferences') and old['metadata']['labels'] == LABELS,
+            'Will not adopt an existing resource')
+
+
+@contextmanager
+def single_writer():
+    # One operator workstation, one UID, all local MPX checkouts.
+    path = f'/tmp/mpx-library-operator-{os.getuid()}.lock'
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.getuid()
+                and st.st_mode & 0o077 == 0, 'Unsafe lock file')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
 
 
 def reconcile(items, request, apply):
@@ -129,11 +224,7 @@ def reconcile(items, request, apply):
         target = 'get '+kind.lower()+' '+NAME
         old = request(target+' --ignore-not-found --show-managed-fields')
         if old:
-            managers = {m['manager'] for m in old['metadata'].get('managedFields', [])}
-            require(MANAGER in managers and not old['metadata'].get('ownerReferences')
-                    and old['metadata']['labels'] == LABELS
-                    and not any('flux' in m or 'helm' in m or 'kustomize' in m for m in managers),
-                    'Will not adopt an existing resource')
+            owner(old)
             if kind == 'NetworkPolicy':
                 verify(item, old)
         cmd = 'apply --server-side --field-manager='+MANAGER+' -f -'
@@ -213,6 +304,7 @@ def run():
         if args.apply:
             execute(transport, 'run', 'kubectl -n mpx rollout status deployment/'+NAME+' --timeout=180s',
                     timeout=200)
+            verify_running(request, items)
             execute(transport, 'run', 'kubectl -n mpx exec deployment/'+NAME+
                     ' -c mpx -- /usr/bin/python3 -m mpx.runtime health')
             print('Running server passed health check', flush=True)
@@ -223,7 +315,8 @@ def run():
 
 if __name__ == '__main__':
     try:
-        run()
+        with single_writer():
+            run()
     except (OSError, KeyError, TypeError, IndexError, subprocess.SubprocessError):
         sys.exit('Reconciliation stopped. Check Git signatures, transport, admission and rollout.')
     except ValueError as error:

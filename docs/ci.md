@@ -128,3 +128,21 @@ database to a private destination, check integrity and rehearse restoration on
 copies. Keep the original image and pin. Roll back with the preceding approved
 checkout and pin only if schema compatible. Otherwise stop the rollout and
 restore to separate claims. Never delete the retained files as a rollback step.
+
+### Private operator prerequisites
+
+Set `MPX_STORAGE_FILE` to the absolute path of a regular, operator-owned JSON
+file with mode 0600 outside Git. Record the intended node name in `node`, the
+node's hostname label in `hostname`, and the existing local storage class name
+in `class`. Each of `mpx-media` and `mpx-catalog` holds a three-element array
+of the verified physical directory, PV UID and PVC UID. Obtain these only after
+checking physical paths, ownership, available capacity, separate roots and
+bindings on the target. Never generate the policy from unchecked live objects.
+A new binding requires a fresh independent verification.
+
+The sole operator machine serializes promotion and reconciliation with a
+per-user OS lock. Before writing, it rejects competing policy selectors and
+foreign ownership of workload fields. During rollout it verifies the running
+Pod through its ReplicaSet, full container specification, security context,
+mounts, placement and digest. A failed post-check stops the operator. Inspect
+the workload immediately and restore the previous verified state if required.

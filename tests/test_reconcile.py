@@ -62,3 +62,88 @@ class DeliveryTests(TestCase):
     def test_preflight_rejects_missing_namespace_policy(self):
         with self.assertRaises(ValueError):
             r.preflight(lambda _: dict(metadata=dict(labels={})))
+
+    def test_exact_mounts_context_and_container(self):
+        spec = self.deploy['spec']['template']['spec']
+        spec['securityContext'] = {'fsGroup':65532}
+        spec['containers'][0]['volumeMounts'] = [dict(mountPath='/data', name='media', readOnly=True)]
+        r.verify_pod(spec, dict(spec,nodeName='target',priority=0), 'target')
+        for field in ('mount','group','init','node','account'):
+            altered = deepcopy(spec)
+            altered['nodeName'] = 'target'
+            if field == 'mount':
+                altered['containers'][0]['volumeMounts'][0]['subPath'] = 'other'
+            elif field == 'group':
+                altered['securityContext']['supplementalGroups'] = [0]
+            elif field == 'init':
+                altered['initContainers'] = [{}]
+            elif field == 'node':
+                altered['nodeName'] = 'other'
+            else:
+                altered['serviceAccountName'] = 'other'
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                r.verify_pod(spec, altered, 'target')
+
+    def test_ownership_and_exclusive_writer(self):
+        entry = dict(manager=r.MANAGER, operation='Apply', fieldsV1={'f:spec':{}})
+        obj = deepcopy(self.deploy)
+        obj['metadata']['managedFields'] = [entry]
+        r.owner(obj)
+        obj['metadata']['managedFields'].append(dict(entry, manager='other'))
+        with self.assertRaises(ValueError):
+            r.owner(obj)
+        with r.single_writer():
+            with self.assertRaises(BlockingIOError), r.single_writer():
+                self.fail('Second writer entered')
+        with r.single_writer():
+            pass
+
+    def test_private_storage_roots_and_binding(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        local = {'node':'target', 'hostname':'label', 'class':'dedicated',
+                 'mpx-media':['/samples','pv1','claim1'], 'mpx-catalog':['/state','pv2','claim2']}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'policy'
+            path.touch(mode=0o600)
+            with mock.patch.dict(os.environ, MPX_STORAGE_FILE=str(path)):
+                path.write_text(json.dumps(local))
+                self.assertEqual(r.storage_inputs(), local)
+                for other in ('/samples','/samples/sub','/','../samples'):
+                    bad = deepcopy(local)
+                    bad['mpx-catalog'][0] = other
+                    path.write_text(json.dumps(bad))
+                    with self.assertRaises(ValueError):
+                        r.storage_inputs()
+        name = 'mpx-media'
+        modes = ['ReadOnlyMany']
+        claim = dict(status=dict(phase='Bound'),metadata=dict(uid='claim1'),
+                     spec=dict(accessModes=modes, volumeName=name, storageClassName='dedicated'))
+        affinity = dict(required=dict(nodeSelectorTerms=[dict(matchExpressions=[
+            dict(key='kubernetes.io/hostname',operator='In',values=['label'])])]))
+        pv = dict(status=claim['status'],metadata=dict(uid='pv1'),spec=dict(
+            persistentVolumeReclaimPolicy='Retain', storageClassName='dedicated',
+            claimRef=dict(name=name,namespace='mpx',uid='claim1'),nodeAffinity=affinity,
+            local=dict(path='/samples'),accessModes=modes))
+        r.binding(name,modes[0],claim,pv,local)
+        for change in [dict(local=dict(path='/state')), dict(nodeAffinity={}),
+                       dict(storageClassName='different'), dict(persistentVolumeReclaimPolicy='Delete'),
+                       dict(claimRef=dict(name=name,namespace='mpx',uid='someone'))]:
+            with self.assertRaises(ValueError):
+                r.binding(name,modes[0],claim,dict(pv,spec=dict(pv['spec'],**change)),local)
+
+    @mock.patch.object(r,'binding')
+    @mock.patch.object(r,'storage_inputs',return_value={'node':'target'})
+    def test_additive_network_grant_denied_before_writes(self, *_):
+        policy = deepcopy(self.policy)
+        policy['metadata']['name'] = 'grant'
+        policy['spec']['podSelector'] = {}
+        def request(cmd, item=None):
+            self.assertTrue(cmd.startswith('get '))
+            if cmd == 'get namespace mpx':
+                return dict(metadata=dict(labels={'pod-security.kubernetes.io/enforce':'restricted'}),
+                            status=dict(phase='Active'))
+            return dict(items=[policy] if cmd == 'get networkpolicies' else [])
+        with self.assertRaisesRegex(ValueError, 'policy'):
+            r.reconcile([self.policy,self.deploy],request,True)
