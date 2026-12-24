@@ -118,7 +118,7 @@ function rig(continuous){
       };
     },
     advance:item=>{r.moves.push(item);return r.join?.(item);},
-    fail:(error,seconds)=>r.errors.push({error,seconds}),
+    fail:(error,seconds,cursor)=>{r.cursor=cursor;r.errors.push({error,seconds});},
     end:()=>r.ends++,
     tick:()=>r.ticks++
   });
@@ -444,6 +444,16 @@ async function loss(continuous){
 }
 async function failures(continuous){
   const r=rig(continuous),e=r.engine,a=row('a'),b=row('b');
+  const cross=rig(continuous);
+  cross.next=b;
+  cross.engine.start(a);
+  await flush();
+  const device=contexts.at(-1);
+  device.currentTime=device.nodes[2].at+.125;
+  device.state='interrupted';
+  device.onstatechange();
+  assert(cross.cursor.unannounced&&cross.cursor.item===b);
+  assert.equal(cross.errors[0].seconds,Math.round(.125*44100)/44100);
   const error=Error('expired read'),held=gate();
   r.wait=async item=>{if(item===a){await held.promise;throw error;}};
   assert(e.start(a,.25));

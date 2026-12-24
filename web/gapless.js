@@ -663,9 +663,12 @@ export function continuous({next=()=>null,read,warm=()=>{},advance,end,fail,tick
   }
   function failure(s,error){
     if(live!==s)return;
-    const seconds=position(heard(s));
+    const part=heard(s),seconds=position(part);
+    // A device can disappear between the first audible sample of B and
+    // the tick that acknowledges B. Never apply B's cursor to A.
+    const cursor={item:part.item,unannounced:part!==s.current};
     stop();
-    fail(error,seconds);
+    fail(error,seconds,cursor);
   }
   function interrupted(s){
     // Losing the device while paused must not initiate native playback.

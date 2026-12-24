@@ -179,6 +179,103 @@ async function explicitCopy(browser,fixture){
   });
 }
 
+async function boundaryControls(browser,fixture){
+  for(const action of ['pause','next','interrupt']){
+    const bridge=fixtureBridge(fixture),{room,rows:[a,b],controls,call}=bridge;
+    room.queue=[b.id,a.id];
+    let release,started;
+    const pending=new Promise(resolve=>{started=resolve;});
+    const hold=new Promise(resolve=>{release=resolve;});
+    bridge.call=async r=>{
+      if(r.op==='search')return {ok:true,result:{items:[a,{...b,sha256:''}],next:null}};
+      const result=await call(r);
+      if(r.action==='next'&&room.occurrence===2){started();await hold;}
+      return result;
+    };
+    await withPlayer(browser,bridge,async page=>{
+      await command(page,'select','#play');
+      await playing(page,a.title);
+      await prepareJoin(page,a,94);
+      await page.evaluate(()=>graph.advance(join.next.at+.1));
+      await Promise.race([pending,delay(5000).then(()=>{throw Error('missing advance');})]);
+      try{
+        if(action==='interrupt')await page.evaluate(()=>{graph.state='interrupted';graph.onstatechange();});
+        else await page.click(action==='pause'?'#toggle':'#next');
+        if(action!=='next')assert(await page.evaluate(()=>graph.state==='closed'));
+      }finally{release();}
+      const deadline=Date.now()+6500;
+      while((action==='next'?room.occurrence!==3:room.playing)&&Date.now()<deadline)await delay(25);
+      if(action==='next'){
+        assert.equal(room.occurrence,3);
+        assert.equal(room.track,a.id);
+        assert.equal(controls.filter(r=>r.action==='next').length,2);
+        await playing(page,a.title);
+      }else{
+        assert.equal(room.track,b.id);
+        assert(!room.playing,'new occurrence ignored a stop');
+        await page.waitForSelector('#toggle[aria-label="Play"]');
+        assert(await page.evaluate(()=>outputs.every(g=>g.state==='closed')));
+        await command(page,'play','#toggle');
+        await playing(page,b.title);
+      }
+    });
+  }
+  console.log('Pause, skip and interruption during a delayed deferred-track acknowledgement passed');
+}
+async function rejectedAudio(browser,fixture){
+  for(const damage of ['digest','crc']){
+    const bridge=fixtureBridge(fixture);
+    if(damage==='digest')bridge.rows[0].sha256='0'.repeat(64);
+    else{
+      const bad=Buffer.from(fixture.files[0]);
+      bad[bad.length-1]^=1;
+      const corrupt=fixtureBridge({...fixture,files:[bad,fixture.files[1]]});
+      Object.assign(bridge,corrupt);
+    }
+    await withPlayer(browser,bridge,async page=>{
+      await command(page,'select','#play');
+      await playing(page,bridge.rows[0].title);
+      await command(page,'seek',()=>page.locator('#seek').evaluate(bar=>{
+        bar.value='95';
+        for(const event of ['input','change'])bar.dispatchEvent(new Event(event,{bubbles:true}));
+      }));
+      const deadline=Date.now()+7000;
+      while(bridge.room.playing&&Date.now()<deadline){
+        await page.evaluate(()=>{if(graph.live.length)graph.advance(graph.currentTime+.4);});
+        await delay(30);
+      }
+      assert(!bridge.room.playing,'rejected audio did not stop');
+      assert.equal(bridge.room.occurrence,1);
+      assert.equal(bridge.controls.at(-1).action,'pause');
+      await noCopies(page);
+    });
+  }
+  console.log('Digest and FLAC checksum errors stopped playback without native fallback');
+}
+
+
+async function unavailableStorage(browser,fixture){
+  const bridge=fixtureBridge(fixture);
+  await withPlayer(browser,bridge,async page=>{
+    await page.evaluate(()=>{
+      const transaction=IDBDatabase.prototype.transaction;
+      IDBDatabase.prototype.transaction=function(...args){
+        if(this.name==='mpx-copies')throw new DOMException('Unavailable','InvalidStateError');
+        return transaction.apply(this,args);
+      };
+      // Click while the previous selection still belongs to Collection.
+      document.getElementById('saved').click();
+      document.getElementById('play').click();
+    });
+    await page.locator('#empty').filter({hasText:'Local storage unavailable'}).waitFor();
+    await page.waitForResponse(r=>r.url()===origin+'/api'&&r.request().postDataJSON().op==='state');
+    assert.deepEqual(bridge.reads,[0,0]);
+    assert.deepEqual(bridge.controls,[]);
+    assert.equal(await page.evaluate(()=>outputs.length),0);
+  });
+  console.log('Unavailable offline storage cannot stream an old library selection');
+}
+
 async function run(){
   const fixture=fixtures();
   const browser=await chromium.launch({headless:true,chromiumSandbox:true,env:childEnv(),
@@ -187,6 +284,9 @@ async function run(){
     await queuePlayback(browser,fixture);
     await editedJoin(browser,fixture);
     await explicitCopy(browser,fixture);
+    await boundaryControls(browser,fixture);
+    await rejectedAudio(browser,fixture);
+    await unavailableStorage(browser,fixture);
     if(process.argv.length>2)await saturated(browser,process.argv.slice(2));
   }finally{await browser.close();}
 }

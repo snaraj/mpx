@@ -149,14 +149,21 @@ const output=continuous({
     }
     updateControls();
   },
-  fail(error,seconds){
-    // Preserve the listening position if the browser requires its native
-    // decoder. A lost lease, paused turn or superseded load cannot restart.
-    if(!current||joining||(!isLocal&&(!ownsTurn()||!loadedTurn())))return;
-    const at=Number.isFinite(seconds)?seconds:lastSeconds;
-    stopOutput();
-    nativeOnly=true;
-    void nativePlay(at);
+  fail(error,seconds,cursor){
+    // A stream admitted for checked playback may have failed a CRC or
+    // digest. Never reopen it via unchecked native playback. Device errors
+    // also require an explicit retry against the confirmed occurrence.
+    if(!current||(!isLocal&&(!ownsTurn()||!loadedTurn())))return;
+    temporary.clear();
+    if(joining)joining.pause=true;
+    else if(isLocal){
+      if(!cursor.unannounced&&cursor.item.id===current.id)lastSeconds=seconds;
+    }else{
+      pendingPause=state;
+      settle();
+    }
+    updateControls();
+    notify('Playback stopped. Check the recording and output device before retrying.');
   }
 });
 function stopped(){return output.active?output.paused:audio.paused;}
@@ -230,11 +237,14 @@ async function settleJoin(job){
     return;
   }
   const queued=state.queue.length&&repeat!=='one';
+  job.turn=state;
   const ok=await command(queued?'next':'select',queued?{}:{track:next.id,here:true});
   if(!ok&&joining===job){
-    stopOutput();
-    pendingEnd=job.turn;
-    // Re-read authoritative state before retrying a lost acknowledgement.
+    // The request may have reached the room. Keep this job until a fresh
+    // state read resolves it, including any Pause or skip during the wait.
+    job.uncertain=true;
+    output.stop();
+    temporary.warm(null);
   }
 }
 function notify(msg) {
@@ -654,7 +664,11 @@ async function browse(retry=true){
       notify('Collection partially loaded. Click Collection to retry.');
     }else if(view==='library'){
       recoverLibrary=true;view='saved';await browse();notify('Server unavailable. Showing saved music.');
-    }else $('empty').textContent='Local storage unavailable.';
+    }else{
+      items=saved=[];
+      render();
+      $('empty').textContent='Local storage unavailable.';
+    }
   }
 }
 async function track(key) {
@@ -906,7 +920,7 @@ function rememberEnd(){
 function settle(){
   if(changing||!online)return;
   if(pendingPause)void command('pause');
-  else if(joining)void settleJoin(joining);
+  else if(joining){if(!joining.uncertain)void settleJoin(joining);}
   else if(pendingEnd&&ownsTurn()&&sameTurn(pendingEnd,state))void adjacent(1,true);
 }
 async function apply(nextState,stamp,force=false,explicitPlay=false){
@@ -915,6 +929,12 @@ async function apply(nextState,stamp,force=false,explicitPlay=false){
   if(remaining(stamp)<=0){checkOutput();return;}
   if(!isLocal||force)confirmOutput(nextState,stamp);
   if(!isLocal||force)outputSettings();
+  if(joining?.uncertain&&sameTurn(nextState,joining.turn)){
+    const pause=joining.pause;
+    stopOutput();
+    if(pause)pendingPause=state;
+    else pendingEnd=state;
+  }
   if(nextState.rev===appliedRev&&!force){
     // A report can arrive after a later poll. It only advances the displayed
     // cursor. It never reloads a source, issues a seek or calls play().
@@ -938,9 +958,16 @@ async function apply(nextState,stamp,force=false,explicitPlay=false){
   if(isLocal&&!force)return;
   if(joining&&!isLocal&&ownsTurn()&&state.track===joining.track.id&&
     !seek&&state.rev===joining.turn.rev+1&&state.occurrence===joining.turn.occurrence+1){
+    const job=joining;
     loadedOccurrence=state.occurrence;
-    if(adopt(joining.track)){
+    if(job.pause){
+      // Pause already silenced the buffered successor. Apply that intent
+      // to the new room occurrence before any load can restart it.
+      pendingPause=state;
+      stopOutput();
+    }else if(adopt(job.track)){
       appliedRev=state.rev;
+      if(job.skip)void adjacent(job.skip);
       return;
     }
     loadedOccurrence=undefined;
@@ -1011,13 +1038,29 @@ async function command(action,params={}) {
 async function start(t,local=view==='saved') {
   if(!t)return;
   if(local) {
+    // The view can change while the offline catalog is still opening.
+    // Never interpret a stale library selection as a device copy.
+    if(!t.sourceId||!t.sha256||t.id!==t.sourceId+':'+t.sha256||
+        !saved.some(copy=>copy.id===t.id&&copy.copyToken===t.copyToken))
+      return notify('Choose a saved recording in Offline.');
     recoverLibrary=false;
     if(online&&state.owner===id&&state.playing)await command('pause');
     try{if(await load(t,true)){void play();updateControls();}}
     catch{notify('Offline copy unavailable. Reopen Offline to refresh.');}
   }else await command('select',{track:t.id,here:!remote()});
 }
+function syncBoundary(){
+  if(!joining&&output.transitioning)output.refresh();
+}
 async function toggle(){
+  syncBoundary();
+  if(joining){
+    joining.pause=true;
+    output.stop();
+    temporary.warm(null);
+    updateControls();
+    return;
+  }
   if(remote()&&!online)return notify('Reconnect to control the other player.');
   if(!current&&(isLocal||!state.track))return start(selected);
   if(isLocal){
@@ -1049,6 +1092,10 @@ function albumSequence(){
   return shuffled.map(key=>byId.get(key)).filter(Boolean);
 }
 function adjacent(step,ended=false){
+  if(!ended){
+    syncBoundary();
+    if(joining){joining.skip=step;return;}
+  }
   if(step===1&&!isLocal&&state.queue.length&&!(ended&&repeat==='one'))return command('next');
   if(!current)return start(selected);
   if(ended&&repeat==='one')return start(current,isLocal);

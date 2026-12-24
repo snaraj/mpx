@@ -499,6 +499,7 @@ export function playbackCache(resolve){
       const local=await originalReader(copy,signal,closed);
       check(signal);
       job.local=local;
+      job.copy=copy;
     }
     job.item={...item,sha256:pinned};
     job.ready=true;
@@ -570,9 +571,16 @@ export function playbackCache(resolve){
     let job=select(item);
     await open(job,item,signal);
     if(job.local){
-      // Reopen the catalog on a later play. Existing legacy Blob readers
-      // keep their own verified snapshot, even if another client edits it.
+      // A preload may have outlived a deletion or replacement in another
+      // window. Check the catalog again at promotion, even for legacy Blobs.
       recent.delete(job);
+      const copy=await savedCopy(job.item);
+      check(job.closed);
+      check(signal);
+      if(!copy||copy.copyToken!==job.copy.copyToken||copy.sha256!==job.copy.sha256||
+          copy.sourceId!==job.copy.sourceId||copy.size!==job.copy.size)
+        throw Error('Offline copy unavailable.');
+      // An admitted reader keeps its own verified snapshot.
       return job.local;
     }
     return async(start,end,signal)=>{

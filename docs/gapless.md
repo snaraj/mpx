@@ -18,6 +18,8 @@ delay it preloads one successor, up to 128 MiB for a complete file or the first
 2 MiB for a larger file. A skip cancels obsolete speculative work. Source
 identity and range checks precede decoding. The final range waits for a matching
 whole-file SHA-256. Earlier ranges can play before that comparison completes.
+A failed checksum stops playback. MPX never retries rejected bytes in a
+second decoder. After an output interruption, press **Play** to retry.
 
 ## What to expect at a boundary
 

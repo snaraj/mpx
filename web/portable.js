@@ -314,16 +314,15 @@ const engine=continuous({
   },
   warm(){}, // Picker and saved files are already local.
   advance,end:advance,tick,
-  fail(error,seconds=position()){
-    // Native playback can still handle a stream this decoder rejected.
+  fail(error,seconds,cursor){
     if(!current||mediaURL)return;
-    engine.stop();
-    if(seconds>=current.audio.duration&&playRequested){advance();return;}
-    resumeAt=seconds;
-    if(playRequested)playNative();
-    else loadNative(true);
+    // Once decoding starts, a rejected frame must never reach another
+    // decoder. Unsupported formats are handled before starting the engine.
+    playRequested=false;
+    if(!cursor.unannounced&&cursor.item===current)resumeAt=seconds;
     controls();
     mediaState();
+    notify('Playback stopped. Check the file or output device and try again.');
   }
 });
 

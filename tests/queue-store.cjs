@@ -408,6 +408,11 @@ async function run(){
   const old={...legacy,sourceId:legacy.id,id:key(legacy)};
   store('catalog',old.id,old);
   store('audio',old.id,new Blob([files.get(legacy.id).bytes],{type:legacy.mime}));
+  q.warm(old);
+  await new Promise(resolve=>setTimeout(resolve,160));
+  tables.catalog.delete(JSON.stringify(old.id));
+  await assert.rejects(q.read(old),/Offline copy unavailable/);
+  store('catalog',old.id,old);
   const bareRead=await q.read(legacy);
   await loc.rename(old,'Legacy edit');
   const legacyRead=await q.read(old);
