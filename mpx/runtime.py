@@ -78,7 +78,7 @@ def _listener(volume):
 
 
 def _existing(path, mode='ro', timeout=1):
-    return sqlite3.connect(path.as_uri() + '?mode=' + mode, uri=True, timeout=timeout)
+    return sqlite3.connect(path.absolute().as_uri() + '?mode=' + mode, uri=True, timeout=timeout)
 
 
 def _session(peer, volume):
@@ -87,6 +87,7 @@ def _session(peer, volume):
           closing(_existing(volume / 'catalog.sqlite')) as db,
           closing(_existing(volume / 'transport.sqlite', 'rw', 4)) as ctl,
           peer.makefile('rb') as source, peer.makefile('w', encoding='utf-8') as output):
+        peer.settimeout(CLIENT_TIMEOUT)
         db.row_factory = sqlite3.Row
         serve(db, ctl, source, output)
 
@@ -107,15 +108,18 @@ def _serve_clients(listener, volume):
             while not stopping:
                 try:
                     peer, _ = listener.accept()
-                except TimeoutError:
+                except (TimeoutError, ConnectionAbortedError):
                     continue
                 # Bound admitted sockets too. The executor's work queue is unbounded.
                 active = {job: sock for job, sock in active.items() if not job.done()}
                 if len(active) >= MAX_CLIENTS:
                     peer.close()
                     continue
-                peer.settimeout(CLIENT_TIMEOUT)
-                active[workers.submit(_session, peer, volume)] = peer
+                try:
+                    active[workers.submit(_session, peer, volume)] = peer
+                except RuntimeError:
+                    peer.close()
+                    raise
         finally:
             # Wake blocked readers and writers before joining the workers.
             for peer in active.values():
@@ -223,7 +227,7 @@ def run(action, volume):
         return _storage(action, volume)
     try:
         return handler(volume)
-    except (OSError, ValueError, sqlite3.Error):
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
         return 1
 
 

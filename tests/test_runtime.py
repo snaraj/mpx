@@ -4,6 +4,7 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import sqlite3
@@ -202,6 +203,23 @@ class PrivateDaemon(unittest.TestCase):
         self.assertEqual(control['result']['rev'], 1)
         state = json.loads(self.action('proxy', b'{"op":"state"}'))
         self.assertEqual(state, control)
+
+    def test_interactive_proxy_flushes_and_exits_when_daemon_stops(self):
+        self.start()
+        with subprocess.Popen([*self.command, 'proxy'], stdin=subprocess.PIPE,
+                              **self.options) as proxy:
+            try:
+                for frame in (b'{"op":"state"}\n', b'{"op":"search"}\n'):
+                    proxy.stdin.write(frame)
+                    proxy.stdin.flush()
+                    self.assertTrue(select.select([proxy.stdout], [], [], 2)[0])
+                    self.assertTrue(json.loads(proxy.stdout.readline())['ok'])
+                self.stop(self.process)
+                self.assertEqual(proxy.wait(timeout=2), 1)
+                self.assertEqual(proxy.stderr.read(), b'')
+            finally:
+                if proxy.poll() is None:
+                    proxy.kill()
 
     def test_proxy_detects_lost_reply_and_health_rejects_invalid_response(self):
         self.assertEqual(run('init', self.root), 0)
