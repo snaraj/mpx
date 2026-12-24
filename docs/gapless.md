@@ -31,7 +31,9 @@ change to be acknowledged before scheduling a third recording.
 
 The decoder accepts mono or stereo FLAC with known length, 16 or 24 bits,
 and sample rates from 8 to 192 kHz. The browser must accept the rate.
-Sample rate, bit depth and channel count must match across the join.
+Sample rate and channel count must match across the join. A 16-bit track
+can follow a 24-bit track or vice versa. Each track keeps its own decoder
+and both depths fit exactly in the shared Float32 audio buffers.
 Other formats use ordinary browser playback. A format change, a slow read,
 an output device change or a browser interruption can cause a pause.
 A manual skip can require new data. A first seek far ahead may have to
@@ -39,6 +41,12 @@ decode intervening frames. The browser, operating system and hardware can
 all affect the final output.
 
 The decoder checks STREAMINFO, frame numbers, CRCs and sample counts.
+For compatibility, the graphical player also reads older LPC frames where
+warm-up samples occupy the entire first Rice partition. This falls outside
+[the FLAC specification](https://www.rfc-editor.org/rfc/rfc9639.html#section-9.2.7).
+That partition still carries a parameter and contributes no residual samples.
+The command-line reference decoder remains strict.
+
 Scheduling uses a rolling six-second PCM window plus a decoded block.
 At stereo 192 kHz, six seconds of Float32 samples take about 8.8 MiB.
 Compressed data, browser and decoder overhead are additional.

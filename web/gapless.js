@@ -115,7 +115,12 @@ class Frame {
         coeff=Array.from({length:order},()=>this.signed(precision));
       }
       const method=this.read(2),parts=1<<this.read(4),span=length/parts;
-      check(method<=1&&Number.isInteger(span)&&span>order);
+      // Some legacy LPC frames use all of partition zero for warm-up.
+      // RFC 9639 section 9.2.7 requires a larger span. For playback only,
+      // consume its Rice parameter and zero residuals, as FFmpeg does.
+      // The frame must still pass all size, range, padding and CRC checks.
+      const emptyFirst=kind>=32&&span===order&&parts>1;
+      check(method<=1&&Number.isInteger(span)&&(span>order||emptyFirst));
       const param=4+method,divisor=2**shift,bound=2**(width-1);
       let pos=order;
       for(let part=1;part<=parts;part++){
@@ -596,12 +601,14 @@ export function continuous({next=()=>null,read,warm=()=>{},advance,end,fail,tick
     if(item?.id==null)return null;
     try{
       const layout=queuePlan([item]);
-      if(match&&(layout.rate!==match.rate||layout.channels!==match.channels||layout.bits!==match.bits))return null;
+      // Each recording has its own FLAC decoder. Both 16-bit and 24-bit
+      // signed samples fit exactly in the shared Float32 output planes.
+      if(match&&(layout.rate!==match.rate||layout.channels!==match.channels))return null;
       return layout;
     }catch{return null;}
   }
   function same(part,layout){
-    if(!part||!layout||part.layout.frames!==layout.frames)return false;
+    if(!part||!layout||part.layout.frames!==layout.frames||part.layout.bits!==layout.bits)return false;
     const a=part.item,b=layout.entries[0].item;
     return a.id===b.id&&a.size===b.size&&(!a.version||!b.version||a.version===b.version)&&
       (!a.sha256||!b.sha256||a.sha256===b.sha256);

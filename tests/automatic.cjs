@@ -173,9 +173,9 @@ async function single(continuous){
   assert.deepEqual(r.errors,[]);
   e.stop();
 }
-async function joins(continuous,rate,bits){
+async function joins(continuous,rate,bits,middle=bits){
   const r=rig(continuous),e=r.engine;
-  const [a,b,c]=[rate+13,rate-17,rate+37].map((n,i)=>row(i,n,rate,2,bits));
+  const [a,b,c]=[rate+13,rate-17,rate+37].map((n,i)=>row(i,n,rate,2,i===1?middle:bits));
   r.next=b;
   assert(e.start(a));
   const ctx=contexts.at(-1);
@@ -191,6 +191,8 @@ async function joins(continuous,rate,bits){
   assert.deepEqual(r.moves,[b]);
   assert(e.transitioning&&e.item===b&&e.seconds===0);
   assert(!e.adopt(c));
+  assert(!e.adopt({...b,audio:{...b.audio,bits:40-b.audio.bits}}),
+    'a changed depth cannot replace an already prepared occurrence');
   r.next=c;
   e.refresh();
   await ctx.to(first.at+.125);
@@ -514,9 +516,59 @@ async function failures(continuous){
   assert.equal(frames(contexts.at(-1)),44100*.75);
   e.stop();
 }
+// A single silent LPC frame with a full warm-up partition. Exercise the
+// decoder through the same range interface and reject adjacent invalid cases.
+async function legacyPartition(queuePlan,blocks){
+  const t=row('legacy',64,44100,1);
+  const header=t.file.subarray(0,50);
+  async function decode(partitionOrder,damage=false,fixed=false){
+    const bits=[];
+    const put=(width,value)=>{for(let i=width-1;i>=0;i--)bits.push((value>>>i)&1);};
+    if(fixed){
+      put(8,24); // FIXED order 4, sixteen partitions of four
+      for(let i=0;i<4;i++)put(16,0);
+      put(2,0);put(4,partitionOrder);
+      for(let part=0;part<16;part++){
+        put(4,0);
+        if(part)put(4,15);
+      }
+    }else{
+      put(8,126); // LPC order 32
+      for(let i=0;i<32;i++)put(16,0);
+      put(4,0);put(5,0); // one-bit coefficients, no shift
+      for(let i=0;i<32;i++)put(1,0);
+      put(2,0);put(4,partitionOrder);
+      put(4,6); // read even though there are no residuals in the first partition
+      // Include every parameter even for the invalid shorter partition.
+      // Rejection must come from the span guard, not a truncated payload.
+      if(partitionOrder===2)put(4,0);
+      put(4,0);
+      for(let i=0;i<16;i++)put(1,1);
+      if(partitionOrder===2)put(4,0);
+      for(let i=0;i<16;i++)put(1,1);
+    }
+    const bytes=Buffer.alloc(Math.ceil(bits.length/8)+2);
+    bits.forEach((b,i)=>{bytes[i>>3]|=b<<(7-(i&7));});
+    const data=Buffer.concat([header,bytes]);
+    data.writeUInt16BE(crc(data.subarray(42,-2),16,0x8005)^Number(damage),data.length-2);
+    const layout=queuePlan([{...t,size:data.length}]);
+    let count=0;
+    for await(const chunk of blocks(layout,layout.entries[0],async(a,b)=>data.subarray(a,b),
+        0,new AbortController().signal)){
+      assert(chunk.planes[0].every(v=>v===0));
+      count+=chunk.frames;
+    }
+    return count;
+  }
+  assert.equal(await decode(1),64);
+  await assert.rejects(decode(1,true),/Invalid/);
+  await assert.rejects(decode(2),/Invalid/);
+  await assert.rejects(decode(4,false,true),/Invalid/);
+}
 async function run(){
   const source=fs.readFileSync(path.join(__dirname,'../web/gapless.js'),'utf8');
-  const {continuous}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
+  const {continuous,queuePlan,blocks}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
+  await legacyPartition(queuePlan,blocks);
   globalThis.AudioContext=Context;
   globalThis.performance={now:()=>0};
   globalThis.setInterval=(run,ms)=>{assert.equal(ms,100);timers.add(run);return run;};
@@ -524,6 +576,8 @@ async function run(){
   await single(continuous);
   await joins(continuous,44100,16);
   await joins(continuous,192000,24);
+  await joins(continuous,44100,24,16);
+  await joins(continuous,44100,16,24);
   await longQueue(continuous);
   await edits(continuous);
   await late(continuous);

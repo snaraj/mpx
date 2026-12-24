@@ -217,7 +217,9 @@ fn player() -> Result<String> {
         .replace("!loadedTurn()||!!preparing", "!loadedTurn()||!!fallback||!!preparing")
         .replace("if(replace||!ownsTurn()||pendingEnd)audio.pause();",
             "if(replace||!ownsTurn()||pendingEnd){fallback?.abort();fallback=null;audio.pause();}")
-        .replace("pendingPause=state;", "fallback?.abort();fallback=null;pendingPause=state;")
+        // A pause assignment can be a single unbraced branch. Preserve
+        // that statement boundary so the following else still binds.
+        .replace("pendingPause=state;", "{fallback?.abort();fallback=null;pendingPause=state;}")
         .replace("if(e.name!=='AbortError')notify(", "if(e.name!=='AbortError'&&!(e.name==='NotSupportedError'&&audio.src.startsWith('mpx:')))notify(")
         .replace(handler, FALLBACK))
 }
@@ -225,6 +227,33 @@ fn player() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Check the final embedded modules after all native substitutions.
+    // The source file syntax checks alone cannot see those changes.
+    #[test]
+    #[ignore = "CI runs Node separately so it cannot inherit concurrent pipe fixtures"]
+    fn embedded_player_javascript_parses() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        for (name, source, both) in [
+            ("app.js", Source::Hosted, true),
+            ("local.js", Source::Folder, true),
+            ("bridge.js", Source::Hosted, true),
+            ("sources.js", Source::Hosted, true),
+            ("sources.js", Source::Folder, false),
+        ] {
+            let (_, body) = get(name, source, both).unwrap();
+            let mut node = Command::new("node")
+                .args(["--check", "--input-type=module"])
+                .env_remove("NODE_OPTIONS")
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("Node is required for the Mac player syntax check");
+            node.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+            assert!(node.wait().unwrap().success(), "invalid embedded {name}");
+        }
+    }
 
     #[test]
     fn organizer_has_only_its_two_static_routes() {
