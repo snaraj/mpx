@@ -17,13 +17,14 @@ ROOT = Path(__file__).resolve().parents[1]
 PUBLIC = {
     "": ("Makefile", "MPX.command", "MPX.cmd", "README.md", ".gitignore", ".gitattributes"),
     "docs": ("architecture.md", "portable.md", "storage.md", "ci.md", "listening-research.md",
-             "ownership.md", "transfer.md", "verification.md", "cluster.md", "container.md", "threat-model.md"),
+             "macos.md", "ownership.md", "transfer.md", "verification.md", "cluster.md", "container.md", "threat-model.md"),
     "mpx": ("__init__.py", "__main__.py", "catalog.py", "probe.py",
             "service.py", "sleeves.py", "runtime.py"),
     "tests": ("__init__.py", "portable.cjs", "test_portable.py", "player.cjs", "test_probe.py", "test_server.py",
               "test_transfer.py", "test_runtime.py", "test_reconcile.py", "test_image.py", "recovery.cjs"),
     "tools": ("portable.py", "bundle.py", "bench.py", "check.py", "delivery.sh", "client.cjs", "demo.py", "play", "play-cluster",
               "transfer.py", "verify_audio.py"),
+    "packaging/macos": ("Info.plist", "Mark.m", "MPX.m", "desktop.cjs", "build.sh"),
     "packaging": ("build.py", "verify.py", "smoke.sh"),
     "deploy": ("namespace.yaml", "verify-storage.sh", "verify.sh", "library.json", "reconcile.py"),
     "deploy/mpx-storage": ("values.schema.json", "Chart.yaml", "values.yaml"),
@@ -81,7 +82,7 @@ def run_gate(work, env):
             print(f"Checking {rel}", flush=True)
             subprocess.run(["node", "--check", f"--input-type={mode}"],
                            input=(work / rel).read_bytes(), cwd=work, env=env, check=True)
-    subprocess.run(["shellcheck", "--norc", "MPX.command", "deploy/verify-storage.sh", "tools/play", "tools/play-cluster", "deploy/verify.sh", "tools/delivery.sh", "packaging/smoke.sh"], cwd=work, env=env, check=True)
+    subprocess.run(["shellcheck", "--norc", "MPX.command", "packaging/macos/build.sh", "deploy/verify-storage.sh", "tools/play", "tools/play-cluster", "deploy/verify.sh", "tools/delivery.sh", "packaging/smoke.sh"], cwd=work, env=env, check=True)
     subprocess.run([sys.executable, "-B", "-m", "unittest", "discover",
                     "-s", "tests", "-t", ".", "-v"], cwd=work, env=env, check=True)
 

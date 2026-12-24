@@ -30,3 +30,7 @@ deploy-library:
 .PHONY: portable
 portable:
 	python3 -IB tools/bundle.py
+
+.PHONY: macos
+macos:
+	packaging/macos/build.sh

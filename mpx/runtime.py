@@ -12,15 +12,144 @@ import socket
 import sqlite3
 import stat
 import sys
+import threading
 import time
 
 from .catalog import connect, lookup, scan
-from .service import room, serve
+from .service import CONTROLS, HEALTH_REQUEST, OPERATIONS, REQUEST_ERRORS, room, serve
 
 SOCKET_ROOT = Path('/tmp')
 MAX_CLIENTS = 4
 CLIENT_TIMEOUT = 60
 OUTPUT_TIMEOUT = 2
+SUMMARY_SECONDS = 60
+LOG_INTERVAL = 10
+
+_EVENTS = ('startup', 'index_start', 'index_complete', 'ready', 'connected',
+           'closed', 'control', 'error', 'summary', 'shutdown')
+_COUNTERS = ('connected', 'closed', 'active', 'requests', 'reads', 'read_bytes',
+             'response_bytes', 'controls', 'errors', 'rejected', 'suppressed')
+_NUMBERS = _COUNTERS + ('elapsed_ms', 'catalog_count', 'indexed', 'unchanged',
+                        'skipped', 'unavailable')
+_LABELS = {
+    'stage': ('startup', 'index', 'listener', 'session', 'request', 'summary'),
+    'operation': OPERATIONS + ('unknown',),
+    'action': CONTROLS + ('unknown',),
+    'error': REQUEST_ERRORS + ('permission', 'timeout', 'capacity', 'database',
+                               'storage', 'io', 'busy'),
+    'reason': ('stopped', 'interrupted', 'failed'),
+}
+
+
+def _emit(event, **fields):
+    """Only fixed labels and aggregate measurements can reach stderr."""
+    if event not in _EVENTS:
+        return
+    record = {'ts_ms': time.time_ns() // 1_000_000, 'event': event}
+    for key, value in fields.items():
+        if key in _NUMBERS and type(value) is int and 0 <= value < 2**63:
+            record[key] = value
+        elif key == 'healthy' and type(value) is bool:
+            record[key] = value
+        elif key in _LABELS and type(value) is str and value in _LABELS[key]:
+            record[key] = value
+    # One short write per record. Drop diagnostics if the log sink is full
+    # or closed rather than blocking the listener or breaking playback.
+    with suppress(Exception):
+        line = json.dumps(record, separators=(',', ':')) + '\n'
+        try:
+            fd = sys.stderr.fileno()
+        except (AttributeError, OSError):
+            sys.stderr.write(line)
+            sys.stderr.flush()
+        else:
+            if select.select([], [fd], [], 0)[1]:
+                os.write(fd, line.encode('ascii'))
+
+
+def _error_class(exc):
+    for kind, label in ((PermissionError, 'permission'), (TimeoutError, 'timeout'),
+                        (BlockingIOError, 'busy'), (sqlite3.Error, 'database'),
+                        (OSError, 'io'), (ValueError, 'invalid')):
+        if isinstance(exc, kind):
+            return label
+    return 'internal'
+
+
+def _elapsed(start):
+    return int((time.monotonic() - start) * 1000)
+
+
+class _Activity:
+    """Process totals. Only the first non-poll response opens a counted session."""
+
+    def __init__(self):
+        self.started = time.monotonic()
+        self.lock = threading.Lock()
+        self.totals = dict.fromkeys(_COUNTERS, 0)
+        self.next_log = {}
+
+    def _limited(self, event, **fields):
+        # Called under the lock. The keys are bounded by the fixed vocabularies.
+        key = (event, fields.get('error') or fields.get('action'))
+        now = time.monotonic()
+        if key in self.next_log and now < self.next_log[key]:
+            self.totals['suppressed'] += 1
+            return
+        self.next_log[key] = now + LOG_INTERVAL
+        _emit(event, **fields)
+
+    def connection(self, opened):
+        with self.lock:
+            if opened:
+                self.totals['connected'] += 1
+                self.totals['active'] += 1
+                self._limited('connected', active=self.totals['active'], connected=self.totals['connected'])
+            else:
+                self.totals['closed'] += 1
+                self.totals['active'] -= 1
+                self._limited('closed', **self.totals)
+
+    def _failure(self, stage, error, **fields):
+        self.totals['errors'] += 1
+        if error == 'capacity':
+            self.totals['rejected'] += 1
+        self._limited('error', stage=stage, error=error, errors=self.totals['errors'], **fields)
+
+    def failure(self, stage, error):
+        with self.lock:
+            self._failure(stage, error)
+
+    def request(self, operation, action, error, read_bytes, response_bytes):
+        with self.lock:
+            self.totals['requests'] += 1
+            self.totals['response_bytes'] += response_bytes
+            if error:
+                fields = {'action': action} if operation == 'control' else {}
+                self._failure('request', error, operation=operation, **fields)
+            elif operation == 'read':
+                self.totals['reads'] += 1
+                self.totals['read_bytes'] += read_bytes
+            elif operation == 'control':
+                self.totals['controls'] += 1
+                self._limited('control', action=action, controls=self.totals['controls'])
+
+    def report(self, event, **fields):
+        with self.lock:
+            _emit(event, elapsed_ms=_elapsed(self.started), **self.totals, **fields)
+
+    def summary(self, volume):
+        try:
+            if _storage('check', volume):
+                self.failure('summary', 'storage')
+            else:
+                with closing(_existing(volume / 'catalog.sqlite')) as db:
+                    count = _catalog_count(db)
+                self.report('summary', healthy=True, catalog_count=count)
+                return
+        except Exception as exc:
+            self.failure('summary', _error_class(exc))
+        self.report('summary', healthy=False)
 
 
 def _socket_path(volume):
@@ -87,18 +216,32 @@ def _existing(path, mode='ro', timeout=1):
     return sqlite3.connect(path.absolute().as_uri() + '?mode=' + mode, uri=True, timeout=timeout)
 
 
-def _session(peer, volume):
-    # Never run schema setup or take the scanner's writer lock on the read path.
-    with (suppress(OSError, sqlite3.Error), peer,
-          closing(_existing(volume / 'catalog.sqlite')) as db,
-          closing(_existing(volume / 'transport.sqlite', 'rw', 4)) as ctl,
-          peer.makefile('rb') as source, peer.makefile('w', encoding='utf-8') as output):
-        peer.settimeout(CLIENT_TIMEOUT)
-        db.row_factory = sqlite3.Row
-        serve(db, ctl, source, output)
+def _session(peer, volume, activity):
+    counted = False
+
+    def observe(*measurements):
+        nonlocal counted
+        if not counted:
+            activity.connection(True)
+            counted = True
+        activity.request(*measurements)
+
+    try:
+        # Never run schema setup or take the scanner's writer lock on the read path.
+        with (peer, closing(_existing(volume / 'catalog.sqlite')) as db,
+              closing(_existing(volume / 'transport.sqlite', 'rw', 4)) as ctl,
+              peer.makefile('rb') as source, peer.makefile('w', encoding='utf-8') as output):
+            peer.settimeout(CLIENT_TIMEOUT)
+            db.row_factory = sqlite3.Row
+            serve(db, ctl, source, output, observer=observe)
+    except Exception as exc:
+        activity.failure('session', _error_class(exc))
+    finally:
+        if counted:
+            activity.connection(False)
 
 
-def _serve_clients(listener, volume):
+def _serve_clients(listener, volume, activity, catalog_count):
     stopping = False
 
     def stop(*_):
@@ -110,20 +253,29 @@ def _serve_clients(listener, volume):
     listener.settimeout(0.25)
     active = {}
     with ThreadPoolExecutor(max_workers=MAX_CLIENTS) as workers:
+        _emit('ready', catalog_count=catalog_count, elapsed_ms=_elapsed(activity.started))
+        next_summary = time.monotonic() + SUMMARY_SECONDS
         try:
             while not stopping:
+                if time.monotonic() >= next_summary:
+                    activity.summary(volume)
+                    next_summary = time.monotonic() + SUMMARY_SECONDS
                 try:
                     peer, _ = listener.accept()
-                except (TimeoutError, ConnectionAbortedError):
+                except TimeoutError:
+                    continue
+                except ConnectionAbortedError:
+                    activity.failure('listener', 'io')
                     continue
                 # Bound admitted sockets too. The executor's work queue is unbounded.
                 active = {job: sock for job, sock in active.items() if not job.done()}
                 if len(active) >= MAX_CLIENTS:
                     peer.close()
+                    activity.failure('listener', 'capacity')
                     continue
                 try:
-                    active[workers.submit(_session, peer, volume)] = peer
-                except RuntimeError:
+                    active[workers.submit(_session, peer, volume, activity)] = peer
+                except Exception:
                     peer.close()
                     raise
         finally:
@@ -136,15 +288,29 @@ def _serve_clients(listener, volume):
 def _start(volume):
     # Interrupt the initial scan (rolling back its transaction) even as PID 1.
     # Once workers start, terminate cooperatively and join them instead.
+    activity = _Activity()
+    reason = 'failed'
+    stage = 'startup'
     previous = signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     try:
+        _emit('startup')
         with _listener(volume) as listener:
-            if _storage('init', volume):
+            count = _index('init', volume, activity)
+            if count is None:
                 return 1
-            _serve_clients(listener, volume)
+            stage = 'listener'
+            _serve_clients(listener, volume, activity, count)
+        reason = 'stopped'
         return 0
+    except (KeyboardInterrupt, SystemExit):
+        reason = 'interrupted'
+        raise
+    except Exception as exc:
+        activity.failure(stage, _error_class(exc))
+        return 1
     finally:
         signal.signal(signal.SIGTERM, previous)
+        activity.report('shutdown', reason=reason)
 
 
 @contextmanager
@@ -210,7 +376,7 @@ def _health(volume):
         return 1
     # A real request with a guaranteed empty page, without touching a player lease.
     with _client(volume, 1) as peer, peer.makefile('rb') as source:
-        peer.sendall(b'{"op":"search","after":9223372036854775807,"limit":1}\n')
+        peer.sendall(json.dumps(HEALTH_REQUEST, separators=(',', ':')).encode('ascii') + b'\n')
         reply = source.readline(256)
         expected = {'ok': True, 'result': {'items': [], 'next': None}}
         return int(not reply.endswith(b'\n') or json.loads(reply) != expected)
@@ -232,7 +398,36 @@ def _ready(dbfile, channel):
         return False
 
 
-def _storage(action, volume):
+def _catalog_count(db):
+    return db.execute('SELECT count(*) FROM copies WHERE present=1').fetchone()[0]
+
+
+def _index(action, volume, activity):
+    started = time.monotonic()
+    _emit('index_start')
+    stats = {}
+    try:
+        if _storage(action, volume, stats):
+            activity.failure('index', 'storage')
+            return None
+        _emit('index_complete', elapsed_ms=_elapsed(started), catalog_count=stats['catalog_count'],
+              indexed=stats['indexed'], unchanged=stats['unchanged'], skipped=stats['skipped'],
+              unavailable=stats['unavailable'])
+        return stats['catalog_count']
+    except Exception as exc:
+        activity.failure('index', _error_class(exc))
+        return None
+
+
+def _scan(db, library, stats):
+    result = scan(db, library)
+    lookup(db, limit=1)
+    if stats is not None:
+        stats.update(result)
+        stats['catalog_count'] = _catalog_count(db)
+
+
+def _storage(action, volume, stats=None):
     if action not in ('scan', 'serve', 'init', 'check'):
         return 2
     library = volume / 'media'
@@ -266,8 +461,7 @@ def _storage(action, volume):
             return 1
         library.mkdir(mode=0o700, exist_ok=True)
         with closing(connect(dbfile)) as db, closing(room(channel)):
-            scan(db, library)
-            lookup(db, limit=1)
+            _scan(db, library, stats)
         pending.rename(initialized)
         return 0
     if len(present) != 2 or not library.is_dir() or not _ready(dbfile, channel):
@@ -281,12 +475,13 @@ def _storage(action, volume):
                 serve(db, ctl)
             return 0
         db.execute('PRAGMA foreign_keys=ON')
-        scan(db, library)
-        lookup(db, limit=1)
+        _scan(db, library, stats)
     return 0
 
 
 def run(action, volume):
+    if action in ('init', 'scan'):
+        return int(_index(action, volume, _Activity()) is None)
     handler = {'start': _start, 'proxy': _proxy, 'health': _health}.get(action)
     if handler is None:
         return _storage(action, volume)
@@ -302,5 +497,8 @@ if __name__ == '__main__':
         if len(sys.argv) > 2:
             sys.exit(2)
         sys.exit(run(sys.argv[1] if len(sys.argv) > 1 else 'start', Path('/var/lib/mpx')))
-    except (OSError, ValueError, sqlite3.Error):
-        sys.exit('Cannot open the private MPX volume or index')
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as exc:
+        _emit('error', stage='startup', error=_error_class(exc), errors=1)
+        sys.exit(1)

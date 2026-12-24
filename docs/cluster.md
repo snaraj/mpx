@@ -152,3 +152,29 @@ The script checks the namespace and both variants offline. Missing schemas
 fail the required gate. Development runs without a configured directory report
 the skip. These checks cannot establish live admission, successful volume
 mounts, policy enforcement, readiness or end-to-end playback.
+
+## Server logs
+
+Follow the retained library directly. The following commands are read-only.
+
+```sh
+kubectl -n mpx logs -f deployment/library-mpx -c mpx --tail=25
+kubectl -n mpx logs deployment/library-mpx -c mpx --since=10m | jq -c 'select(.event=="summary" or .event=="error")'
+```
+
+The resident process writes JSON lines to standard error. At startup look for
+`startup`, `index_start`, `index_complete` and `ready`. Check `catalog_count`
+and indexing time before troubleshooting the player. Client connections,
+playback controls and failures have separate events. Check the `stage` and
+`error` classification for failures. A periodic `summary` reports health and
+cumulative counters including active sessions, reads, delivered audio bytes,
+controls and errors. Counters restart when the process restarts. Repeated
+events may be suppressed for ten seconds. Routine polls and successful
+readiness probes should not flood the log.
+
+A rescan invoked through exec sends its own diagnostics to that operator.
+The server's next summary reflects the new library size. Client delivery
+proves that audio bytes were requested. It cannot prove that a speaker
+produced sound. Check the [Mac player log](macos.md) for client events.
+Never add raw commands, requests, file paths, tag values or per-track
+identifiers to shared logs.
