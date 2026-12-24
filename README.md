@@ -10,6 +10,19 @@ Select **Collection** to refresh after an import. Use **Offline** to play
 downloaded copies. See [macOS setup and player logs](docs/macos.md) and
 [server logs](docs/cluster.md#server-logs).
 
+## Explore the desktop library
+
+Choose **Albums**, **Songs** or **Artists**. The counter updates as pages
+arrive. Select an artist for their releases, dates, genres, labels and credits.
+Press **L** for the current song's lyrics or import your own timed or plain
+text file. Use the playlist button next to **Save offline** to start a list.
+Use **+** for the shared queue and the track menu for **Play next**. Press
+**Q** to edit the running order or **?** to see keyboard shortcuts.
+
+With a second folder index configured, the Mac source menu distinguishes the
+Windows collection from the recordings already copied to the Pi. See the
+[desktop guide](docs/macos.md) for what each source stores.
+
 ## Pick a setup
 
 | Setup | Start here | What stays on disk |

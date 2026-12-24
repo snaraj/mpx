@@ -2,14 +2,32 @@
 // lifecycle signals. Only the MPX bridge communicates with the library.
 'use strict';
 const {chromium}=require('playwright');
-const {Bridge,attach,origin,childEnv}=require('./tools/client.cjs');
+const {Bridge,attach,origin,folderOrigin,childEnv}=require('./tools/client.cjs');
 const fs=require('node:fs');
 const path=require('node:path');
 const {createInterface}=require('node:readline');
 const config=JSON.parse(fs.readFileSync(path.join(__dirname,'configuration.json'),'utf8'));
 const command='kubectl -n mpx exec -i deployment/library-mpx -c mpx -- /usr/bin/python3 -m mpx.runtime proxy';
-const bridge=new Bridge([config.transport,'run',command]);
-let ctx,screen,exiting=false;
+const bridge=new Bridge([config.transport,'run',command],{prepareCommand:null});
+let ctx,screen,exiting=false,folder,scanner;
+if(config.folderIndex){
+  const command=[config.python,'-IB',path.join(__dirname,'folder.py'),config.folderIndex];
+  folder=new Bridge(command);
+  folder.rescan=async()=>{
+    if(scanner)return false;
+    return new Promise(resolve=>{
+      scanner=require('node:child_process').spawn(command[0],[...command.slice(1),'--refresh'],
+        {stdio:'ignore',env:childEnv(),cwd:__dirname});
+      const finish=success=>{
+        scanner=null;
+        event('folder_scan',{success});
+        resolve(success);
+      };
+      scanner.on('error',()=>{}); // close follows spawn failure
+      scanner.once('close',code=>finish(code===0));
+    });
+  };
+}
 const logPath=path.join(process.env.HOME,'Library','Logs','MPX');
 function event(name,values={}){
   try{
@@ -28,6 +46,8 @@ async function stop(code=0){
   exiting=true;
   event(code?'launch_failed':'player_closed');
   bridge.close();
+  folder?.close();
+  scanner?.kill();
   setTimeout(()=>process.exit(code),3000).unref();
   await ctx?.close().catch(()=>{});
   process.exit(code);
@@ -48,11 +68,11 @@ process.on('SIGTERM',()=>void stop());
           '--disable-sync','--no-first-run','--no-default-browser-check','--app=about:blank']
   });
   ctx.on('close',()=>void stop());
-  await attach(ctx,bridge);
+  await attach(ctx,bridge,folder);
   screen=ctx.pages()[0]||await ctx.newPage();
   screen.on('pageerror',()=>event('interface_error'));
   screen.on('crash',()=>void stop(1));
-  await screen.goto(origin);
+  await screen.goto(folder?folderOrigin:origin);
   await screen.bringToFront();
   process.stdout.write('VISIBLE\n');
   event('window_open',{elapsed_ms:Date.now()-start});
@@ -61,12 +81,13 @@ process.on('SIGTERM',()=>void stop());
     if(exiting||screen.isClosed())return;
     try{
       const state=await screen.evaluate(()=>({
+        source:location.hostname==='folder.mpx.invalid'?'folder':'hosted',
         online:document.querySelector('#connection')?.classList.contains('online')||false,
         visible:document.visibilityState==='visible',
         tiles:document.querySelectorAll('.tile').length,
         artwork:document.querySelectorAll('#hero img').length>0&&!!document.querySelector('#hero img').naturalWidth
       }));
-      const key=[state.online,state.tiles>0,state.artwork].join('|');
+      const key=[state.source,state.online,state.tiles,state.artwork].join('|');
       if(key!==last){event('library_view',{...state,elapsed_ms:Date.now()-start});last=key;}
     }catch{/* A navigation may interrupt sampling. */}
     if(!exiting)setTimeout(observe,2000).unref();

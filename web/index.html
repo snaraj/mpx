@@ -4,6 +4,10 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MPX · Collection</title>
 <link rel="stylesheet" href="/style.css">
+<!-- library-only -->
+<link rel="stylesheet" href="/lists.css">
+<link rel="stylesheet" href="/explore.css">
+<!-- /library-only -->
 <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -20,10 +24,24 @@
 <symbol id="i-list" viewBox="0 0 24 24"><path d="M4 6h1m4 0h11M4 12h1m4 0h11M4 18h1m4 0h11"/></symbol>
 <symbol id="i-grid" viewBox="0 0 24 24"><path d="M4 4h6v6H4zm10 0h6v6h-6zM4 14h6v6H4zm10 0h6v6h-6z"/></symbol>
 <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></symbol>
+<!-- library-only -->
+<symbol id="i-add" viewBox="0 0 24 24"><path d="M3 5h17M3 11h10M3 17h6m9-5v9m-4.5-4.5h9"/></symbol>
+<symbol id="i-lyrics" viewBox="0 0 24 24"><path d="M4 4h16v13H9l-5 4zM8 9h8m-8 4h5"/></symbol>
+<symbol id="i-artist" viewBox="0 0 24 24"><circle cx="12" cy="7" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol>
+<symbol id="i-sort" viewBox="0 0 24 24"><path d="M9 5h12M9 11h8m-8 6h5M4 4v16m-3-3 3 3 3-3"/></symbol>
+<symbol id="i-volume" viewBox="0 0 24 24"><path d="M3 9h4l5-5v16l-5-5H3zM16 8a6 6 0 0 1 0 8M19 5a10 10 0 0 1 0 14"/></symbol>
+<symbol id="i-muted" viewBox="0 0 24 24"><path d="M3 9h4l5-5v16l-5-5H3zM16 9l6 6m-6 0 6-6"/></symbol>
+<symbol id="i-shuffle" viewBox="0 0 24 24"><path d="M3 6h2c6 0 8 12 14 12h2m-3-3 3 3-3 3M3 18h2c2 0 3-1 5-3.5M14 9c1.5-2 3-3 5-3h2m-3-3 3 3-3 3"/></symbol>
+<symbol id="i-repeat" viewBox="0 0 24 24"><path d="M3 12V9a4 4 0 0 1 4-4h13l-3-3m3 3-3 3M21 12v3a4 4 0 0 1-4 4H4l3 3m-3-3 3-3"/></symbol>
+<!-- /library-only -->
 </svg>
 <header><div class="wrap top">
 <div class="brand"><svg viewBox="0 0 36 30"><path d="M2 11v8m6-14v20M14 2v26m6-20v14m6-17v20m6-15v10"/></svg>MPX</div>
-<nav><button id="library" aria-pressed="true">Collection</button><button id="saved" aria-pressed="false">Offline</button></nav>
+<nav><button id="library" aria-pressed="true" title="Refresh collection">Collection</button><button id="playlists">Playlists</button><button id="saved" aria-pressed="false">Offline</button></nav>
+<!-- library-only -->
+<button hidden id="source"></button>
+<button id="shortcuts" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
+<!-- /library-only -->
 <label class="search"><svg><use href="#i-search"/></svg><input type="search" id="query" placeholder="Search your music" aria-label="Search your music" maxlength="256"></label>
 <button id="connection" title="Reconnect to library"><span></span><b>Connecting</b></button>
 </div></header>
@@ -33,25 +51,61 @@
 <div id="description">
 <div class="kicker" id="edition"></div>
 <h1 id="album"></h1>
-<div id="artist"></div>
+<button id="artist" title="About the artist"></button>
 <div class="actions">
 <button id="play"><svg><use href="#i-play"/></svg><span>Play</span></button>
 <button id="download"><svg><use href="#i-save"/></svg><span>Save offline</span></button>
+<!-- library-only -->
+<button id="addlist" title="Add to playlist" aria-label="Add to playlist"><svg><use href="#i-add"/></svg></button>
+<!-- /library-only -->
 <button id="info" aria-label="Recording details" title="Recording details"><svg><use href="#i-info"/></svg></button>
 </div>
 <div id="tracks"></div>
 </div>
 </section>
-<div class="section"><h2 id="heading">Your collection</h2><div class="layouts"><button id="grid" aria-label="Sleeve view" aria-pressed="true"><svg><use href="#i-grid"/></svg></button><button id="list" aria-label="Track list" aria-pressed="false"><svg><use href="#i-list"/></svg></button></div></div>
+<div class="section">
+<div><h2 id="heading">Your collection</h2>
+<!-- library-only -->
+<p id="catalogCount" role="status"></p>
+<!-- /library-only -->
+</div>
+<!-- library-only -->
+<div class="filters" role="group" aria-label="Filter and sort collection">
+<select id="scope" aria-label="Search in"><option value="all">All fields</option><option value="title">Song titles</option><option value="artist">Artists</option><option value="album">Albums</option></select>
+<select id="codec" aria-label="Audio format"><option value="">All formats</option></select>
+<div class="sorting"><select id="sort" aria-label="Sort by"><option value="library">Library order</option><option value="artist">Artist</option><option value="album">Album</option><option value="title">Song title</option><option value="year">Year</option><option value="duration">Duration</option></select>
+<button id="direction" aria-label="Reverse order" aria-pressed="false" title="Reverse order"><svg><use href="#i-sort"/></svg></button></div>
+</div>
+<!-- /library-only -->
+<div class="layouts">
+<button id="grid" aria-label="Sleeve view" aria-pressed="true" title="Albums"><svg><use href="#i-grid"/></svg><!-- library-only --><span>Albums</span><!-- /library-only --></button>
+<button id="list" aria-label="Track list" aria-pressed="false" title="Songs"><svg><use href="#i-list"/></svg><!-- library-only --><span>Songs</span><!-- /library-only --></button>
+<!-- library-only -->
+<button id="artists" title="Browse artists"><svg><use href="#i-artist"/></svg>Artists</button>
+<!-- /library-only -->
+</div></div>
 <div id="collection"></div>
 <p id="empty" role="status">Opening your library…</p>
 <button hidden id="more">Show more</button>
 </main>
 <footer><div class="wrap bar">
 <div id="now"><div class="art" id="thumb"></div><div><strong id="song">Ready to play</strong><small id="by"></small></div></div>
-<div class="transport"><button id="prev" aria-label="Previous track"><svg><use href="#i-prev"/></svg></button><button id="toggle" aria-label="Play"><svg><use href="#i-play"/></svg></button><button id="next" aria-label="Next track"><svg><use href="#i-next"/></svg></button></div>
+<div class="transport">
+<!-- library-only -->
+<button id="shuffle" aria-label="Shuffle album" aria-pressed="false" title="Shuffle album (S)"><svg><use href="#i-shuffle"/></svg></button>
+<!-- /library-only -->
+<button id="prev" aria-label="Previous track"><svg><use href="#i-prev"/></svg></button><button id="toggle" aria-label="Play"><svg><use href="#i-play"/></svg></button><button id="next" aria-label="Next track"><svg><use href="#i-next"/></svg></button>
+<!-- library-only -->
+<button id="repeat" aria-label="Repeat off" aria-pressed="false" title="Repeat off (R)"><svg><use href="#i-repeat"/></svg></button>
+<!-- /library-only -->
+</div>
 <div class="timeline"><time id="elapsed">0:00</time><input id="seek" aria-label="Seek" type="range" min="0" max="100" value="0" step=".1"><time id="duration">0:00</time></div>
-<div class="right"><span id="format"></span><button id="device" title="Playback devices" aria-label="Playback devices"><svg><use href="#i-remote"/></svg></button><button id="queue" title="Up next" aria-label="Up next"><svg><use href="#i-queue"/></svg></button></div>
+<div class="right"><span id="format"></span>
+<!-- library-only -->
+<div class="volume"><button id="mute" title="Mute (M)" aria-label="Mute"><svg><use href="#i-volume"/></svg></button><input type="range" id="volume" min="0" max="100" value="100" aria-label="Volume"></div>
+<button id="lyrics" title="Lyrics (L)" aria-label="Lyrics"><svg><use href="#i-lyrics"/></svg></button>
+<!-- /library-only -->
+<button id="device" title="Playback devices" aria-label="Playback devices"><svg><use href="#i-remote"/></svg></button><button id="queue" title="Up next" aria-label="Up next"><svg><use href="#i-queue"/></svg><!-- library-only --><span id="queueCount"></span><!-- /library-only --></button></div>
 </div></footer>
 <dialog id="panel"><form method="dialog"><button aria-label="Close">×</button></form><div id="body"></div></dialog>
 <p id="notice" role="status" hidden></p><audio id="audio" preload="none"></audio>

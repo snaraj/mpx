@@ -94,9 +94,12 @@ nav #pickers button:hover{color:var(--orange)}
 """
 
 
-def build():
+def render():
     page = (UI / "index.html").read_text(encoding="utf-8")
-    css = (UI / "style.css").read_text(encoding="utf-8") + EXTRA
+    # The file-only player has its own navigation, catalog and transport.
+    page = re.sub(r"<!-- library-only -->.*?<!-- /library-only -->", "", page, flags=re.S)
+    page = replace(page, r'<button id="artist".*?</button>', '<div id="artist"></div>')
+    css = (UI / "style.css").read_text(encoding="utf-8").split("/* Library player */")[0] + EXTRA
     js = (ROOT / "web/portable.js").read_text(encoding="utf-8")
     if re.search(r"</script", js, re.I) or re.search(r"</style|@import|url\s*\(", css, re.I):
         raise ValueError("Expected self-contained script and styles")
@@ -122,6 +125,11 @@ def build():
     page = replace(page, '</body>', f'<script>{js}</script>\n</body>')
     if re.search(r"""\b(?:src|href)=["'](?!#)""", page, re.I):
         raise ValueError("Unexpected resource in HTML")
+    return page
+
+
+def build():
+    page = render()
     OUTPUT.parent.mkdir(mode=0o700, exist_ok=True)
     if OUTPUT.parent.is_symlink() or OUTPUT.is_symlink():
         raise ValueError("Use a local output directory")

@@ -48,7 +48,7 @@ CREATE TRIGGER IF NOT EXISTS changed AFTER UPDATE OF search ON copies BEGIN
  INSERT INTO words(rowid,search) VALUES(new.seq,new.search);
 END;
 """
-PUBLIC = """seq,id,sha256,size,mime,title,artist,album,album_artist,year,edition,
+PUBLIC = """seq,id,sig,sha256,size,mime,title,artist,album,album_artist,year,edition,
  release,disc_no,track_no,cover,audio"""
 
 
@@ -133,13 +133,13 @@ def snapshot(root, path, expected):
                 raise OSError('source changed during inspection')
 
 
-def read_copy(db, root, path, sig, folder_sig, side_art, old):
+def read_copy(db, root, path, sig, folder_sig, side_art, old, *, defer_hash=False):
     suffix = path.suffix.lower()
     rel = path.relative_to(root).as_posix()
     with snapshot(root, path, sig) as f:
         info = metadata.probe(f, suffix)
         f.seek(0)
-        digest = hashlib.file_digest(f, 'sha256').hexdigest()
+        digest = '' if defer_hash else hashlib.file_digest(f, 'sha256').hexdigest()
         st = os.fstat(f.fileno())
     tags = info.pop('tags')
     art = put_art(db, info.pop('art', None)) or side_art
@@ -167,7 +167,7 @@ def read_copy(db, root, path, sig, folder_sig, side_art, old):
     db.execute(f'INSERT INTO copies({keys}) VALUES({params}) ON CONFLICT(path) DO UPDATE SET {updates}', fields)
 
 
-def scan(db, source):
+def scan(db, source, *, defer_hash=False):
     started = time.monotonic()
     root = Path(source).resolve(strict=True)
     root_id = root.stat().st_dev, root.stat().st_ino
@@ -215,17 +215,18 @@ def scan(db, source):
             for path in files:
                 st = path.lstat()
                 rel = path.relative_to(root).as_posix()
-                old = db.execute('SELECT id,seq,sig,folder_sig,present FROM copies WHERE path=?',(rel,)).fetchone()
+                old = db.execute('SELECT id,seq,sig,folder_sig,present,sha256 FROM copies WHERE path=?',(rel,)).fetchone()
                 if not stat.S_ISREG(st.st_mode):
                     if old:
                         raise OSError('cataloged source is no longer a regular file')
                     continue
                 sig = signature(st)
-                if old and old['sig'] == sig and old['folder_sig'] == folder_sig and old['present']:
+                if (old and old['sig'] == sig and old['folder_sig'] == folder_sig and old['present']
+                        and (old['sha256'] or defer_hash)):
                     stats['unchanged'] += 1
                 else:
                     try:
-                        read_copy(db, root, path, sig, folder_sig, side, old)
+                        read_copy(db, root, path, sig, folder_sig, side, old, defer_hash=defer_hash)
                     except (ValueError, EOFError, OverflowError) as error:
                         if old:
                             raise OSError('cannot inspect cataloged source') from error
@@ -275,6 +276,8 @@ def public(row):
     if not row:
         raise LookupError('missing copy')
     item = dict(row)
+    # This opaque generation identifies an indexed file revision, never its content.
+    item['version'] = hashlib.sha256((item['id'] + item.pop('sig')).encode()).hexdigest()
     item['audio'] = json.loads(item['audio'])
     if 'tags' in item:
         item['tags'] = json.loads(item['tags'])
@@ -286,7 +289,19 @@ def available(db, copy):
     return db.execute('SELECT 1 FROM copies WHERE id=? AND present=1', (copy,)).fetchone() is not None
 
 
-def detail(db, copy):
+def detail(db, copy, *, prepare=False):
+    if prepare:
+        row = db.execute("SELECT path,sig,sha256 FROM copies WHERE id=? AND present=1", (copy,)).fetchone()
+        if row and not row['sha256']:
+            # Folder sources can index tags immediately. Only a stable, fully hashed
+            # recording may enter the range reader or offline cache.
+            root = Path(db.execute("SELECT value FROM settings WHERE key='root'").fetchone()[0])
+            with snapshot(root, root / row['path'], row['sig']) as stream:
+                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+            with db:
+                if not db.execute("UPDATE copies SET sha256=? WHERE id=? AND present=1 AND sig=?",
+                                  (digest, copy, row['sig'])).rowcount:
+                    raise RuntimeError('changed')
     return public(db.execute(f'SELECT {PUBLIC},tags FROM copies WHERE id=? AND present=1',(copy,)).fetchone())
 
 
@@ -296,7 +311,7 @@ def chunk(db, copy, offset, count, expected=None):
     row = db.execute('SELECT path,sig,size,mime,sha256 FROM copies WHERE id=? AND present=1',(copy,)).fetchone()
     if not row:
         raise LookupError
-    if expected is not None and expected != row['sha256']:
+    if not row['sha256'] or (expected is not None and expected != row['sha256']):
         raise RuntimeError('changed')
     if offset >= row['size']:
         raise IndexError
