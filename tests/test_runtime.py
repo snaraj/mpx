@@ -1,6 +1,7 @@
 from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, redirect_stderr
+import io
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,52 @@ def fixture(path):
 
 
 class ContainerLifecycle(unittest.TestCase):
+    def test_logging_rejects_unapproved_fields_labels_and_exception_details(self):
+        with redirect_stderr(io.StringIO()) as output:
+            runtime._emit('private-event', client='private-client')
+            runtime._emit('error', stage='index', error='private-code', path='private-path',
+                          action='private-action', operation='private-op', requests='private',
+                          errors=1, healthy=123, elapsed_ms=-1)
+        record = json.loads(output.getvalue())
+        self.assertIs(type(record.pop('ts_ms')), int)
+        self.assertEqual(record, {'event': 'error', 'stage': 'index', 'errors': 1})
+
+    def test_index_failure_is_classified_and_broken_stderr_is_harmless(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            broken = io.StringIO()
+            broken.close()
+            with redirect_stderr(broken):
+                self.assertEqual(run('init', root), 0)
+            for exc, label in ((sqlite3.DatabaseError('private'), 'database'),
+                               (PermissionError('private'), 'permission'),
+                               (Exception('private'), 'internal')):
+                with (patch.object(runtime, 'scan', side_effect=exc),
+                      redirect_stderr(io.StringIO()) as output):
+                    self.assertEqual(run('scan', root), 1)
+                events = list(map(json.loads, output.getvalue().splitlines()))
+                self.assertEqual([r['event'] for r in events], ['index_start', 'error'])
+                self.assertEqual((events[-1]['stage'], events[-1]['error']), ('index', label))
+                self.assertNotIn('private', output.getvalue())
+
+    def test_summary_clock_and_error_throttling(self):
+        self.assertEqual(runtime.SUMMARY_SECONDS, 60)
+        with (patch.object(runtime.time, 'monotonic', return_value=100) as clock,
+              redirect_stderr(io.StringIO()) as output):
+            activity = runtime._Activity()
+            for _ in range(100):
+                activity.failure('session', 'io')
+            clock.return_value += runtime.LOG_INTERVAL
+            activity.failure('session', 'io')
+            with tempfile.TemporaryDirectory() as tmp:
+                activity.summary(Path(tmp))
+        records = list(map(json.loads, output.getvalue().splitlines()))
+        self.assertEqual([r['event'] for r in records], ['error', 'error', 'error', 'summary'])
+        self.assertEqual([r['errors'] for r in records], [1, 101, 102, 102])
+        self.assertEqual(records[-1]['suppressed'], 99)
+        self.assertFalse(records[-1]['healthy'])
+        self.assertNotIn('catalog_count', records[-1])
+
     def test_artwork_workers_have_private_environments(self):
         for tool in ('gdk', 'magick'):
             with patch.dict(os.environ, MPX_ISOLATION_SENTINEL='synthetic'), patch(
@@ -72,6 +119,8 @@ from mpx import runtime
 os.umask(0o077)
 root = Path(sys.argv[1])
 runtime.SOCKET_ROOT = root.parent
+if len(sys.argv) > 3:
+    runtime.SUMMARY_SECONDS = float(sys.argv[3])
 sys.exit(runtime.run(sys.argv[2], root))
 """
 
@@ -90,8 +139,36 @@ class PrivateDaemon(unittest.TestCase):
 
     def action(self, name, data=b'', code=0):
         result = subprocess.run([*self.command, name], input=data, timeout=5, **self.options)
-        self.assertEqual((result.returncode, result.stderr), (code, b''))
+        self.assertEqual(result.returncode, code)
+        if name in ('start', 'init', 'scan'):
+            records = self.logs(result.stderr)
+            if code:
+                self.assertIn('error', [r['event'] for r in records])
+        else:
+            self.assertEqual(result.stderr, b'')
         return result.stdout
+
+    def logs(self, stderr):
+        self.assertTrue(stderr.endswith(b'\n'))
+        self.assertNotIn(os.fsencode(self.root), stderr)
+        self.assertNotIn(b'private-', stderr)
+        self.assertNotIn(b'Traceback', stderr)
+        records = list(map(json.loads, stderr.splitlines()))
+        for record in records:
+            self.assertIn(record['event'], runtime._EVENTS)
+            self.assertIs(type(record['ts_ms']), int)
+            for key, value in record.items():
+                if key in ('event', 'ts_ms'):
+                    continue
+                if key in runtime._LABELS:
+                    self.assertIn(value, runtime._LABELS[key])
+                elif key == 'healthy':
+                    self.assertIs(type(value), bool)
+                else:
+                    self.assertIn(key, runtime._NUMBERS)
+                    self.assertIs(type(value), int)
+                    self.assertGreaterEqual(value, 0)
+        return records
 
     def stop(self, process):
         if process.poll() is None:
@@ -102,7 +179,13 @@ class PrivateDaemon(unittest.TestCase):
             process.kill()
             process.communicate()
             self.fail('Daemon did not shut down')
-        self.assertEqual((process.returncode, streams), (0, (b'', b'')))
+        self.assertEqual((process.returncode, streams[0]), (0, b''))
+        records = self.logs(streams[1])
+        self.assertEqual([r['event'] for r in records[:4]],
+                         ['startup', 'index_start', 'index_complete', 'ready'])
+        self.assertEqual(records[-1]['event'], 'shutdown')
+        self.assertEqual(records[-1]['reason'], 'stopped')
+        return records
 
     def ready(self):
         deadline = time.monotonic() + 5
@@ -111,8 +194,8 @@ class PrivateDaemon(unittest.TestCase):
                 self.fail('Daemon did not become ready')
             time.sleep(0.02)
 
-    def start(self):
-        self.process = subprocess.Popen([*self.command, 'start'], stdin=subprocess.DEVNULL,
+    def start(self, interval=60):
+        self.process = subprocess.Popen([*self.command, 'start', str(interval)], stdin=subprocess.DEVNULL,
                                         **self.options)
         self.addCleanup(self.stop, self.process)
         self.ready()
@@ -122,6 +205,68 @@ class PrivateDaemon(unittest.TestCase):
         peer.settimeout(2)
         peer.connect(str(self.path))
         return peer, self.enterContext(peer.makefile('rb'))
+
+    def test_idle_summaries_exclude_health_and_poll_only_connections(self):
+        self.start(interval=0.05)
+        for _ in range(3):
+            self.assertEqual(run('health', self.root), 0)
+        polls = b'{"op":"state","client":"private-client"}\n' * 25
+        self.assertEqual(len(self.action('proxy', polls).splitlines()), 25)
+        time.sleep(0.4)
+        records = self.stop(self.process)
+        self.assertEqual(records[3]['catalog_count'], 0)
+        self.assertGreaterEqual(records[3]['elapsed_ms'], 0)
+        self.assertTrue(records[4:-1])
+        for summary in records[4:-1]:
+            self.assertEqual(summary['event'], 'summary')
+            self.assertTrue(summary['healthy'])
+            self.assertEqual(summary['catalog_count'], 0)
+        for key in runtime._COUNTERS:
+            self.assertEqual(records[-1][key], 0)
+
+    def test_session_exceptions_are_classified_without_exception_text(self):
+        with redirect_stderr(io.StringIO()) as output:
+            self.assertEqual(run('init', self.root), 0)
+            activity = runtime._Activity()
+            for exc in (TimeoutError('private-timeout'), Exception('private-failure')):
+                peer, other = socket.socketpair(socket.AF_UNIX)
+                with other, patch.object(runtime, 'serve', side_effect=exc):
+                    runtime._session(peer, self.root, activity)
+                    self.assertEqual(other.recv(1), b'')
+        records = self.logs(output.getvalue().encode())
+        errors = [(r['stage'], r['error']) for r in records if r['event'] == 'error']
+        self.assertEqual(errors, [('session', 'timeout'), ('session', 'internal')])
+        self.assertEqual(activity.totals['active'], 0)
+
+    def test_resident_activity_totals_redaction_and_rate_limits(self):
+        (self.root / 'media').mkdir()
+        fixture(self.root / 'media' / 'private-title.wav')
+        self.start(interval=0.05)
+        peer, source = self.client()
+        peer.sendall(b'{"op":"search","query":"private-title"}\n')
+        page = source.readline()
+        item = json.loads(page)['result']['items'][0]
+        read = dict(op='read', track=item['id'], sha256=item['sha256'], offset=0, count=31)
+        command = dict(op='control', client='private-client', action='enqueue', track=item['id'])
+        requests = [read, dict(command, rev=0), dict(command, rev=1), dict(command, rev=0)]
+        peer.sendall(b''.join(json.dumps(r).encode() + b'\n' for r in requests)
+                     + b'{"op":"private-operation"}\n' * 25)
+        replies = [source.readline() for _ in range(29)]
+        time.sleep(0.4)
+        records = self.stop(self.process)
+        self.assertNotIn(item['id'], json.dumps(records))
+        self.assertNotIn(item['sha256'], json.dumps(records))
+        self.assertEqual(records[2]['indexed'], 1)
+        self.assertEqual(records[3]['catalog_count'], 1)
+        self.assertTrue(any(r['event'] == 'summary' and r['active'] == 1 for r in records))
+        self.assertEqual([r['action'] for r in records if r['event'] == 'control'], ['enqueue'])
+        self.assertEqual([r['error'] for r in records if r['event'] == 'error'], ['changed', 'invalid'])
+        self.assertEqual([r['event'] for r in records if r['event'] in ('connected', 'closed')],
+                         ['connected', 'closed'])
+        expected = dict(connected=1, closed=1, active=0, requests=30, reads=1,
+                        read_bytes=31, response_bytes=len(page) + sum(map(len, replies)),
+                        controls=2, errors=26, rejected=0, suppressed=25)
+        self.assertEqual({key: records[-1][key] for key in expected}, expected)
 
     def test_health_requires_both_databases_and_a_responsive_daemon(self):
         self.assertEqual(run('health', self.root), 1)
@@ -244,8 +389,12 @@ class PrivateDaemon(unittest.TestCase):
                 signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
                 self.fail('Startup scan continued after termination')
 
-        with patch.object(runtime, 'scan', interrupt), self.assertRaises(SystemExit) as stopped:
+        with (patch.object(runtime, 'scan', interrupt), redirect_stderr(io.StringIO()) as output,
+              self.assertRaises(SystemExit) as stopped):
             run('start', self.root)
+        records = self.logs(output.getvalue().encode())
+        self.assertEqual([r['event'] for r in records], ['startup', 'index_start', 'shutdown'])
+        self.assertEqual(records[-1]['reason'], 'interrupted')
         self.assertEqual(stopped.exception.code, 0)
         self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
         self.assertFalse(self.path.parent.exists())
@@ -374,12 +523,24 @@ class PrivateDaemon(unittest.TestCase):
 
     def test_bounded_connections_and_frames_recover(self):
         self.start()
-        for _ in range(runtime.MAX_CLIENTS):
-            peer, source = self.client()
-            peer.sendall(b'{"op":"state"}\n')
-            self.assertTrue(json.loads(source.readline())['ok'])
+        clients = [self.client() for _ in range(runtime.MAX_CLIENTS)]
+        for peer, source in clients:
+            peer.sendall(b'{"op":"search"}\n' * 8)
+        for peer, source in clients:
+            for _ in range(8):
+                self.assertTrue(json.loads(source.readline())['ok'])
         self.assertEqual(run('health', self.root), 1)
         peer.sendall(b' ' * 65537)
         self.assertEqual(json.loads(source.readline()), {'ok': False, 'error': 'invalid'})
         self.assertEqual(source.read(), b'')
         self.ready()
+        records = self.stop(self.process)
+        final = records[-1]
+        self.assertEqual(final['requests'], runtime.MAX_CLIENTS * 8 + 1)
+        self.assertEqual(final['connected'], runtime.MAX_CLIENTS)
+        self.assertEqual(final['closed'], runtime.MAX_CLIENTS)
+        self.assertEqual(final['active'], 0)
+        self.assertGreaterEqual(final['rejected'], 1)
+        self.assertEqual(final['errors'], final['rejected'] + 1)
+        self.assertEqual([r['event'] for r in records].count('connected'), 1)
+        self.assertEqual([r['event'] for r in records].count('closed'), 1)

@@ -16,6 +16,10 @@ INSERT OR IGNORE INTO transport VALUES(1,0,'{"track":null,"playing":false,"queue
 """
 LEASE_SECONDS = 15
 HEARTBEAT_SECONDS = 3
+HEALTH_REQUEST = {'op': 'search', 'after': 2**63 - 1, 'limit': 1}
+OPERATIONS = ('search', 'detail', 'cover', 'read', 'state', 'control')
+CONTROLS = ('select', 'enqueue', 'next', 'clear', 'take', 'play', 'pause')
+REQUEST_ERRORS = ('invalid', 'range', 'missing', 'changed', 'unavailable', 'internal')
 
 
 def room(path):
@@ -138,26 +142,60 @@ def handle(db, channel, req):
     raise ValueError
 
 
-def serve(db, channel, source=sys.stdin.buffer, output=sys.stdout):
+def _observe(observer, request, error, result, response_bytes):
+    # Never hand a logger the request, response, client, or exception.
+    if not error and request == HEALTH_REQUEST:
+        return
+    op = request.get('op') if isinstance(request, dict) else None
+    if op not in OPERATIONS:
+        op = 'unknown'
+    if not error and op == 'state':
+        return
+    action = request.get('action') if op == 'control' else None
+    if action not in CONTROLS:
+        action = 'unknown'
+    read_bytes = 0
+    if op == 'read' and not error:
+        # Count actual bytes (including short EOF reads) without decoding audio.
+        data = result['data']
+        read_bytes = len(data) // 4 * 3 - data.endswith('=') - data.endswith('==')
+    observer(op, action, error, read_bytes, response_bytes)
+
+
+def serve(db, channel, source=sys.stdin.buffer, output=sys.stdout, *, observer=None):
     while True:
         line = source.readline(65537)
         if not line:
             return
+        request = result = error = None
         try:
             if len(line)>65536:
                 raise ValueError
-            response = {'ok':True,'result':handle(db,channel,json.loads(line))}
-            encoded = json.dumps(response,allow_nan=False,separators=(',',':'))
+            request = json.loads(line)
+            result = handle(db, channel, request)
+            encoded = json.dumps({'ok':True,'result':result},allow_nan=False,separators=(',',':'))
         except (TypeError,ValueError,KeyError,OverflowError,RecursionError,sqlite3.ProgrammingError):
-            encoded = '{"ok":false,"error":"invalid"}'
+            error = 'invalid'
         except IndexError:
-            encoded = '{"ok":false,"error":"range"}'
+            error = 'range'
         except (LookupError,FileNotFoundError):
-            encoded = '{"ok":false,"error":"missing"}'
+            error = 'missing'
         except RuntimeError:
-            encoded = '{"ok":false,"error":"changed"}'
+            error = 'changed'
         except (OSError,sqlite3.Error):
-            encoded = '{"ok":false,"error":"unavailable"}'
+            error = 'unavailable'
+        except Exception:
+            error = 'internal'
+        if error:
+            public = 'unavailable' if error == 'internal' else error
+            encoded = '{"ok":false,"error":"' + public + '"}'
         print(encoded,file=output,flush=True)
+        if observer is not None:
+            try:
+                # JSON is ASCII-escaped. Include the framing newline.
+                _observe(observer, request, error, result, len(encoded) + 1)
+            except Exception:
+                # A failed observer must never change the player protocol.
+                pass
         if len(line)>65536:
             return

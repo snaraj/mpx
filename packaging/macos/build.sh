@@ -1,0 +1,30 @@
+#!/bin/sh
+# Assemble a machine-local macOS application. No download or automatic install.
+set -eu
+umask 077
+cd "$(dirname "$0")/../.."
+: "${MPX_TRANSPORT:?Set the existing private operator transport}"
+: "${NODE_PATH:?Set an absolute path to the local Playwright modules}"
+case "$MPX_TRANSPORT" in /*) test -x "$MPX_TRANSPORT" ;; *) exit 2 ;; esac
+case "$NODE_PATH" in /*) test -d "$NODE_PATH" ;; *) exit 2 ;; esac
+node -e 'const fs=require("node:fs"); fs.accessSync(require("playwright").chromium.executablePath(),fs.constants.X_OK)'
+python3 -IB tools/bundle.py
+staging=$(mktemp -d "$PWD/.local/mac-build.XXXXXXXX")
+app="$staging/MPX.app"
+resources="$app/Contents/Resources"
+mkdir -p "$resources/web" "$resources/tools" "$app/Contents/MacOS" "$staging/Mark.iconset" "$PWD/.local/profiles"
+cp packaging/macos/Info.plist "$app/Contents/"
+cp packaging/macos/desktop.cjs "$resources/"
+cp web/index.html web/style.css web/app.js web/local.js "$resources/web/"
+cp tools/client.cjs "$resources/tools/"
+cp '.local/MPX Portable.html' "$resources/"
+jq -n --arg node "$(command -v node)" --arg profile "$PWD/.local/profiles/music" \
+    --arg modules "$NODE_PATH" --arg transport "$MPX_TRANSPORT" \
+    '{node:$node,transport:$transport,profile:$profile,modules:$modules}' > "$resources/configuration.json"
+plutil -lint "$app/Contents/Info.plist"
+clang -fobjc-arc -framework Cocoa -mmacosx-version-min=13 -o "$staging/Mark" packaging/macos/Mark.m
+(cd "$staging" && ./Mark && iconutil -c icns Mark.iconset -o "$resources/Mark.icns")
+clang -fobjc-arc -framework Cocoa -mmacosx-version-min=13 -o "$app/Contents/MacOS/MPX" packaging/macos/MPX.m
+codesign --force --sign - --timestamp=none "$app"
+codesign --verify --strict "$app"
+printf 'Verified local application at %s\n' "$app"

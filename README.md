@@ -1,6 +1,14 @@
-# MPX
+# MPX 0.0.1
 
 An early private player for music you own. Open a sleeve, choose an edition, send a song to the queue, or take a verified copy offline. The file server can run on a different machine from the player.
+
+## Open the Mac app
+
+Launch **MPX** in Spotlight or open **MPX.app** in Applications. The signed
+local development app opens the private library without a Terminal window.
+Select **Collection** to refresh after an import. Use **Offline** to play
+downloaded copies. See [macOS setup and player logs](docs/macos.md) and
+[server logs](docs/cluster.md#server-logs).
 
 ## Pick a setup
 

@@ -335,3 +335,51 @@ class ServerTests(TestCase):
         replies=[json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual([r['ok'] for r in replies],[False,False,False,True])
         self.assertNotIn(str(self.root),output.getvalue())
+
+    def test_observer_gets_only_classified_activity_and_exact_byte_counts(self):
+        requests = [
+            service.HEALTH_REQUEST,
+            dict(op='state', client='private-client'),
+            dict(op='search', query='private-query'),
+            dict(op='read', track=self.a['id'], sha256=self.a['sha256'],
+                 offset=self.a['size'] - 2, count=1024),
+            dict(op='control', client='private-client', action='enqueue', rev=0, track=self.a['id']),
+            dict(op='control', client='private-client', action='clear', rev=0),
+            dict(op='control', client='private-client', action=['private-action'], rev=1),
+            dict(op=['private-op']),
+        ]
+        frames = b''.join(json.dumps(req).encode() + b'\n' for req in requests)
+        frames += b'private-malformed\n' + b'!' * 65537
+        seen = []
+        output = io.StringIO()
+        service.serve(self.db, self.channel, io.BytesIO(frames), output,
+                      observer=lambda *args: seen.append(args))
+        lines = output.getvalue().splitlines(keepends=True)
+        self.assertEqual(len(lines), 10)
+        self.assertEqual([row[-1] for row in seen], [len(line) for line in lines[2:]])
+        self.assertEqual([row[:-1] for row in seen], [
+            ('search', 'unknown', None, 0),
+            ('read', 'unknown', None, 2),
+            ('control', 'enqueue', None, 0),
+            ('control', 'clear', 'changed', 0),
+            ('control', 'unknown', 'invalid', 0),
+            ('unknown', 'unknown', 'invalid', 0),
+            ('unknown', 'unknown', 'invalid', 0),
+            ('unknown', 'unknown', 'invalid', 0),
+        ])
+
+    def test_observer_failure_preserves_wire_and_unexpected_errors_are_private(self):
+        frames = b'{"op":"search"}\ninvalid\n'
+        expected, output = io.StringIO(), io.StringIO()
+        service.serve(self.db, self.channel, io.BytesIO(frames), expected)
+        broken = mock.Mock(side_effect=OSError('private-sink'))
+        service.serve(self.db, self.channel, io.BytesIO(frames), output, observer=broken)
+        self.assertEqual(broken.call_count, 2)
+        self.assertEqual(output.getvalue(), expected.getvalue())
+        observed = mock.Mock()
+        output = io.StringIO()
+        with mock.patch.object(service, 'handle', side_effect=Exception('private-exception')):
+            service.serve(self.db, self.channel, io.BytesIO(b'{"op":"state"}\n'),
+                          output, observer=observed)
+        self.assertEqual(output.getvalue(), '{"ok":false,"error":"unavailable"}\n')
+        observed.assert_called_once_with('state', 'unknown', 'internal', 0, len(output.getvalue()))
