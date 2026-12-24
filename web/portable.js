@@ -410,6 +410,10 @@ function install(tracks){
   }
   for(const release of albums.values())release.tracks.sort((a,b)=>
     a.disc-b.disc||a.track-b.track||collator.compare(a.file.name,b.file.name));
+  // A listener may have opened a dialog while this selection was loading.
+  // Retire its callbacks together with the old files, only after a successful read.
+  if($('panel').open)$('panel').close();
+  $('body').replaceChildren();
   unload();
   for(const url of artURLs.values())URL.revokeObjectURL(url);
   artURLs.clear();
