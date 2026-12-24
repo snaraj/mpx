@@ -1,0 +1,136 @@
+"""Build the standalone MPX player. Run with Python 3, from any directory."""
+import base64
+import hashlib
+from pathlib import Path
+import re
+
+ROOT = Path(__file__).resolve().parents[1]
+UI = ROOT / "web"
+OUTPUT = ROOT / ".local" / "MPX Portable.html"
+
+
+def replace(html, pattern, content):
+    result, count = re.subn(pattern, lambda match: content, html)
+    if count != 1:
+        raise ValueError(f"Expected one UI element matching {pattern}, got {count}")
+    return result
+
+
+def integrity(text):
+    digest = hashlib.sha256(text.encode("utf-8")).digest()
+    return "'sha256-" + base64.b64encode(digest).decode("ascii") + "'"
+
+
+WELCOME = """
+<input type="file" id="folder" multiple webkitdirectory hidden>
+<input type="file" id="files" multiple hidden>
+<section id="welcome">
+  <div class="sleeve" aria-hidden="true">
+    <div class="vinyl"></div>
+    <div class="print"><div class="sun"></div><div class="grooves"></div>
+      <strong>MPX</strong><span>STEREO &nbsp; ∙ &nbsp; 33⅓</span>
+    </div>
+  </div>
+  <div class="intro">
+    <div class="kicker">Portable player</div>
+    <h1>Open your<br>collection</h1>
+    <p>Choose a music folder or a few tracks. Your files stay on this device and are opened read-only.</p>
+    <div id="pickers">
+      <button id="openFolder"><svg viewBox="0 0 24 24"><path d="M2 6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2zM2 10h20"/></svg>Open folder</button>
+      <button id="openFiles">Choose files</button>
+    </div>
+    <small>Reopen your music each time you start MPX.</small>
+  </div>
+</section>
+<div id="shelf" hidden>"""
+
+# The main sheet, SVG sprites, controls and layout come from the real desktop UI.
+# These additions only style file selection, the opening sleeve and local queue.
+EXTRA = """
+body:has(#welcome:not([hidden])) main{padding-bottom:40px}
+#welcome{display:grid;grid-template-columns:49% 51%;align-items:center;min-height:calc(100svh - 142px);padding:48px 0}
+#welcome .sleeve{width:72%;max-width:460px}
+.print{position:absolute;inset:0;background:#eadfc3;overflow:hidden;isolation:isolate;border-radius:3px;box-shadow:3px 8px 8px #34261024,6px 20px 38px #41290730;container-type:inline-size}
+.print:after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,#23160030,#fff6 1%,transparent 1.8%,#fff1 88%,#2114000a);box-shadow:inset 0 0 0 1px #3e311519}
+.print strong,.print span{position:absolute;top:6%;left:6%;font:900 11cqw/1 Arial,sans-serif;letter-spacing:-.09em;color:#20302b}
+.print span{top:8%;left:auto;right:6%;font:600 2.6cqw var(--mono);letter-spacing:.08em}
+.sun{position:absolute;left:31%;top:23%;width:61%;aspect-ratio:1;border-radius:50%;background:linear-gradient(148deg,#e97a36,#c13d1b 80%)}
+.grooves{position:absolute;inset:32% -35% -20% -25%;background:repeating-radial-gradient(ellipse at 30% 122%,#20342e 0 3.1%,#e4dabb 3.25% 3.8%,#20342e 4% 5%);clip-path:ellipse(65% 72% at 36% 92%);transform:rotate(-14deg)}
+.intro{padding-left:5%}
+.intro h1{font-size:clamp(56px,6.9vw,108px);line-height:.97}
+.intro p{max-width:380px;color:#57574f;font-size:17px;line-height:1.55;margin:22px 0 28px;text-wrap:pretty}
+.intro small{display:block;margin-top:19px;color:var(--muted)}
+#pickers{display:flex;align-items:center;gap:10px}
+#pickers button{border-radius:32px;border:1px solid var(--line);padding:12px 20px;font-size:14px;white-space:nowrap}
+#pickers #openFolder{background:var(--ink);color:white;border-color:var(--ink)}
+#pickers #openFolder:hover{background:var(--orange);border-color:var(--orange)}
+nav #pickers button{height:auto;padding:8px 14px;color:var(--ink)}
+nav #pickers button:hover{color:var(--orange)}
+#status{margin-left:auto;display:flex;align-items:center;gap:8px;font:12px var(--mono);color:var(--muted);white-space:nowrap}
+#status:before{content:"";width:7px;height:7px;border-radius:50%;background:var(--orange)}
+#status.busy:before{animation:pulse 1s infinite alternate}
+@keyframes pulse{to{opacity:.15}}
+#edition{overflow-wrap:anywhere}
+#tracks:has(.track:only-child) .track{border-bottom:1px solid var(--line)}
+#queue{gap:5px}
+#count{font:12px var(--mono);color:#e7bc97}
+#body{overflow-wrap:anywhere}
+#body ol{padding:0;list-style:none}
+#body li{display:flex;align-items:center;border-top:1px solid var(--line);gap:12px;padding:6px 0}
+#body li button:first-child{text-align:left;justify-content:flex-start;flex:1}
+#body dd{margin:0;min-width:0}
+#notice{width:max-content}
+@media(max-width:1050px){nav #pickers button{padding:7px 10px}.top{gap:14px}#status{font-size:11px}}
+@media(max-width:820px){nav:not([hidden])~#status{display:none}}
+@media(max-width:760px){
+  #welcome{display:flex;flex-direction:column;justify-content:center;gap:38px;padding:36px 0;min-height:calc(100svh - 110px)}
+  #welcome .sleeve{width:min(59%,265px);margin:0 17% 0 0}
+  .intro{padding:0;text-align:center}.intro h1{font-size:51px}.intro p{font-size:15px;margin:16px auto 22px}
+  #pickers{justify-content:center;gap:7px}#pickers button{padding:11px 15px}
+  nav{margin:0 0 0 auto}nav #pickers button{padding:7px 10px;font-size:12px}nav #openFolder svg{display:none}
+  #notice{font-size:14px}
+}
+@media(prefers-reduced-motion:reduce){#status.busy:before{animation:none}}
+"""
+
+
+def build():
+    page = (UI / "index.html").read_text(encoding="utf-8")
+    css = (UI / "style.css").read_text(encoding="utf-8") + EXTRA
+    js = (ROOT / "web/portable.js").read_text(encoding="utf-8")
+    if re.search(r"</script", js, re.I) or re.search(r"</style|@import|url\s*\(", css, re.I):
+        raise ValueError("Expected self-contained script and styles")
+    policy = (f"default-src 'none'; script-src {integrity(js)}; style-src {integrity(css)}; "
+              "img-src blob:; media-src blob:; connect-src 'none'; object-src 'none'; "
+              "base-uri 'none'; form-action 'none'; frame-src 'none'")
+    page = replace(page, r"<title>.*?</title>", "<title>MPX · Portable</title>")
+    page = replace(page, r'<link rel="stylesheet" href="/style.css">',
+                   f'<meta http-equiv="Content-Security-Policy" content="{policy}">\n<style>{css}</style>')
+    page = replace(page, r'<script type="module" src="/app.js"></script>', "")
+    page = replace(page, r'<nav>.*?</nav>', '<nav id="sources" hidden aria-label="Change music"></nav>')
+    page = replace(page, r'<label class="search">', '<label id="search" class="search" hidden>')
+    page = replace(page, r'<button id="connection".*?</button>',
+                   '<span id="status" role="status">Local only</span>')
+    for name in ("device", "download"):
+        page = replace(page, f'<button id="{name}".*?</button>', "")
+    for name in ("save", "remote", "check"):
+        page = replace(page, f'<symbol id="i-{name}".*?</symbol>', "")
+    page = replace(page, '<main class="wrap">', '<main class="wrap">' + WELCOME)
+    page = replace(page, '</main>', '</div></main>')
+    page = replace(page, '<footer>', '<footer id="player" hidden>')
+    page = replace(page, '<use href="#i-queue"/></svg>', '<use href="#i-queue"/></svg><span id="count"></span>')
+    page = replace(page, '</body>', f'<script>{js}</script>\n</body>')
+    if re.search(r"""\b(?:src|href)=["'](?!#)""", page, re.I):
+        raise ValueError("Unexpected resource in HTML")
+    OUTPUT.parent.mkdir(mode=0o700, exist_ok=True)
+    if OUTPUT.parent.is_symlink() or OUTPUT.is_symlink():
+        raise ValueError("Use a local output directory")
+    import tempfile, os
+    with tempfile.NamedTemporaryFile(dir=OUTPUT.parent, delete=False) as f:
+        f.write(page.encode("utf-8"))
+    os.replace(f.name, OUTPUT)
+    print(f"{OUTPUT.name} · {OUTPUT.stat().st_size:,} bytes")
+
+
+if __name__ == "__main__":
+    build()

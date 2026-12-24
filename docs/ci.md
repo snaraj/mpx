@@ -146,3 +146,17 @@ foreign ownership of workload fields. During rollout it verifies the running
 Pod through its ReplicaSet, full container specification, security context,
 mounts, placement and digest. A failed post-check stops the operator. Inspect
 the workload immediately and restore the previous verified state if required.
+
+## Portable and storage validation
+
+Add the standalone strict PVC schema `persistentvolumeclaim-v1.json` to the
+trusted local schema directory. The optional storage chart renders and checks
+four combinations of static and dynamic claims without provisioning anything.
+The development reconciler continues to require the explicitly verified static
+local volumes. The companion chart supports independent installations.
+
+The browser suite builds the standalone HTML and tests file and directory
+selection, artwork, search, queueing, playback, narrow layouts and the absence
+of external requests. Its self-contained player has no remote controls or
+saved offline store. Desktop tests cover the separate indexed launcher. Use
+actual devices before declaring Windows, mobile or codec compatibility.

@@ -2,6 +2,20 @@
 
 An early private player for music you own. Open a sleeve, choose an edition, send a song to the queue, or take a verified copy offline. The file server can run on a different machine from the player.
 
+## Pick a setup
+
+| Setup | Start here | What stays on disk |
+| --- | --- | --- |
+| Single-file player | Open **MPX Portable.html**, choose a folder or tracks and press Play. To build the HTML from source run `make portable`. | Only your original files. Choose the folder again next time. |
+| Local catalog | [Open the desktop folder launcher](docs/portable.md) on a computer with the required runtimes. | A private SQLite library, queue and offline profile. |
+| Hosted library | [Install MPX](docs/cluster.md) with two existing claims or [provision separate claims](docs/storage.md). | Read-only music, a persistent catalog and playback state. |
+
+The portable HTML is built at `.local/MPX Portable.html`. Copy that one file
+to another computer with a modern desktop browser. It works without Python,
+Node, a cloud account, an internet connection or an MPX server at playback time.
+Audio codecs depend on the browser. Search, queue and metadata stay in memory.
+The desktop and server modes add persistence, device controls and offline copies.
+
 ## Connect to an installed private library
 
 Run `tools/play-cluster` with the existing authenticated transport configured as

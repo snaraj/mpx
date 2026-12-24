@@ -15,20 +15,22 @@ ROOT = Path(__file__).resolve().parents[1]
 # Explicit public inputs. Never walk the repository, export Git state or copy
 # private runtime data into the scan. Update this list when adding source.
 PUBLIC = {
-    "": ("Makefile", "README.md", ".gitignore"),
-    "docs": ("architecture.md", "ci.md", "listening-research.md",
+    "": ("Makefile", "MPX.command", "MPX.cmd", "README.md", ".gitignore", ".gitattributes"),
+    "docs": ("architecture.md", "portable.md", "storage.md", "ci.md", "listening-research.md",
              "ownership.md", "transfer.md", "verification.md", "cluster.md", "container.md", "threat-model.md"),
     "mpx": ("__init__.py", "__main__.py", "catalog.py", "probe.py",
             "service.py", "sleeves.py", "runtime.py"),
-    "tests": ("__init__.py", "player.cjs", "test_probe.py", "test_server.py",
+    "tests": ("__init__.py", "portable.cjs", "test_portable.py", "player.cjs", "test_probe.py", "test_server.py",
               "test_transfer.py", "test_runtime.py", "test_reconcile.py", "test_image.py", "recovery.cjs"),
-    "tools": ("bench.py", "check.py", "delivery.sh", "client.cjs", "demo.py", "play", "play-cluster",
+    "tools": ("portable.py", "bundle.py", "bench.py", "check.py", "delivery.sh", "client.cjs", "demo.py", "play", "play-cluster",
               "transfer.py", "verify_audio.py"),
     "packaging": ("build.py", "verify.py", "smoke.sh"),
-    "deploy": ("namespace.yaml", "verify.sh", "library.json", "reconcile.py"),
+    "deploy": ("namespace.yaml", "verify-storage.sh", "verify.sh", "library.json", "reconcile.py"),
+    "deploy/mpx-storage": ("values.schema.json", "Chart.yaml", "values.yaml"),
+    "deploy/mpx-storage/templates": ("_helpers.tpl", "claims.yaml"),
     "deploy/mpx": ("values.schema.json", "Chart.yaml", "values.yaml"),
     "deploy/mpx/templates": ("_helpers.tpl", "deployment.yaml", "networkpolicy.yaml"),
-    "web": ("app.js", "index.html", "local.js", "style.css"),
+    "web": ("app.js", "portable.js", "index.html", "local.js", "style.css"),
 }
 
 
@@ -79,7 +81,7 @@ def run_gate(work, env):
             print(f"Checking {rel}", flush=True)
             subprocess.run(["node", "--check", f"--input-type={mode}"],
                            input=(work / rel).read_bytes(), cwd=work, env=env, check=True)
-    subprocess.run(["shellcheck", "--norc", "tools/play", "tools/play-cluster", "deploy/verify.sh", "tools/delivery.sh", "packaging/smoke.sh"], cwd=work, env=env, check=True)
+    subprocess.run(["shellcheck", "--norc", "MPX.command", "deploy/verify-storage.sh", "tools/play", "tools/play-cluster", "deploy/verify.sh", "tools/delivery.sh", "packaging/smoke.sh"], cwd=work, env=env, check=True)
     subprocess.run([sys.executable, "-B", "-m", "unittest", "discover",
                     "-s", "tests", "-t", ".", "-v"], cwd=work, env=env, check=True)
 
@@ -97,6 +99,8 @@ def integration(work, env):
     local = work / ".local"
     local.mkdir()
     (local / "demo").symlink_to(demo, target_is_directory=True)
+    subprocess.run([sys.executable, "-IB", "tools/bundle.py"], cwd=ROOT, env=env, check=True)
+    subprocess.run(["node", "tests/portable.cjs"], cwd=ROOT, env=env, check=True, timeout=120)
     server = [sys.executable, "-B", "-m", "mpx", "--db", str(local / "test.sqlite")]
     subprocess.run([*server, "scan", demo], cwd=ROOT, env=env, check=True)
     subprocess.run(["node", ROOT / "tests/player.cjs", *server, "serve"],

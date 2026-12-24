@@ -1,0 +1,22 @@
+{{- include "mpx-storage.validate" . -}}
+{{- range $name := list "media" "catalog" }}
+{{- $claim := index $.Values $name }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mpx-{{ $name }}
+  namespace: {{ $.Release.Namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  volumeMode: Filesystem
+  storageClassName: {{ $claim.storageClassName | quote }}
+  {{- if not $claim.allowDynamicProvisioning }}
+  volumeName: {{ $claim.volumeName | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $claim.size | quote }}
+{{- end }}

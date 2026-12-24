@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PIN = 'deploy/library.json'
 NAME = 'library-mpx'
 MANAGER = 'mpx-development'
+OPERATOR_LOCK = f'/tmp/mpx-library-operator-{os.getuid()}.lock'
 KINDS = {'NetworkPolicy': 'networking.k8s.io/v1', 'Deployment': 'apps/v1'}
 LABELS = {'app.kubernetes.io/name': 'mpx', 'app.kubernetes.io/instance': 'library'}
 
@@ -204,8 +205,7 @@ def owner(old):
 @contextmanager
 def single_writer():
     # One operator workstation, one UID, all local MPX checkouts.
-    path = f'/tmp/mpx-library-operator-{os.getuid()}.lock'
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    fd = os.open(OPERATOR_LOCK, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         st = os.fstat(fd)
         require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.getuid()

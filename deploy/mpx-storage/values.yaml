@@ -1,0 +1,13 @@
+# Intentionally incomplete. Fill in both claims before rendering.
+# Static: name an existing PV. Dynamic: leave volumeName empty AND opt in.
+media:
+  storageClassName: ""
+  size: ""
+  volumeName: ""
+  allowDynamicProvisioning: false
+
+catalog:
+  storageClassName: ""
+  size: ""
+  volumeName: ""
+  allowDynamicProvisioning: false

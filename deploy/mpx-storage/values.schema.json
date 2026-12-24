@@ -1,0 +1,46 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["media", "catalog"],
+  "properties": {
+    "media": { "$ref": "#/definitions/claim" },
+    "catalog": { "$ref": "#/definitions/claim" }
+  },
+  "definitions": {
+    "dnsName": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$"
+    },
+    "claim": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["storageClassName", "size", "volumeName", "allowDynamicProvisioning"],
+      "properties": {
+        "storageClassName": { "$ref": "#/definitions/dnsName" },
+        "size": {
+          "type": "string",
+          "description": "Positive whole Mi, Gi or Ti quantity that fits a signed 64-bit byte count.",
+          "pattern": "^[1-9][0-9]{0,12}(Mi|Gi|Ti)$"
+        },
+        "volumeName": { "type": "string" },
+        "allowDynamicProvisioning": { "type": "boolean" }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "allowDynamicProvisioning": { "const": false },
+            "volumeName": { "$ref": "#/definitions/dnsName" }
+          }
+        },
+        {
+          "properties": {
+            "allowDynamicProvisioning": { "const": true },
+            "volumeName": { "const": "" }
+          }
+        }
+      ]
+    }
+  }
+}
