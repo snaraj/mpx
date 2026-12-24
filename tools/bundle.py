@@ -65,7 +65,7 @@ body:has(#welcome:not([hidden])) main{padding-bottom:40px}
 .intro p{max-width:380px;color:#57574f;font-size:17px;line-height:1.55;margin:22px 0 28px;text-wrap:pretty}
 .intro small{display:block;margin-top:19px;color:var(--muted)}
 #pickers{display:flex;align-items:center;gap:10px}
-#pickers button{border-radius:32px;border:1px solid var(--line);padding:12px 20px;font-size:14px;white-space:nowrap}
+#pickers button{border-radius:0;border:1px solid var(--line);padding:12px 20px;font-size:14px;white-space:nowrap}
 #pickers #openFolder{background:var(--ink);color:white;border-color:var(--ink)}
 #pickers #openFolder:hover{background:var(--orange);border-color:var(--orange)}
 nav #pickers button{height:auto;padding:8px 14px;color:var(--ink)}
@@ -102,7 +102,7 @@ MOBILE = """
 .intro small{max-width:380px;line-height:1.5}
 #storage{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}
 #localState{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
-#manage{flex:none;border:1px solid var(--line);border-radius:24px;padding:9px 16px;font-size:14px}
+#manage{flex:none;border:1px solid var(--line);border-radius:0;padding:9px 16px;font-size:14px}
 #manage:hover{border-color:var(--orange)}
 #body .primary{background:var(--ink);color:white;border-color:var(--ink)}
 #body .danger{color:var(--orange);border-color:currentColor}

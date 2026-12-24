@@ -1,5 +1,5 @@
 import {continuous,queuePlan} from './gapless.js';
-import {savedItems,localAudio,localCover,audioUrl,save,rename,offlineControls,playbackCache} from './local.js';
+import {savedItems,localAudio,localCover,audioUrl,save,rename,offlineControls,playbackCache,openPlaylistCopy} from './local.js';
 import {sleeve,dropSleeve,resetSleeves,labels,restored,saveLabels,shelfHint,primeShelf} from './visual.js';
 import {organize} from './organize.js';
 import {lists} from './lists.js';
@@ -15,6 +15,9 @@ const codec=t=>t.mime.slice(6).toUpperCase().replace(/^MPEG$/,'MP3');
 const format=t=>[codec(t),t.audio.bits&&t.audio.bits+' BIT',t.audio.sample_rate&&t.audio.sample_rate/1000+' kHz'].filter(Boolean).join(' · ');
 const cache=new Map(),artUrls=new Map();
 let items=[],selected,current,saved=[],library=[],layout='grid',view='library',online=false;
+// Browsing another album must leave the playing occurrence intact.
+let shownCopy=null,playingCopy=null;
+const followsCopy=()=>shownCopy?.list.token===playingCopy?.list.token&&shownCopy?.index===playingCopy?.index;
 let shuffle=false,repeat='off',shuffled=[],reverse=false,fetching=false,searchIds=null,searchSerial=0;
 let libraryComplete=false;
 const collator=new Intl.Collator(undefined,{sensitivity:'base',numeric:true});
@@ -99,14 +102,14 @@ const transfers=offlineControls({
     return record;
   },
   refresh:async removed=>{
-    if(removed&&isLocal&&current?.id===removed.id){
+    if(removed&&isLocal&&(current?.id===removed.id||playingCopy?.list.tracks.includes(removed.id))){
       ++loading;
       stopOutput();temporary.clear();
       audio.pause();
       if(audio.src.startsWith('blob:'))URL.revokeObjectURL(audio.src);
       audio.removeAttribute('src');
       audio.load();
-      current=null;
+      current=playingCopy=null;
       $('song').textContent='Ready to play';
       $('by').textContent=$('format').textContent='';
       $('thumb').replaceChildren();
@@ -123,6 +126,15 @@ const transfers=offlineControls({
   },
 });
 const collection=lists({saveList:transfers.batch,call,panel,button,el,notify,command,track,remote,getState:()=>state,getItems:()=>items,
+  showCopy,deletedCopy(list){
+    if(shownCopy?.list.token===list.token)select(selected);
+    if(playingCopy?.list.token===list.token){
+      pauseOutput();
+      stopOutput();
+      playingCopy=null;
+      updateControls();
+    }
+  },
   lyrics:t=>details.lyrics(t),artist:t=>details.artist(t)});
 // One output per player. The room still owns queue order and commands.
 // A prepared successor can sound at the exact boundary, while its control
@@ -193,8 +205,18 @@ const lyricClock={
 const details=explore({panel,el,button,call,audio:lyricClock,select,items:()=>items,current:()=>current,remote,
   localCover,format,partial:()=>!libraryComplete});
 
+function copyStep(step,ended){
+  const {rows,index}=playingCopy;
+  let next=ended&&repeat==='one'?index:index+step;
+  if(repeat==='album')next=(next+rows.length)%rows.length;
+  return rows[next]?{...playingCopy,index:next}:null;
+}
 function successor(){
   if(!current||(!isLocal&&!ownsTurn()))return null;
+  if(playingCopy){
+    const next=copyStep(1,true);
+    return next?next.rows[next.index]:null;
+  }
   if(repeat==='one')return current;
   if(!isLocal&&state.queue.length)return cache.get(state.queue[0])??null;
   if(!isLocal&&(state.playlist||!libraryComplete))return null;
@@ -203,16 +225,22 @@ function successor(){
   return rows[index+1]??(repeat==='album'?rows[0]:null);
 }
 function adopt(track){
-  const follow=selected?.id===current?.id&&isLocal===(view==='saved');
-  const prior=current;
+  const follow=followsCopy()&&selected?.id===current?.id&&isLocal===(view==='saved');
+  const prior=current,previous=playingCopy;
+  // adopt() asks for the following prediction synchronously.
+  if(previous){
+    const next=copyStep(1,true);
+    if(!next||next.rows[next.index].id!==track.id)return false;
+    playingCopy=next;
+  }
   current=track;
-  if(!output.adopt(track)){current=prior;return false;}
+  if(!output.adopt(track)){current=prior;playingCopy=previous;return false;}
   ++loading;
   joining=null;
   lastSeconds=output.seconds;
   alignment=null;
   cancelScrub();
-  if(follow)select(track);
+  if(follow)select(track,playingCopy);
   now(track);
   paintPosition();
   updateControls();
@@ -290,13 +318,16 @@ async function cover(node,item) {
   image.src=artUrls.get(key)||'/art/'+key;
   node.replaceChildren(image);
 }
-function trackRow(track,list=false) {
+function trackRow(track,list=false,copy=null) {
   const row=el('div',null,'track');
   row.dataset.track=track.id;
-  row.classList.toggle('active',selected?.id===track.id);
-  const b=button('',()=>{select(track);start(track);});
+  row.classList.toggle('active',copy?copy.index===shownCopy.index:selected?.id===track.id);
+  const b=button('',()=>{
+    if(copy)return showCopy(copy.list,true,()=>shownCopy?.list===copy.list,copy.index);
+    select(track);start(track);
+  });
   b.className='';
-  b.append(el('span',String(track.track_no||'–').padStart(2,'0')),el('b',track.title));
+  b.append(el('span',String(copy?copy.index+1:track.track_no||'–').padStart(2,'0')),el('b',track.title));
   if(list){
     b.append(el('small',track.artist),el('small',[track.album,track.edition].filter(Boolean).join(' · ')),el('small',codec(track)));
     b.title=[track.title,track.artist,track.album,track.edition].filter(Boolean).join(' · ');
@@ -314,7 +345,7 @@ function trackRow(track,list=false) {
 }
 function updateControls(){
   transfers.update();
-  const active=(isLocal?current?.id:state.track)===selected?.id&&isLocal===(view==='saved');
+  const active=followsCopy()&&(isLocal?current?.id:state.track)===selected?.id&&isLocal===(view==='saved');
   const playing=remote()?state.playing:!stopped()||awaitingStart();
   const play=active&&playing;
   icon($('play'),play?'pause':'play');
@@ -323,12 +354,13 @@ function updateControls(){
   attr($('toggle'),'label',playing?'Pause':'Play');
   $('device').classList.toggle('remote',Boolean(remote()));
   $('lyrics').disabled=!current&&!selected;
-  $('queueCount').textContent=state.queue.length||'';
+  $('queueCount').textContent=(playingCopy?playingCopy.rows.length-playingCopy.index-1:state.queue.length)||'';
   for(const name of ['volume','mute','repeat','shuffle'])$(name).disabled=Boolean(remote());
+  if(playingCopy)$('shuffle').disabled=true;
   $('seek').disabled=!current||(!isLocal&&(!loadedTurn()||!trackDuration()));
   const offline=view==='saved';
   $('addlist').hidden=offline;
-  $('playlists').hidden=offline;
+  $('playlists').title=offline?'Offline playlists':'Playlists';
   const versions=saved.filter(s=>(s.sourceId||s.id)===selected?.id);
   const has=offline||versions.some(s=>selected.sha256===''?sameVersion(selected,s):s.sha256===selected.sha256);
   const outdated=versions.length&&!has;
@@ -352,21 +384,23 @@ function showTracks(tracks,start=0){
     box.scrollTop=0;
   };
   if(start)batch.append(button('Previous tracks',()=>move(start-windowSize)));
-  for(let i=start;i<end;i++)batch.append(trackRow(tracks[i]));
+  for(let i=start;i<end;i++)batch.append(trackRow(tracks[i],false,shownCopy&&{...shownCopy,index:i}));
   if(end<tracks.length)batch.append(button('Next tracks',()=>move(end)));
   box.replaceChildren(batch);
 }
-function select(t) {
+function select(t,copy=null) {
   releasePending=false;
+  shownCopy=copy;
   selected=t;
   $('featured').hidden=!t;
   updateControls();
   if(!t)return;
-  $('album').textContent=t.album;
-  $('artist').textContent=t.album_artist;
-  $('edition').textContent=[t.edition||'Album',t.year].filter(Boolean).join('  /  ');
+  $('album').textContent=copy?copy.list.name:t.album;
+  $('artist').textContent=copy?t.artist:t.album_artist;
+  $('edition').textContent=copy?'Offline playlist · '+(copy.index+1)+' of '+copy.rows.length:
+    [t.edition||'Album',t.year].filter(Boolean).join('  /  ');
   cover($('hero'),t);
-  const tracks=albumTracks(t,view==='saved');
+  const tracks=copy?copy.rows:albumTracks(t,view==='saved');
   const index=tracks.length>smallCatalog?tracks.findIndex(row=>row.id===t.id):0;
   showTracks(tracks,Math.floor(Math.max(0,index)/windowSize)*windowSize);
   document.querySelectorAll('.tile').forEach(tile=>attr(tile,'current',tile.dataset.release===t.release));
@@ -544,7 +578,6 @@ function render(keep=false,added=null){
     // In library order, the backing array already grows with every reply.
     results={songs:rows,albums:[],releases:new Set(),artists:new Set(),filtered,ordered};
     offset=0;
-    $('heading').textContent=query?'Search results':view==='saved'?'Saved offline':'Your collection';
     $('empty').textContent=filtered?'No matches. Try another search or format.':view==='saved'?'Save a track from your collection to listen here without a connection.':'No music found in this collection.';
   }else if(results.songs!==items)results.songs.push(...rows);
   for(const t of rows){
@@ -754,6 +787,7 @@ async function nativeSource(t,local,tick){
 }
 async function load(t,local) {
   stopOutput();
+  playingCopy=null;
   const tick=++loading;
   alignment=null;alignedSource='';cancelScrub();
   if(local){pendingEnd=null;cancelPreparation();}
@@ -1064,17 +1098,36 @@ async function command(action,params={}) {
   settle();
   return true;
 }
-async function start(t,local=view==='saved') {
+// Re-read on explicit Play so a stale selection cannot resurrect a deleted
+// playlist or silently substitute another version of a missing recording.
+async function showCopy(list,playNow,live,index=0){
+  const tick=loading;
+  const rows=await openPlaylistCopy(list).catch(()=>null);
+  if(!live()||tick!==loading||view!=='saved')return false;
+  if(!rows||rows.some(t=>!t)){
+    notify('Playlist or recordings changed. Reopen Offline playlists.');
+    return false;
+  }
+  const copy={list,rows,index};
+  select(rows[index],copy);
+  if(playNow)await start(rows[index],true,copy);
+  return true;
+}
+function playSelected(){
+  const copy=shownCopy;
+  return copy?showCopy(copy.list,true,()=>shownCopy===copy,copy.index):start(selected);
+}
+async function start(t,local=view==='saved',copy=null) {
   if(!t)return;
   if(local) {
     // The view can change while the offline catalog is still opening.
     // Never interpret a stale library selection as a device copy.
     if(!t.sourceId||!t.sha256||t.id!==t.sourceId+':'+t.sha256||
-        !saved.some(copy=>copy.id===t.id&&copy.copyToken===t.copyToken))
+        !(copy?copy.rows[copy.index]===t:saved.some(row=>row.id===t.id&&row.copyToken===t.copyToken)))
       return notify('Choose a saved recording in Offline.');
     recoverLibrary=false;
     if(online&&state.owner===id&&state.playing)await command('pause');
-    try{if(await load(t,true)){void play();updateControls();}}
+    try{if(await load(t,true)){playingCopy=copy;void play();updateControls();}}
     catch{notify('Offline copy unavailable. Reopen Offline to refresh.');}
   }else return command('select',{track:t.id,here:!remote()});
 }
@@ -1091,7 +1144,7 @@ async function toggle(){
     return;
   }
   if(remote()&&!online)return notify('Reconnect to control the other player.');
-  if(!current&&(isLocal||!state.track))return start(selected);
+  if(!current&&(isLocal||!state.track))return playSelected();
   if(isLocal){
     if(stopped())await play();else pauseOutput();
     updateControls();
@@ -1126,7 +1179,17 @@ function adjacent(step,ended=false){
     if(joining){joining.skip=step;return;}
   }
   if(step===1&&!isLocal&&state.queue.length&&!(ended&&repeat==='one'))return command('next');
-  if(!current)return start(selected);
+  if(!current)return playSelected();
+  if(playingCopy){
+    const next=copyStep(step,ended);
+    if(!next){
+      if(ended&&followsCopy())select(playingCopy.rows[0],{...playingCopy,index:0});
+      return;
+    }
+    const t=next.rows[next.index];
+    if(view==='saved'&&(!ended||followsCopy()))select(t,next);
+    return start(t,true,next);
+  }
   if(ended&&repeat==='one')return start(current,isLocal);
   // Explicit queue edits take priority over implicit album order. Never seed
   // the shared queue with album tracks or replace another controller's edits.
@@ -1215,8 +1278,8 @@ $('device').onclick=()=>{
   }
   body.append(button('Open a second controller',()=>{window.open('/?controller','_blank','noopener');$('panel').close();}));
 };
-$('queue').onclick=()=>collection.queue();
-$('playlists').onclick=()=>collection.playlists();
+$('queue').onclick=()=>playingCopy?collection.copyQueue(playingCopy):collection.queue();
+$('playlists').onclick=()=>view==='saved'?collection.offlineCatalog():collection.playlists();
 $('addlist').onclick=()=>collection.add(selected);
 $('lyrics').onclick=()=>details.lyrics(current||selected,current?isLocal:view==='saved');
 $('artist').onclick=()=>details.artist(selected,view==='saved');
@@ -1299,7 +1362,7 @@ document.addEventListener('keydown',event=>{
 });
 $('shortcuts').onclick=shortcuts;
 $('toggle').onclick=toggle;
-$('play').onclick=()=>current?.id===selected?.id&&isLocal===(view==='saved')?toggle():start(selected);
+$('play').onclick=()=>followsCopy()&&current?.id===selected?.id&&isLocal===(view==='saved')?toggle():playSelected();
 $('prev').onclick=()=>adjacent(-1);
 $('next').onclick=()=>adjacent(1);
 $('seek').oninput=()=>{

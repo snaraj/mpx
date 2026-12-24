@@ -29,6 +29,9 @@
 <symbol id="i-add" viewBox="0 0 24 24"><path d="M3 5h17M3 11h10M3 17h6m9-5v9m-4.5-4.5h9"/></symbol>
 <symbol id="i-lyrics" viewBox="0 0 24 24"><path d="M4 4h16v13H9l-5 4zM8 9h8m-8 4h5"/></symbol>
 <symbol id="i-artist" viewBox="0 0 24 24"><circle cx="12" cy="7" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol>
+<symbol id="i-controls" viewBox="0 0 24 24"><path d="M4 7h4m4 0h8M4 17h9m4 0h3"/><circle cx="10" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></symbol>
+<symbol id="i-format" viewBox="0 0 24 24"><path d="M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4"/></symbol>
+<symbol id="i-order" viewBox="0 0 24 24"><path d="M3 6h18M3 12h13M3 18h8"/></symbol>
 <symbol id="i-sort" viewBox="0 0 24 24"><path d="M9 5h12M9 11h8m-8 6h5M4 4v16m-3-3 3 3 3-3"/></symbol>
 <symbol id="i-volume" viewBox="0 0 24 24"><path d="M3 9h4l5-5v16l-5-5H3zM16 8a6 6 0 0 1 0 8M19 5a10 10 0 0 1 0 14"/></symbol>
 <symbol id="i-muted" viewBox="0 0 24 24"><path d="M3 9h4l5-5v16l-5-5H3zM16 9l6 6m-6 0 6-6"/></symbol>
@@ -64,28 +67,25 @@
 <div id="tracks"></div>
 </div>
 </section>
-<div class="section">
-<div><h2 id="heading">Your collection</h2>
-<!-- library-only -->
-<p id="catalogCount" role="status"></p>
-<!-- /library-only -->
-</div>
-<!-- library-only -->
-<div class="filters" role="group" aria-label="Filter and sort collection">
-<select id="scope" aria-label="Search in"><option value="all">All fields</option><option value="title">Song titles</option><option value="artist">Artists</option><option value="album">Albums</option></select>
-<select id="codec" aria-label="Audio format"><option value="">All formats</option></select>
-<div class="sorting"><select id="sort" aria-label="Sort by"><option value="library">Library order</option><option value="artist">Artist</option><option value="album">Album</option><option value="title">Song title</option><option value="year">Year</option><option value="duration">Duration</option></select>
-<button id="direction" aria-label="Reverse order" aria-pressed="false" title="Reverse order"><svg><use href="#i-sort"/></svg></button></div>
-</div>
-<!-- /library-only -->
+<div class="section" role="group" aria-label="Collection controls">
 <div class="layouts">
 <button id="grid" aria-label="Sleeve view" aria-pressed="true" title="Albums"><svg><use href="#i-grid"/></svg><!-- library-only --><span>Albums</span><!-- /library-only --></button>
 <button id="list" aria-label="Track list" aria-pressed="false" title="Songs"><svg><use href="#i-list"/></svg><!-- library-only --><span>Songs</span><!-- /library-only --></button>
 <!-- library-only -->
-<button id="artists" title="Browse artists"><svg><use href="#i-artist"/></svg>Artists</button>
-<button id="organize" title="Filter your library and edit MPX tags">Organize</button>
+<button id="artists" aria-label="Artists" title="Browse artists"><svg><use href="#i-artist"/></svg><span>Artists</span></button>
+<button id="organize" aria-label="Organize" title="Filter your library and edit MPX tags"><svg><use href="#i-controls"/></svg><span>Organize</span></button>
 <!-- /library-only -->
-</div></div>
+</div>
+<!-- library-only -->
+<p id="catalogCount" role="status"></p>
+<div class="filters" role="group" aria-label="Filter and sort collection">
+<label class="field" title="Search in"><svg aria-hidden="true"><use href="#i-search"/></svg><select id="scope" aria-label="Search in"><option value="all">All fields</option><option value="title">Song titles</option><option value="artist">Artists</option><option value="album">Albums</option></select></label>
+<label class="field" title="Audio format"><svg aria-hidden="true"><use href="#i-format"/></svg><select id="codec" aria-label="Audio format"><option value="">All formats</option></select></label>
+<div class="sorting"><label class="field" title="Sort by"><svg aria-hidden="true"><use href="#i-order"/></svg><select id="sort" aria-label="Sort by"><option value="library">Library order</option><option value="artist">Artist</option><option value="album">Album</option><option value="title">Song title</option><option value="year">Year</option><option value="duration">Duration</option></select></label>
+<button id="direction" aria-label="Reverse order" aria-pressed="false" title="Reverse order"><svg><use href="#i-sort"/></svg></button></div>
+</div>
+<!-- /library-only -->
+</div>
 <div id="collection"></div>
 <p id="empty" role="status">Opening your library…</p>
 <button hidden id="more">Show more</button>

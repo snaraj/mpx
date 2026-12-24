@@ -2,6 +2,8 @@
 
 MPX is a private music player for collections you own. Pick a sleeve, compare editions, follow the credits, build a playlist or take a verified copy offline. The same Rust program indexes a local folder and serves a private hosted library.
 
+The [private preview workflow](docs/release.md) lists the required evidence for a complete alpha. The neutral Mac build prompts for a music folder the first time it opens. It stores its catalog separately. Operator-configured copies still open their existing source.
+
 ## Start with a music folder
 
 Build with a current stable Rust compiler on macOS or Linux. Choose a private directory outside the media tree for the index. No Cargo registry, Node, Python or database server is needed by the native program.
@@ -46,7 +48,7 @@ The Helm package version and bundle build number advance independently. The depl
 
 ## Project boundaries
 
-The desktop uses system WebKit and the operating system's media stack. Format recognition, native FLAC decoding and endpoint playback are different tests. The hosted player uses an existing authorized operator channel. There is no inbound web service, public share link or mobile client in this build.
+The desktop uses system WebKit and the operating system's media stack. Format recognition, native FLAC decoding and endpoint playback are different tests. The hosted player uses an existing authorized operator channel. There is no inbound web service, public share link or hosted mobile client. [Android packaging](docs/android.md) targets local files and requires a separate build and device check.
 
 [Architecture](docs/architecture.md) · [Research](docs/listening-research.md) · [Verification](docs/verification.md) · [Local CI and Git delivery](docs/ci.md) · [Container](docs/container.md) · [Storage claims](docs/storage.md) · [File transfer](docs/transfer.md) · [Threat model](docs/threat-model.md) · [Ownership](docs/ownership.md)
 

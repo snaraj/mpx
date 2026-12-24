@@ -2,7 +2,11 @@
 
 Open the signed MPX.app from Applications or Spotlight. The first configured source opens automatically. Use the source selector to switch libraries. Each has its own queue and editing scope. Keep a network folder mounted while listening to it. The hosted source requires its existing private connection. Previously saved copies play from **Offline** when a source is unavailable.
 
-## Build the app
+## Start without private configuration
+
+The [neutral preview](release.md) has a separate application identity. Open it and choose a music folder. The first scan creates a private index under Application Support in **MPX Local Library**. Reopening uses that index. Reconnect the original folder if the drive is absent. Choose **Music folder** and **Scan for new music** to refresh it. The app never substitutes another folder for a missing source. Cancelling the initial picker closes the app without indexing.
+
+## Build the configured app
 
 Use macOS 13 or newer with the Apple command line tools, Make and Rust. Set one or both of the following absolute paths before building.
 

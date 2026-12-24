@@ -65,6 +65,8 @@ pub(super) fn get(
                     "window.webkit.messageHandlers.mpx.postMessage('switch').catch(()=>{});",
                 );
             if !both {
+                script = script.replace("Windows ▾", "Music folder ▾")
+                    .replace("Windows · Full collection on the shared drive", "Your music folder");
                 script.push_str("\nchange.hidden=true;\n");
             }
             if script.contains("https:") {

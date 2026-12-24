@@ -55,7 +55,7 @@ class Sha256 {
 // Version 1 audio and covers were single Blobs. Keep them readable in place.
 const CHUNK=524288,ART=8*1024*1024;
 const db=new Promise((resolve,reject)=>{
-  const req=indexedDB.open('mpx-copies',2);
+  const req=indexedDB.open('mpx-copies',3);
   req.onupgradeneeded=event=>{
     const conn=req.result;
     if(!event.oldVersion){
@@ -63,9 +63,12 @@ const db=new Promise((resolve,reject)=>{
       conn.createObjectStore('audio');
       conn.createObjectStore('covers');
     }
-    req.transaction.objectStore('catalog').createIndex('cover','cover');
-    conn.createObjectStore('pending',{keyPath:'id'});
-    conn.createObjectStore('chunks');
+    if(event.oldVersion<2){
+      req.transaction.objectStore('catalog').createIndex('cover','cover');
+      conn.createObjectStore('pending',{keyPath:'id'});
+      conn.createObjectStore('chunks');
+    }
+    conn.createObjectStore('snapshots',{keyPath:'id'});
   };
   req.onsuccess=()=>{
     const conn=req.result;
@@ -90,11 +93,11 @@ async function read(store,key,all=key===undefined){
 }
 // Perform conditional writes inside IDB callbacks. No transaction spans a fetch,
 // Blob read or digest. Abort also rolls back any writes queued before a throw.
-async function change(names,signal,work){
+async function change(names,signal,work,mode='readwrite'){
   const conn=await db;
   check(signal);
   return new Promise((resolve,reject)=>{
-    const tx=conn.transaction(names,'readwrite');
+    const tx=conn.transaction(names,mode);
     let error;
     const stop=()=>{try{tx.abort();}catch{/* already committed */}};
     const done=()=>signal?.removeEventListener('abort',stop);
@@ -141,6 +144,51 @@ function validate(item){
     throw Error('Recording changed. Refresh the library and try again.');
 }
 const conflict=()=>Error('This copy changed in another window. Reopen Offline to check it.');
+
+// The list is a device-only reference to published copies. A new token on
+// each save also distinguishes delete/recreate from an unchanged revision.
+const listKey=list=>(list.shared?'library:':'device:')+list.id;
+export const savedPlaylist=list=>read('snapshots',listKey(list));
+export const savedPlaylists=()=>read('snapshots');
+const playlistConflict=()=>Error('Offline playlist changed. Reopen Playlists and try again.');
+export function deletePlaylistCopy(list){
+  return change(['snapshots'],null,(store,then)=>{
+    const lists=store('snapshots');
+    then(lists.get(list.id),prior=>{
+      if(!prior||prior.token!==list.token)throw playlistConflict();
+      lists.delete(list.id);
+    });
+  });
+}
+
+// Verify ownership and every exact catalog key under one lock. Never read
+// audio bodies here. The descriptor and verified chunks publish together.
+async function playlistRows(list,expected=list.token,signal,write=false){
+  const copies=new Map();
+  if(!Array.isArray(list.tracks)||!list.tracks.length||list.tracks.length>500||
+      !list.tracks.every(key=>typeof key==='string'&&/^[a-f0-9]{32}:[a-f0-9]{64}$/.test(key)))
+    throw Error('Invalid offline playlist.');
+  await change(['snapshots','catalog','audio'],signal,(store,then)=>{
+    const lists=store('snapshots');
+    then(lists.get(list.id),prior=>{
+      if((prior?.token??null)!==expected)throw playlistConflict();
+      for(const key of new Set(list.tracks)){
+        then(store('catalog').get(key),row=>{
+          if(row?.sourceId&&row.id===key&&row.sourceId+':'+row.sha256===key){
+            then(store('audio').getKey(key),found=>{
+              if(found)copies.set(key,row);
+              else if(write)throw conflict();
+            });
+          }else if(write)throw conflict();
+        });
+      }
+      // A failed check above aborts the entire transaction, including put.
+      if(write)lists.put(list);
+    });
+  },write?'readwrite':'readonly');
+  return list.tracks.map(key=>copies.get(key));
+}
+export const openPlaylistCopy=list=>playlistRows(list);
 // A fresh token takes over the exact source+digest checkpoint. A superseded
 // fetch cannot append, discard or publish under the new owner's token.
 function claim(job,signal){
@@ -837,10 +885,11 @@ export function offlineControls({button,el,panel,notify,selected,offline,album,d
       }));
     }
   }
-  async function batch(items){
+  async function batch(items,playlist=null){
     if(active)return notify('A download is already running.');
     if(!items.length)return;
     const unique=new Map(items.map(t=>[typeof t==='string'?t:t.id,t]));
+    const keys=new Map();
     const job=active=new AbortController();
     let done=0,added=0,message;
     busy(true);
@@ -864,15 +913,26 @@ export function offlineControls({button,el,panel,notify,selected,offline,album,d
         }catch(e){
           if(e.name!=='ConstraintError'||e.message!=='Already saved')throw e;
         }
+        keys.set(record.id,copyKey(record));
         done++;
+      }
+      if(playlist){
+        check(job.signal);
+        const {list,expected,current}=playlist;
+        if(!await current())throw Error('Playlist changed. Reopen Playlists before saving again.');
+        const copy={id:listKey(list),token:crypto.randomUUID(),name:list.name,rev:list.rev,
+          tracks:items.map(id=>keys.get(id))};
+        await playlistRows(copy,expected,job.signal,true);
       }
       message=done===1?(added?'Saved and verified on this device':'Already saved on this device'):
         done+' tracks offline · '+added+' newly saved';
+      if(playlist)message+=' · Playlist saved offline';
     }catch(e){
       message=job.signal.aborted?'Download cancelled. Save again to resume.':
         e.name==='QuotaExceededError'?'Device storage is full. Free space and retry.':
         e.message||'Could not save this copy.';
       if(done)message=done+' tracks offline. '+message;
+      if(playlist)message='Playlist not saved. '+message;
     }finally{
       try{await refresh();}catch{message='Reopen Offline to check device storage.';}
       active=null;
