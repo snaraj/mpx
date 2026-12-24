@@ -1,4 +1,5 @@
 import {savedItems,localAudio,localCover,audioUrl,save,rename} from './local.js';
+import {sleeve,dropSleeve,resetSleeves,labels,restored,saveLabels} from './visual.js';
 import {organize} from './organize.js';
 import {lists} from './lists.js';
 import {explore} from './explore.js';
@@ -68,7 +69,7 @@ async function cover(node,item) {
   }
   if(offline&&!artUrls.has(key)){delete node.dataset.key;return;}
   image.onerror=()=>{if(node.firstElementChild===image){image.remove();delete node.dataset.key;}};
-  image.src=artUrls.get(key)||'/art/'+key+(node.id==='hero'?'':'/small');
+  image.src=artUrls.get(key)||'/art/'+key;
   node.replaceChildren(image);
 }
 function trackRow(track,list=false) {
@@ -160,7 +161,38 @@ const fold=s=>s.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase();
 const count=(n,word)=>n.toLocaleString()+' '+word+(n===1?'':'s');
 // The full items array stays in library order for playback, search and Organize.
 // Only this projection and the mounted window change with the display controls.
-let results,offset=0,painted=0;
+let results,offset=0,painted=0,galleryGeneration;
+function albumTile(t,placeholder=false,tile=null){
+  const art=tile?.firstElementChild||el('div',null,'art');
+  const fresh=!tile;
+  tile??=el('button',null,'tile');
+  tile.dataset.release=t.release;
+  tile.disabled=placeholder;
+  attr(tile,'current',t.release===selected?.release);
+  tile.title=[t.album,t.album_artist,t.edition,t.year].filter(Boolean).join(' · ');
+  if(fresh){
+    tile.append(art,el('strong'),el('small'));
+    if(view==='saved')cover(art,t);
+    else sleeve(art,t.cover);
+  }
+  tile.children[1].textContent=t.album;
+  tile.children[2].textContent=[t.album_artist,t.year,t.edition].filter(Boolean).join(' · ');
+  // An in-flight preview has no handler and can never become a playback
+  // target. Bind only the actual live row on arrival.
+  if(!placeholder)tile.onclick=()=>{select(t);window.scrollTo({top:0,behavior:matchMedia('(prefers-reduced-motion:reduce)').matches?'instant':'smooth'});};
+  return tile;
+}
+function plainGrid(){
+  return view==='library'&&layout==='grid'&&!offset&&!results.filtered&&!results.ordered;
+}
+function showLabels(){
+  if(!results||!fetching||!galleryGeneration||!plainGrid())return;
+  const grid=$('collection'),cards=labels(galleryGeneration);
+  const batch=document.createDocumentFragment();
+  for(let i=grid.childElementCount;i<cards.length;i++)batch.append(albumTile(cards[i],true));
+  grid.append(batch);
+}
+void restored.then(showLabels);
 const pager=el('div',null,'collection-pages');
 const pageNumber=el('input'),pageCount=el('span'),more=$('more');
 const previousPage=button('Previous',()=>moveWindow(offset-windowSize));
@@ -202,6 +234,7 @@ function paint(reset){
   const size=!fetching&&items.length<=smallCatalog?smallCatalog:windowSize;
   if(size===smallCatalog&&offset){offset=0;reset=true;}
   if(reset){
+    resetSleeves();
     grid.replaceChildren();
     grid.classList.toggle('rows',layout==='list');
     painted=0;
@@ -233,22 +266,28 @@ function paint(reset){
     attr(grid,'busy',fetching);
     $('empty').hidden=rows.length>0||fetching;
   }
+  while(grid.lastElementChild?.disabled&&(!galleryGeneration||(!fetching&&grid.childElementCount>end-offset))){
+    dropSleeve(grid.lastElementChild.firstElementChild);
+    grid.lastElementChild.remove();
+  }
   if(offset+painted>=end)return;
   const batch=document.createDocumentFragment();
   for(let i=offset+painted;i<end;i++){
     const t=rows[i];
     if(layout==='list'){batch.append(trackRow(t,true));continue;}
-    const tile=el('button',null,'tile'),art=el('div',null,'art');
-    tile.dataset.release=t.release;
-    attr(tile,'current',t.release===selected?.release);
-    tile.title=[t.album,t.album_artist,t.edition,t.year].filter(Boolean).join(' · ');
-    tile.append(art,el('strong',t.album),el('small',[t.album_artist,t.year,t.edition].filter(Boolean).join(' · ')));
-    cover(art,t);
-    tile.onclick=()=>{select(t);window.scrollTo({top:0,behavior:matchMedia('(prefers-reduced-motion:reduce)').matches?'instant':'smooth'});};
-    batch.append(tile);
+    const cached=grid.children[i-offset];
+    if(cached?.disabled){
+      if(cached.dataset.release===t.release&&cached.firstElementChild.dataset.sleeve===t.cover)
+        albumTile(t,false,cached);
+      else {
+        dropSleeve(cached.firstElementChild);
+        cached.replaceWith(albumTile(t));
+      }
+    }else batch.append(albumTile(t));
   }
   grid.append(batch);
   painted=end-offset;
+  showLabels();
 }
 function render(keep=false,added=null){
   const query=$('query').value.trim(),scope=$('scope').value;
@@ -360,11 +399,16 @@ async function browse(){
     }else{
       fetching=true;
       libraryComplete=false;
+      galleryGeneration=null;
       attr($('collection'),'busy',true);
       $('catalogCount').textContent='Loading collection…';
       const seen=new Set();
       await pages('',()=>tick===serial,(page,more)=>{
-        if(first){library=[];items=library;cache.clear();}
+        if(first){
+          library=[];items=library;cache.clear();
+          galleryGeneration=page[0]?.catalog_generation;
+        }
+        if(galleryGeneration&&page.some(t=>t.catalog_generation!==galleryGeneration))galleryGeneration=null;
         const added=[];
         for(const t of page){
           if(seen.has(t.id))continue;
@@ -376,6 +420,7 @@ async function browse(){
         connected(true);
         formats(first?null:added);
         render(!first,first?null:added);
+        if(!more&&galleryGeneration&&plainGrid())void saveLabels(galleryGeneration,results.albums).catch(()=>{});
         first=false;
       });
     }

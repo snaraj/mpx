@@ -24,3 +24,13 @@ The optional build setting `MPX_NATIVE_NOTES` points to a private curated notes 
 The Rust process hosts Cocoa and a system WebKit view. The UI, styles and scripts are embedded. The WebKit store for this app is separate from the earlier Chromium player profile. Keep the earlier profile if it contains playlists, downloads or personal edits. Migrating server state does not transfer browser data.
 
 For diagnostics launch the installed executable directly with `MPX_DESKTOP_EVENTS=1` in the environment. Look for window, library and playback events. Do not post private logs. For a hosted problem, compare the [server log](cluster.md#server-logs) and check the existing authorized connection. To re-index an external folder, check its mount first, then repeat the original index command against its existing state directory. Never point an existing index at a replacement root.
+
+## Browsing quickly
+
+The album grid makes a local preview with a long edge of up to 512 pixels. Selecting an album still requests the full image. MPX gives visible covers priority over nearby rows and uses idle time to prepare more of the current grid. On a first visit the connection still has to deliver the original artwork.
+
+Each source uses separate device storage. The display cache holds up to 2,048 previews or 96 MiB of preview data, with a 24 MiB in-memory limit for compressed images. Decoded images, the full-size artwork cache, database overhead and the web view consume additional memory. A cover change creates a new key. Old previews do not become new album artwork.
+
+The player remembers the first 240 album labels in library order. It uses them only after the live first page confirms the same catalog generation. A preview cannot play music or change the library. Each tile becomes interactive as its current row arrives. If the display store is unavailable, the connected player can load the grid directly.
+
+Choose **Clear display cache** in the source menu to remove cached previews and labels for that source. This does not remove offline copies or playlists. Open windows can retain currently displayed images and may repopulate the cache. Close other MPX windows before clearing if needed.

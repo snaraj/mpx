@@ -62,6 +62,7 @@ h2{font-size:clamp(28px,2.6vw,39px);letter-spacing:-.04em;line-height:1.1}
 .layouts button{color:var(--muted)}
 .layouts [aria-pressed=true]{background:#e5e3da;color:var(--ink)}
 #collection{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:25px 1.65vw}
+.tile:disabled{opacity:1}
 .tile{padding:0;display:block;min-width:0;text-align:left}
 .tile .art{box-shadow:0 3px 5px #1d150a18;transition:transform .22s,box-shadow .22s}
 .tile:hover .art{transform:translateY(-5px);box-shadow:0 8px 18px #1d150a30}

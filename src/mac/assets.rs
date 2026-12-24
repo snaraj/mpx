@@ -47,6 +47,7 @@ pub(super) fn get(
         "organize.js" => (JS, Cow::Borrowed(include_str!("../../web/organize.js"))),
         "bridge.js" => (JS, Cow::Borrowed(BRIDGE)),
         "app.js" => (JS, Cow::Owned(player()?)),
+        "visual.js" => (JS, Cow::Borrowed(include_str!("../../web/visual.js"))),
         "local.js" => (JS, Cow::Owned(storage()?)),
         "sources.js" if sources => {
             let mut script = SOURCES
@@ -282,7 +283,13 @@ mod tests {
             assert!(!get(path, Source::Hosted, false).unwrap().1.is_empty());
         }
         let app = player().unwrap();
-        for path in ["explore.js", "lists.js", "local.js", "organize.js"] {
+        for path in [
+            "explore.js",
+            "lists.js",
+            "local.js",
+            "organize.js",
+            "visual.js",
+        ] {
             assert!(app.contains(&format!("'./{path}'")));
             assert_eq!(get(path, Source::Hosted, false).unwrap().0, JS);
         }

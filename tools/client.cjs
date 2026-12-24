@@ -7,7 +7,7 @@ const root = path.resolve(__dirname,'..');
 const origin = 'https://mpx.invalid';
 const folderOrigin = 'https://folder.mpx.invalid';
 const files = {
-  '/organize.js':'organize.js','/organize.css':'organize.css',
+  '/visual.js':'visual.js','/organize.js':'organize.js','/organize.css':'organize.css',
   '/explore.js':'explore.js','/lists.js':'lists.js','/explore.css':'explore.css',
   '/lists.css':'lists.css','/sources.js':'sources.js','/':'index.html','/style.css':'style.css','/app.js':'app.js','/local.js':'local.js'};
 const mime = {css:'text/css',js:'text/javascript',html:'text/html'};
