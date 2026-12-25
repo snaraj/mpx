@@ -609,6 +609,7 @@ struct Buckets {
 #[derive(Default)]
 pub struct Organizer {
     snapshot_generation: Option<String>,
+    snapshot_stamp: Option<String>,
     buckets: Mutex<Vec<Buckets>>,
     ids: Pool,
     inheritance: Vec<Inheritance>,
@@ -627,9 +628,10 @@ impl Organizer {
     // The immutable catalog already verifies every frame and computes a
     // generation over the ordered frame checksums. Standalone organizers
     // have no such authority and must fingerprint every addition themselves.
-    pub(crate) fn for_snapshot(generation: &str) -> Self {
+    pub(crate) fn for_snapshot(generation: &str, stamp: &str) -> Self {
         Self {
             snapshot_generation: Some(generation.into()),
+            snapshot_stamp: Some(stamp.into()),
             ..Self::new()
         }
     }
@@ -1092,6 +1094,7 @@ struct Selection {
     rows: Vec<bool>,
     total: usize,
     revision: String,
+    credit: Option<&'static str>,
 }
 
 struct View {
@@ -1125,6 +1128,13 @@ impl View {
 
 impl Organizer {
     fn select(&self, state: &Overlay, req: &Value, catalog: &str) -> Result<Selection> {
+        if self
+            .snapshot_stamp
+            .as_deref()
+            .is_some_and(|stamp| stamp != catalog)
+        {
+            return Err(CHANGED);
+        }
         let filters = match req.get("filters") {
             Some(v) => v.as_array().filter(|f| f.len() <= 32).ok_or(BAD)?,
             None => &[],
@@ -1135,6 +1145,55 @@ impl Organizer {
             return Err(BAD);
         }
         let mut rows = vec![true; self.ids.len()];
+        let mut credit = None;
+        if let Some(review) = req.get("review") {
+            let field = text(review, "role")?;
+            if !matches!(field, "songwriter" | "producer" | "lyricist" | "composer")
+                || text(req, "field")? != field
+                || !terms.is_empty()
+                || !filters.is_empty()
+                || self.snapshot_generation.as_deref() != Some(text(review, "catalog_generation")?)
+            {
+                return Err(BAD);
+            }
+            let names = review.get("values").ok_or(BAD)?;
+            let validated = edit_values(names)?;
+            if validated.is_empty()
+                || validated.len() > 32
+                || names
+                    .as_array()
+                    .ok_or(BAD)?
+                    .iter()
+                    .map(Value::as_str)
+                    .ne(validated.iter().map(|v| Some(v.as_ref())))
+            {
+                return Err(BAD);
+            }
+            let row = self.ids.get(text(review, "id")?).ok_or(CHANGED)?;
+            rows.fill(false);
+            rows[row as usize] = true;
+            // Honor the display vocabulary, including plurals and separated
+            // spellings. An intentionally hidden field is also a decision.
+            credit = Some(
+                if self.fields.iter().any(|(k, col)| {
+                    crate::extra::same_credit(k, field)
+                        && (col.incomplete.binary_search(&row).is_ok()
+                            || col.row(row).next().is_some())
+                }) || state.fields.keys().any(|k| {
+                    k != field
+                        && crate::extra::same_credit(k, field)
+                        && state.values(row as usize, k).is_some()
+                }) {
+                    "occupied"
+                } else {
+                    match state.values(row as usize, field) {
+                        None => "empty",
+                        Some(current) if current == validated.as_slice() => "present",
+                        Some(_) => "occupied",
+                    }
+                },
+            );
+        }
         for filter in filters {
             let field = key(text(filter, "field")?)?;
             let op = text(filter, "op")?;
@@ -1234,6 +1293,11 @@ impl Organizer {
         ])
         .stringify()
         .into_bytes();
+        if let Some(review) = req.get("review") {
+            // A filtered or library-wide preview can never authorize this edit.
+            binding.extend_from_slice(b"\0credit-v1\0");
+            binding.extend_from_slice(review.stringify().as_bytes());
+        }
         let mut total = 0;
         for (i, &keep) in rows.iter().enumerate() {
             if keep {
@@ -1244,6 +1308,7 @@ impl Organizer {
         Ok(Selection {
             rows,
             total,
+            credit,
             revision: sha256(&binding),
         })
     }
@@ -1376,6 +1441,10 @@ impl Organizer {
                 Value::Array(fields.into_iter().map(Value::from).collect()),
             ),
             ("values", self.facet(state, &selection, view)),
+            (
+                "credit",
+                selection.credit.map(Value::from).unwrap_or(Value::Null),
+            ),
             ("total", selection.total.into()),
             ("ids", Value::Array(ids)),
             ("next", next),
@@ -1551,6 +1620,16 @@ impl Organizer {
             let state = self.load(dir)?;
             let stamp = snapshot(&catalog)?.0;
             let selection = self.select(&state, req, &stamp)?;
+            if let Some(review) = req.get("review") {
+                if text(edit, "field")? != text(review, "role")? || selection.total != 1 {
+                    return Err(BAD);
+                }
+                match (selection.credit, text(edit, "mode")?) {
+                    (Some("empty"), "set") if edit.get("values") == review.get("values") => (),
+                    (Some("present"), "reset") if edit.get("values").is_none() => (),
+                    _ => return Err(CHANGED),
+                }
+            }
             let (mut response, changed_count) = match self.apply(&state, edit, &selection)? {
                 None => (self.response(&state, selection, &view), 0),
                 Some((updated, count)) => {
@@ -1664,6 +1743,55 @@ mod tests {
     }
 
     #[test]
+    fn credit_review_is_bound_to_one_blank_copy_and_its_catalog() {
+        let dir = Temp::new();
+        let mut org = Organizer::for_snapshot("generation", "");
+        for (id, tags) in [("a", r#"{"Pro-ducers":["A"]}"#), ("b", "{}"), ("c", "{}")] {
+            org.add(id, &parse("{}"), &parse(tags)).unwrap();
+        }
+        let request = |id: &str| {
+            let mut req = view("producer");
+            let mut review =
+                parse(r#"{"role":"producer","values":["Test"],"catalog_generation":"generation"}"#);
+            put(&mut review, "id", id.into());
+            put(&mut req, "review", review);
+            req
+        };
+        let a = request("a");
+        let occupied = org.request(&dir.0, &a).unwrap();
+        assert_eq!(
+            occupied.get("credit").and_then(Value::as_str),
+            Some("occupied")
+        );
+        let apply = |target: &Value, preview: &Value, role: &str, name: &str| {
+            org.request(&dir.0, &edit(target, preview, role, "set", &[name]))
+        };
+        assert_eq!(apply(&a, &occupied, "producer", "Test"), Err(CHANGED));
+        let b = request("b");
+        let preview = org.request(&dir.0, &b).unwrap();
+        assert_eq!(preview.get("ids"), Some(&parse(r#"["b"]"#)));
+        assert_eq!(
+            apply(&request("c"), &preview, "producer", "Test"),
+            Err(CHANGED)
+        );
+        assert_eq!(apply(&b, &preview, "composer", "Test"), Err(BAD));
+        assert_eq!(apply(&b, &preview, "producer", "Other"), Err(CHANGED));
+        let applied = apply(&b, &preview, "producer", "Test").unwrap();
+        assert_eq!(
+            applied.get("credit").and_then(Value::as_str),
+            Some("present")
+        );
+        assert_eq!(apply(&b, &preview, "producer", "Test"), Err(CHANGED));
+        let c = request("c");
+        let ready = org.request(&dir.0, &c).unwrap();
+        File::create(dir.0.join("library.mpx"))
+            .unwrap()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        assert_eq!(apply(&c, &ready, "producer", "Test"), Err(CHANGED));
+    }
+
+    #[test]
     fn borrowed_keys_keep_normalization_and_byte_limits() {
         for (raw, expected) in [
             ("custom_4", "custom_4"),
@@ -1753,7 +1881,7 @@ mod tests {
             expected.extend_from_slice(&(part.len() as u32).to_le_bytes());
             expected.extend_from_slice(part.as_bytes());
         }
-        for mut org in [Organizer::new(), Organizer::for_snapshot("generation")] {
+        for mut org in [Organizer::new(), Organizer::for_snapshot("generation", "")] {
             org.add("a", &data, &tags).unwrap();
             assert_eq!(org.fields.len(), 9);
             assert_eq!(org.postings, 13);

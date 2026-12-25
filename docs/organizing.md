@@ -52,6 +52,29 @@ Use **Organize** to add `songwriter` or `producer` to the library, one name per 
 
 On this device, **Offline** uses the tags saved with each copy and combines only the available saved recordings for an artist. Library edits do not rewrite saved copies. The standalone player labels explicit credits in **Recording details** when its local tag reader can read them. Neither view needs an external lookup.
 
+### Review credits for one copy
+
+In the connected collection open **Organize → Review credits → Choose proposals**. Select a private UTF-8 JSON or text file. This view uses the recording named in each proposal, independently of the active filters. It never looks up a recording by title.
+
+1. Verify the title, release, edition, disc, track and copy ID. Read the proposed names and each citation. Sources are supplied by whoever prepared the file. MPX checks agreement and scope. It cannot authenticate a citation.
+2. **Decline** skips the suggestion without writing. **Add credit** changes just the empty field on this copy in the shared MPX catalog. **Undo** restores it before you advance. You can use Tab and Enter throughout. Closing the panel discards pending suggestions and keeps confirmed edits.
+3. **Next** advances without saving a decision log. Keep the evidence file privately if you need it later. If the catalog changed, regenerate the proposals. If confirmation fails, reopen Recording details before retrying.
+
+For a local tool preparing proposals, read the published recording's `id`, `version`, `release` and `catalog_generation` from one search snapshot. Verify the edition and track against your own evidence first. Use the following tuple layout, replacing the four uppercase placeholders with the actual values. Version and generation are full lowercase digests.
+
+```json
+["MPXCREDITS1", "GENERATION", [
+  ["ID", "VERSION", "RELEASE", "producer", [
+    ["Session log", "recording", "Log 17", ["A. Example"]],
+    ["Booklet", "track", "Page 4, track 3", ["A. Example"]]
+  ]]
+]]
+```
+
+The file may contain up to 2,000 proposals in 2 MiB. Each needs 2–8 distinct sources and references agreeing on the same ordered list of 1–32 names. Use up to 128 characters per name or citation. At least one citation must be for the exact `track`. Additional evidence can refer to the `recording` for a producer, or a directly `linked-work` for a composer, songwriter or lyricist. An album-wide credit or an uncertain link is insufficient. Omit ambiguous matches. Repeated proposals for one copy and role are held back together.
+
+The application treats citations as plain text. The connected server checks the proposed role and names, original file identity, catalog generation, release and current edit revision. It receives no source references. A prior override, even an intentionally hidden field, prevents filling the gap. For a correction to an existing credit, use the regular edit preview.
+
 ## Local notes and lyrics
 
 Enter short text through **Other field…** or use existing tags. To change a source entry, select the field listed in its tags. The following fields have dedicated places in the recording and artist views.
@@ -69,6 +92,8 @@ The connected recording view also looks for album notes on up to 32 other tracks
 **Lyrics** shows a device import for this recording version first. Otherwise the connected view prefers timed embedded text, then a timed sibling file with the same base name and a `.lrc` or `.LRC` extension, then embedded plain text or the sibling text. Sibling files are limited to 256 KiB and support UTF-8 or UTF-16 with a byte order mark. Saved copies can use their embedded text and device imports.
 
 LRC line timestamps support offsets, repeated times and simultaneous lines. Enhanced LRC markers such as `<00:12.50>` can highlight individual words where the file supplies their times. Select a line to seek when the same recording is playing on this device. Plain text remains readable without timing.
+
+To add your own text, choose **Import lyrics** and a UTF-8 `.lrc` or `.txt` file up to 512 KiB. Review the text against the recording shown, then choose **Save lyrics** or **Cancel**. Replacing, removing or copying an earlier unversioned import also requires confirmation. A change in another window blocks a stale save. Reopen Lyrics to see the latest copy. Device imports do not update the server or its coverage counts.
 
 ## Check collection coverage locally
 

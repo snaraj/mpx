@@ -150,6 +150,15 @@ async function attach(context,hosted,folder=null) {
         if(name==='/api'||name==='/rescan'){
           if(method!=='POST'||req.headers().origin!==url.origin)return route.abort();
         }else if(method!=='GET')return route.abort();
+        // WebKit also intercepts in-memory object URLs. Only the creating
+        // source's player may ask the browser for its own image or media.
+        if(url.protocol==='blob:'){
+          // WebKit reports a Response backed by a Blob as xhr.
+          return ['image','media','xhr'].includes(req.resourceType()) && !url.hash &&
+            name.startsWith(url.origin+'/') &&
+            /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(name.slice(url.origin.length+1))
+            ? route.continue() : route.abort();
+        }
       }
     }catch{return route.abort();}
     function send(status,body='',headers={}) {

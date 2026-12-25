@@ -807,7 +807,8 @@ impl Index {
     fn organizer(&self) -> Result<&crate::organize::Organizer> {
         self.facets
             .get_or_init(|| {
-                let mut facets = crate::organize::Organizer::for_snapshot(&self.generation);
+                let mut facets =
+                    crate::organize::Organizer::for_snapshot(&self.generation, &self.stamp);
                 // Reuse a single bounded read-ahead buffer for adjacent frames.
                 // Out-of-order seq values are legal. Never use the physical
                 // order instead of catalog order or share a seek cursor.
@@ -1800,6 +1801,20 @@ impl Engine {
             "previews" => index.previews(&self.dir, req),
             "search" => index.search(&self.dir, req),
             "organize" => {
+                if let Some(review) = req.get("review") {
+                    let r = index.entry(string(review, "id")?)?;
+                    if string(review, "catalog_generation")? != index.generation
+                        || string(review, "release")? != r.release.as_ref()
+                        || string(review, "version")?
+                            != sha256(format!("{}{}", r.id, r.sig).as_bytes())
+                    {
+                        return Err(CHANGED);
+                    }
+                    // A rescan may not yet have noticed a replaced recording.
+                    index
+                        .media()?
+                        .snapshot(r.rel.as_ref(), &r.sig, |_| Ok(()))?;
+                }
                 let organizer = index.organizer()?;
                 if signature(
                     &self

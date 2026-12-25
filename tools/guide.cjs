@@ -45,10 +45,31 @@ async function run(){
       await p.click('#'+name);
       await p.waitForSelector('#panel[open]');
       await shot(name);
+      if(name==='lyrics'){
+        await p.locator('#lyrics-file').setInputFiles({
+          name:'listening-notes.txt',mimeType:'text/plain',buffer:Buffer.from('Example transcript for this recording.')
+        });
+        await p.waitForSelector('#lyrics-confirm');
+        await shot('lyric-review');
+        await p.click('#lyrics-cancel');
+      }
       if(name==='organize'){
         await p.click('[data-action="coverage"]');
         await shot('coverage');
         await p.click('[data-action="close-coverage"]');
+        const reply=await bridge.call({op:'search',limit:1});
+        assert(reply.ok);
+        const {id,version,release,catalog_generation}=reply.result.items[0];
+        const names=['A. Example'];
+        const evidence=[['Session log','recording','Log 17',names],['Booklet','track','Page 4',names]];
+        const payload=['MPXCREDITS1',catalog_generation,[[id,version,release,'producer',evidence]]];
+        await p.click('[data-action="credits"]');
+        await p.locator('.org-editor input[type=file]').setInputFiles({
+          name:'credits.txt',mimeType:'text/plain',buffer:Buffer.from(JSON.stringify(payload))
+        });
+        await p.waitForSelector('[data-action="accept-credit"]');
+        await shot('credit-review');
+        await p.click('[data-action="decline-credit"]');
       }
       await p.click('#panel form button');
     }

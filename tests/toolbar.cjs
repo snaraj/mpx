@@ -7,6 +7,10 @@ async function run(engine){
     ...(engine===chromium?{chromiumSandbox:true,args:['--mute-audio','--disable-background-networking']}:{} )});
   const bridge=new Bridge(process.argv.slice(2));
   try{
+    if(engine===webkit){
+      await require('./visual.cjs').visual(browser);
+      console.log('WebKit cover cache, artwork cancellation and scroll recovery passed');
+    }
     const context=await browser.newContext({serviceWorkers:'block'});
     await attach(context,bridge);
     const p=await context.newPage(),errors=[];

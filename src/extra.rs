@@ -331,6 +331,10 @@ impl<const N: usize> First<N> {
     }
 }
 
+pub(crate) fn same_credit(key: &str, role: &str) -> bool {
+    credit(role).is_some_and(|expected| credit(&tag_key(key)) == Some(expected))
+}
+
 fn credit(key: &str) -> Option<&'static str> {
     Some(match key {
         "songwriter" | "songwriters" => "Songwriter",

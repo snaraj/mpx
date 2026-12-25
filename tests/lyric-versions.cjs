@@ -64,6 +64,9 @@ async function lyricVersions(page) {
           }});
         await api.lyrics(t, saved);
       },
+      async concurrentChange() {
+        await records(store => store.put('Concurrent marker',[source,'version',older.version]));
+      },
       async check() {
         return {offlineCalls, legacyIntact:await records(store => store.get(source)) === legacy};
       },
@@ -87,17 +90,34 @@ async function lyricVersions(page) {
     assert.equal(await ui.locator('.lyrics-source').getAttribute('data-source'), source);
     assert.equal(await ui.locator('.lyrics-plain').textContent(), text);
   };
-  const upload = async text => {
+  const preview = async text => {
     await ui.locator('#lyrics-file').setInputFiles({
       name:'notes.txt', mimeType:'text/plain', buffer:Buffer.from(text)
     });
+    await ui.locator('#lyrics-confirm').waitFor();
+    assert.equal(await ui.locator('.lyrics-review .lyrics-plain').textContent(),text);
+  };
+  const upload = async text => {
+    await preview(text);
+    await ui.locator('#lyrics-confirm').press('Enter');
     await expect(text);
   };
   try {
     await open(1, {deferred:true});
     await expect('Library fixture marker', 'embedded');
     await ui.locator('#lyrics-recover').click();
+    await ui.locator('#lyrics-confirm').press('Enter');
     await expect('Earlier unscoped marker');
+    await preview('<b>Cancelled</b>');
+    assert.equal(await ui.locator('.lyrics-review b').count(),0);
+    await ui.locator('#lyrics-cancel').press('Enter');
+    await expect('Earlier unscoped marker');
+    await preview('Stale marker');
+    await harness.evaluate(h=>h.concurrentChange());
+    await ui.locator('#lyrics-confirm').press('Enter');
+    await ui.getByText('Another window changed',{exact:false}).waitFor();
+    await open(1);
+    await expect('Concurrent marker');
     await upload('Older transcript marker');
     await open(1);
     await expect('Older transcript marker');
@@ -117,6 +137,10 @@ async function lyricVersions(page) {
     await open(2);
     await expect('Edited newer marker');
     await ui.locator('#lyrics-clear').click();
+    await ui.locator('#lyrics-cancel').press('Enter');
+    await expect('Edited newer marker');
+    await ui.locator('#lyrics-clear').click();
+    await ui.locator('#lyrics-confirm').press('Enter');
     await expect('Library fixture marker', 'embedded');
     await open(2, {saved:true});
     await expect('Saved fixture marker', 'embedded');

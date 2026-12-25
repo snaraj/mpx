@@ -83,6 +83,10 @@
   padding:12px 0;
 }
 .explore .lyrics-plain {padding:22px 5px}
+.explore .lyrics-review {border-block:1px solid var(--line);padding:14px 0;overflow-wrap:anywhere}
+.explore .lyrics-review .lyrics-plain {max-height:28dvh;font-size:18px}
+.explore .lyrics-review small {display:block;color:var(--muted);margin-bottom:10px}
+.explore .lyrics-review button {margin:8px 8px 0 0}
 .explore .lyric-line {
   width:100%;
   display:grid;

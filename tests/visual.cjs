@@ -146,6 +146,40 @@ async function visual(browser) {
       await select(rows[2]);
       if (mode==='cold'){
         await page.waitForFunction(persisted,{name:database,count:rows.length});
+        // The old document must cancel artwork before WebKit tears down
+        // fetch access. A canceled navigation must be able to paint again.
+        const resumed=await page.evaluate(async()=>{
+          const api=await import('/visual.js');
+          const original=window.fetch,key='9'.repeat(64);
+          const tile=document.createElement('div');
+          tile.textContent='cover';
+          document.body.prepend(tile);
+          let reads=0,first,complete;
+          try{
+            window.fetch=(url,options)=>{
+              if(url!=='/art/'+key+'/small')return original(url,options);
+              reads++;
+              if(reads>1)return new Promise(resolve=>{complete=resolve;});
+              first=options.signal;
+              return new Promise((_,reject)=>first.addEventListener('abort',()=>reject(first.reason),{once:true}));
+            };
+            api.sleeve(tile,key);
+            for(let i=0;i<90&&!first;i++)await new Promise(requestAnimationFrame);
+            window.dispatchEvent(new Event('beforeunload'));
+            const stopped=first?.aborted;
+            await new Promise(requestAnimationFrame);
+            const paused=reads;
+            window.dispatchEvent(new Event('focus'));
+            for(let i=0;i<90&&reads<2;i++)await new Promise(requestAnimationFrame);
+            return [stopped,paused,reads];
+          }finally{
+            window.fetch=original;
+            api.dropSleeve(tile);
+            tile.remove();
+            complete?.(new Response('',{status:404}));
+          }
+        });
+        assert.deepEqual(resumed,[true,1,2]);
         await page.setViewportSize({width:320,height:800});
         await select(rows[0]);
         assert.equal(await page.innerText('#artist'),rows[0].artist);

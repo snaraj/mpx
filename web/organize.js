@@ -95,6 +95,41 @@ function checked(reply) {
   return reply;
 }
 
+// The file is data, never an edit request. Tuples avoid ambiguous duplicate
+// keys. References are shown as plain text and never resolved over the network.
+function parseCredits(raw) {
+  const file = JSON.parse(raw);
+  const digest = v => typeof v==='string' && /^[0-9a-f]{64}$/.test(v);
+  const short = v => clean(v,128) && v.trim()===v && v &&
+    !/[\u0080-\u009f\u2028-\u202e\u2066-\u2069\p{Cs}]/u.test(v);
+  if (!Array.isArray(file) || file.length!==3 || file[0]!=='MPXCREDITS1' || !digest(file[1]) ||
+      !Array.isArray(file[2]) || !file[2].length || file[2].length>2000) throw Error();
+  const counts = new Map(), ready = [];
+  for (const entry of file[2]) {
+    if (!Array.isArray(entry) || entry.length!==5) throw Error();
+    const [id,version,release,role,evidence] = entry;
+    if (!short(id) || !/^[0-9a-f]{32}$/.test(id) || !digest(version) || !short(release) || !/^[0-9a-f]{32}$/.test(release) ||
+        !short(role) || !Array.isArray(evidence) || evidence.length>8) throw Error();
+    const key = id+':'+fieldKey(role).replaceAll('_','').replace(/s$/,'');
+    counts.set(key,(counts.get(key)||0)+1);
+    for (const item of evidence) {
+      if (!Array.isArray(item) || item.length!==4 || !item.slice(0,3).every(short) ||
+          !Array.isArray(item[3]) || item[3].length>32 || !item[3].every(short)) throw Error();
+    }
+    if (!['producer','lyricist','composer','songwriter'].includes(role) || evidence.length<2 ||
+        !distinct(evidence.map(e=>e[0])) || !distinct(evidence.map(e=>e[2]))) continue;
+    const values = evidence[0][3];
+    if (!values.length || !distinct(values) || !evidence.some(e=>e[1]==='track') ||
+        !evidence.every(([,scope,,names]) =>
+          (scope==='track' || (scope==='recording' && role==='producer') ||
+           (scope==='linked-work' && role!=='producer')) &&
+          names.length===values.length && names.every((v,i)=>v===values[i]))) continue;
+    ready.push({key,evidence,review:{id,version,release,role,values,catalog_generation:file[1]}});
+  }
+  const proposals = ready.filter(p=>counts.get(p.key)===1);
+  return {proposals,held:file[2].length-proposals.length};
+}
+
 // WebKit may report a null origin for the native player scheme. Keep the
 // source host in the key there too, even if the storage area is shared.
 function defaultScope() {
@@ -384,7 +419,141 @@ export function organize({panel,button,el,call,select,items,scope=defaultScope,c
       query.focus();
     },'org-link');
     const coverage = action('coverage','Coverage',()=>showCoverage(workspace,coverage,dialog));
-    const tools = node('tools',node('search',query),filter,clear,coverage);
+    const credits = action('credits','Review credits',reviewCredits);
+    const tools = node('tools',node('search',query),filter,clear,coverage,credits);
+    function reviewCredits() {
+      if (!alive()) return;
+      invalidate();
+      const stamp = generation;
+      const file = el('input');
+      file.type = 'file';
+      file.accept = '.json,.txt';
+      file.hidden = true;
+      const heading = el('h3','Review credits','org-edit-title');
+      const notice = el('p','Choose a local MPXCREDITS1 file. Check the cited sources before accepting. MPX does not contact them.','org-help');
+      notice.setAttribute('role','status');
+      const body = node('credit');
+      const choose = action('choose-credits','Choose proposals',()=>file.click());
+      const leave = action('leave-credits','Back to filters',()=>{
+        if (leave.disabled || !alive(stamp)) return;
+        refresh();
+        credits.focus();
+      });
+      const active = () => alive(stamp) && editor.contains(body) && !editor.hidden;
+      let proposals = [], index = 0;
+      const busy = value => { choose.disabled = leave.disabled = value; };
+      const show = (...children) => {
+        body.replaceChildren(...children);
+        busy(false);
+        if (dialog) dialog.scrollTop = 0;
+      };
+      function skip() {
+        ++index;
+        void preview();
+      }
+      function blocked(reason) {
+        const next = action('skip-credit','Next',skip);
+        show(text('p',reason,'org-help'),next);
+        next.focus();
+      }
+      const request = async (review,edit) => {
+        const response = checked(await call('organize',{field:review.role,review,...(edit ? {edit} : {})}));
+        if (response.catalog_generation!==review.catalog_generation || response.total!==1 ||
+            response.ids[0]!==review.id || response.versions[0]!==review.version ||
+            (edit && response.changed_count!==1)) throw Error();
+        return response;
+      };
+      async function preview() {
+        if (!active()) return;
+        if (index===proposals.length) {
+          show(text('p','Review complete. No other credits were applied.'));
+          leave.focus();
+          return;
+        }
+        busy(true);
+        body.replaceChildren(text('p','Checking this copy…'));
+        const {review,evidence} = proposals[index];
+        const {id,version,role,release,values,catalog_generation} = review;
+        try {
+          if (rows[0]?.catalog_generation!==catalog_generation) throw Error();
+          const response = await request(review);
+          if (!active()) return;
+          if (response.credit!=='empty') return blocked('Held for review. This field already has a value or override, or this server cannot verify it.');
+          const track = await call('detail',{track:id});
+          if (!active()) return;
+          if (track.id!==id || track.version!==version || track.release!==release || track.source_tags_only) throw Error();
+          const title = text('h4',track.title);
+          const context = text('p',[track.artist,track.album,track.edition,track.year,
+            track.disc_no && 'Disc '+track.disc_no,track.track_no && 'Track '+track.track_no].filter(Boolean).join(' · '),'org-help');
+          const identity = text('small','One MPX copy · '+id+' · version '+version.slice(0,12));
+          const sources = evidence.map(([provider,scope,ref])=>text('p',[provider,scope,ref].join(' · '),'org-help'));
+          const change = text('p',label(role)+' · Empty → '+values.join(' · '));
+          const note = text('p','Only the MPX catalog changes. Files and other copies stay untouched. Undo is available until you move on.','org-help');
+          const decline = action('decline-credit','Decline',skip);
+          const apply = action('accept-credit','Add credit',e=>commit(e,apply,response,'set'),'org-primary');
+          show(text('p',(index+1)+' of '+proposals.length,'org-help'),title,context,identity,change,...sources,note,node('inline',decline,apply));
+          decline.focus();
+          async function commit(event,control,snapshot,mode) {
+            if (!event.isTrusted || control.disabled || !active() || !body.contains(control)) return;
+            busy(true);
+            body.replaceChildren(text('p','Updating this copy…'));
+            try {
+              const applied = await request(review,{field:role,mode,total:1,revision:snapshot.revision,
+                ...(mode==='set' ? {values} : {})});
+              if (applied.credit!==(mode==='set'?'present':'empty')) throw Error();
+              const updated = await onUpdate?.();
+              if (updated && updated===items() && source===key() && stamp===generation && !closed) {
+                rows = updated;
+                indexed = 0;
+                mixedCatalog = false;
+                tracks.clear();
+              }
+              if (!active()) return;
+              const next = action('next-credit','Next',skip);
+              const controls = node('inline',next);
+              if (mode==='set') {
+                const undo = action('undo-credit','Undo',e=>commit(e,undo,applied,'reset'));
+                controls.prepend(undo);
+              }
+              show(title,context,change,text('p',mode==='set'?'Credit added in MPX.':'Credit removed. Original tags restored.'),controls);
+              next.focus();
+            } catch {
+              if (active()) {
+                show(text('p','Could not confirm this change. Reopen the collection to check this copy before retrying.'));
+                leave.focus();
+              }
+            }
+          }
+        } catch {
+          if (active()) blocked('Held for review. The recording, release or catalog could not be verified.');
+        }
+      }
+      file.onchange = async () => {
+        const input = file.files?.[0];
+        file.value = '';
+        if (!input || choose.disabled || !active()) return;
+        busy(true);
+        body.replaceChildren();
+        try {
+          if (!input.size || input.size>2*1024*1024) throw Error();
+          const result = parseCredits(new TextDecoder('utf-8',{fatal:true}).decode(await input.arrayBuffer()));
+          if (!active()) return;
+          proposals = result.proposals;
+          index = 0;
+          notice.textContent = result.held+' held back for conflicting, duplicate or insufficient evidence. Confirm each remaining copy individually.';
+          await preview();
+        } catch {
+          if (!active()) return;
+          notice.textContent = 'Invalid proposal file. Choose a UTF-8 MPXCREDITS1 file up to 2 MiB.';
+          show();
+          choose.focus();
+        }
+      };
+      workspace.hidden = true;
+      editor.hidden = false;
+      editor.replaceChildren(heading,node('inline',leave,choose,file),notice,body);
+      choose.focus();
+    }
     const results = el('section',null,'org-results');
     const total = el('h3','Finding tracks…','org-total');
     total.setAttribute('aria-live','polite');
