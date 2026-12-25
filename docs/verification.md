@@ -55,6 +55,30 @@ Each cell contains median and 95th-percentile milliseconds over 40 queries, retu
 
 A first query materialized every matching row ID. At 100,000 rows on the Mac, its common-query p95 was 24.79 ms. Driving the join from the FTS cursor reduced it to 2.30 ms. Prefix search cost continues to grow. This does not establish capacity for 100 million files.
 
+## Verify native audio and time the FLAC decoder
+
+Run from the trusted repository root with the existing synthetic eight-track fixture. The test build contains these commands. The shipped player has no test decoder dependencies.
+
+```sh
+rustc --edition=2021 -O --test src/main.rs -o .local/audio-tests
+.local/audio-tests --ignored --exact --nocapture audio_tests::verify_audio
+.local/audio-tests --ignored --exact --nocapture audio_tests::benchmark_decode
+```
+
+The Rust verifier replaces the previous Python audio checker. It stages only the named fixture files into a disposable directory, indexes them, reassembles the full streams, checks both binary and legacy ranges, and measures lookups. It compares all six FLAC decodes against FFmpeg and, on macOS, afconvert. Run with trusted reference tools installed in their standard locations. The check runs automatically during the Mac source gate when both the fixture directory and FFmpeg are present.
+
+The benchmark uses the same six fixtures, warms each file, then times 21 complete in-memory decodes per file, including parsing, CRC checks and interleaving. Each measured iteration must produce the same frame count and PCM. Output verification and fixture setup are outside the timed region. Report per-file p50 and p95, along with bit depth and rate. Run the independent correctness test before interpreting timings.
+
+For a separate process comparison, feed identical FLAC bytes through stdin and drain stdout concurrently to the same memory sink. Compare all bytes before accepting a result. For 16-bit input the three commands are
+
+```sh
+mpx decode-flac
+flac -d -s --force-raw-format --endian=little --sign=signed -c -
+ffmpeg -hide_banner -v error -nostdin -threads 1 -filter_threads 1 -f flac -i pipe:0 -map 0:a:0 -f s16le pipe:1
+```
+
+Use `s24le` for 24-bit input. Preserve the original sample rate and channel layout. Rotate the order between trials. Report the warm-up separately, then collect at least 12 timed trials per file and engine. Record process startup to first pipe output, total wall time, user and system CPU, and peak resident memory. These results include process overhead and tool-specific validation. They do not measure the graphical player, DSP, first sound at a DAC or a direct library-to-library comparison.
+
 ## First filter during playback
 
 Run the following from a trusted checkout with the existing eight-track integration fixture, a writable private `.local` directory and stable Rust. Keep this test separate from the metadata-only timing runs.

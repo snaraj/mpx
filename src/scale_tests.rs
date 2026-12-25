@@ -658,7 +658,11 @@ fn cold_facet_with_audio() -> Result<()> {
                 ]))
                 .map_err(io::Error::other)?;
             let end = self.offset + n;
-            assert_eq!(block.bytes, self.bytes[self.offset..end]);
+            assert!(
+                block.bytes == self.bytes[self.offset..end],
+                "audio range mismatch at byte {}",
+                self.offset
+            );
             dest[..n].copy_from_slice(&block.bytes);
             self.offset = end;
             Ok(n)

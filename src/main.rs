@@ -1,4 +1,6 @@
 //! MPX. One local application, no package downloads and no network listeners.
+#[cfg(test)]
+mod audio_tests;
 mod catalog;
 #[cfg(test)]
 mod catalog_tests;
