@@ -10,13 +10,14 @@ pub mod continuous;
 mod desktop;
 mod extra;
 mod flac;
+mod intake_transfer;
 mod json;
 #[cfg(target_os = "macos")]
 mod mac;
 mod organize;
-mod playlists;
 #[cfg(target_os = "macos")]
 mod output;
+mod playlists;
 mod probe;
 mod room;
 mod runtime;
@@ -63,6 +64,7 @@ fn execute() -> Result<()> {
         Some(_) => return Err("invalid"),
     };
     match action {
+        "intake-transfer" => intake_transfer::run(&args[1..]),
         "join-flac" => {
             let paths: Vec<_> = args[1..].iter().map(PathBuf::from).collect();
             let mut out = std::io::BufWriter::with_capacity(65536, std::io::stdout().lock());
@@ -92,6 +94,7 @@ fn execute() -> Result<()> {
         }
         "-h" | "--help" => {
             println!("MPX {VERSION}\n  decode-flac      stdin FLAC to stdout integer PCM\n  join-flac FILE...    matching FLAC files to continuous stdout PCM\n  index MEDIA DIRECTORY [--defer-hash]\n  coverage INDEX_DIR   aggregate catalog counts only\n  serve DIRECTORY\n  open [DIRECTORY]     macOS\n  start | check | health | scan | proxy     Linux container");
+            println!("  intake-transfer SUFFIX LOCK PUBLISHER -- RECEIVER [ARG...]   confirmed copy on stdin");
             #[cfg(target_os = "macos")]
             println!("  output-info     current output formats and rates\n  play-native FILE...     same-format local FLAC on current output");
             Ok(())

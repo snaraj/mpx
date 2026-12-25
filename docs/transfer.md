@@ -140,7 +140,18 @@ Run the isolated local tests with `python3 -B -m unittest -v tests.test_transfer
 
 ## Incremental import
 
-On a trusted Mac, a scheduler can call `tools.watch.cycle(root, state, verify, receiver, publish)` every five minutes. Supply a canonical read-only source directory, a separate private state directory, a function that checks mount identity and restrictions on every call, a fixed argument array for the existing authenticated transfer receiver, and a blocking publication function. Raise on any failure. Never build commands from share contents. Use the same lock as manual imports.
+On a trusted Mac, a scheduler can call `tools.watch.cycle(root, state, verify, receiver, publish)` every five minutes. Supply a canonical read-only source directory, a separate private state directory, a function that checks mount identity and restrictions on every call, a fixed argument array for the existing authenticated transfer receiver, and a blocking publication function. Raise on any failure. Never build commands from share contents.
+
+The scheduler must acquire an exclusive `flock` on the same external regular
+file passed as `LOCK` to desktop imports **before calling `watch.cycle`**.
+Hold that descriptor open through the entire cycle, including verification,
+all transfers, blocking publication and checkpoint updates. Release it when
+the call returns or raises. Defer a busy cycle. All manual import jobs must
+use the same lock. Keep this single-link, operator-owned file in a private
+directory outside the watched tree. Never delete or replace it between jobs.
+The internal `watch.py` lock on the state directory protects its checkpoint
+alone. It cannot exclude the desktop sender. The publisher runs under the
+caller's lock and must never try to acquire it again.
 
 The watcher examines stable tracks and their local artwork, cue sheets and matching lyrics. It skips links and nested mounts, defers recent writes, compares recorded file signatures and transfers new items in bounded batches. It cannot detect a content change that preserves every signature field. The receiver compares bytes before accepting an existing name. A conflicting file stays untouched. A successful publish must refresh the index before the watcher records the batch. Lost acknowledgments cause safe retries. Removals on Windows never delete hosted music.
 
@@ -148,8 +159,71 @@ Retain the private checkpoint and review aggregate conflict and rejection counts
 
 ## Confirmed desktop imports
 
-The installed Mac player can send a reviewed copy through an operator-configured executable. Configure that executable privately and bind its paths to a reviewed revision. It must accept one suffix argument and a seekable, read-only input stream. It must never run a command supplied by the picker, a path from a tag or a fetched script.
+The installed Mac player sends a reviewed copy to the private launcher configured
+in `MPX_NATIVE_IMPORT`. The launcher receives exactly one argument, the suffix,
+and the confirmed bytes on stdin. Its fixed argument vector for a reviewed
+macOS or Linux MPX binary is
 
-The adapter usage is `python3 -IB tools/intake_transfer.py SUFFIX LOCK PUBLISHER -- RECEIVER ARG...`. Only the suffix comes from the application. Supply absolute trusted paths for the import lock shared with the watcher, the synchronous catalog publisher, and the existing private receiver transport. The fixed receiver command must run the normal transfer protocol in the approved staging directory. The publisher must check copied bytes and permissions, install the additions without overwrite and refresh the resident catalog before returning success.
+```text
+mpx intake-transfer SUFFIX LOCK PUBLISHER -- RECEIVER [ARG...]
+```
 
-The adapter creates a private temporary copy, names it using a digest under **MPX Imports**, and transfers only that copy. It retries publication for an identical verified file, refuses conflicts and leaves any partial success unconfirmed until the publisher succeeds. It never takes an arbitrary source or destination from the page. A busy watcher, missing operator access or a failed rescan can block publication. Check the catalog and retry. The mounted application media remains read-only.
+Use absolute trusted paths for the binary, the regular import lock file shared
+with operator jobs, the synchronous local publisher and the private receiver
+transport. Keep those paths and the entire receiver argument list in the
+launcher. Pass each argument literally. Never evaluate shell text or accept a
+command, filename, destination or option from the page, picker or tags.
+The player sets `MPX_IMPORT_PARENT` to its own decimal process ID. Preserve
+this value unchanged and use `exec` to replace the launcher with the MPX
+sender. This keeps the player as the direct parent and preserves the PID
+the player can terminate. Recomputing the marker in the launcher can mask a
+player exit before `exec`. A supplied marker must match the direct parent
+at startup. The sender checks that parent throughout blocked I/O and
+publication. Direct CLI calls may omit the marker to track the process
+that launched the sender.
+
+Both the transport and publisher inherit only the available `HOME` and
+`PATH`. The parent marker stops at the sender. The transport must start
+the existing `tools/transfer.py receive` protocol in the approved staging tree.
+Run the publisher without arguments or stdio. It must verify bytes and
+permissions, install additions without overwrite and refresh the resident
+catalog before exiting successfully. Both jobs must run in the foreground.
+
+Pass the player's rewound regular file directly on stdin. Keep it unchanged
+until the sender exits. The file must contain 1 byte to 1 GiB, with no
+executable bits and at most one link. The player's unlinked scratch file is
+supported. Pipes are refused before contacting the receiver because early EOF
+could make a truncated recording look complete. Executable headers and unlisted
+suffixes are refused. Use the lowercase audio extensions above with a leading
+dot. `.wave` becomes `.wav`.
+
+The sender takes the nonblocking lock before reading stdin and holds it through
+publication. It hashes exactly the original size while copying into a private
+file unlinked before the first write. It checks both descriptors for changes
+in identity, size and timestamps through the receiver exchange. After the pipe
+becomes writable, the sender rechecks the lock immediately before every commit
+write attempt. It offers only `MPX Imports/<sha256><suffix>`. The receiver
+still verifies its own bytes.
+
+The sender allows 300 seconds without pipe progress, 10 seconds for receiver
+exit after the final acknowledgment, and 1,800 seconds for publication, all
+within 2,350 seconds. Filesystem stalls can outlast these checks. An interruption
+before commit lets the receiver discard its stage on EOF. A later failure may
+leave a complete copy. Only a successful receiver exchange and exit for a copy
+or verified skip allow publication. Conflicts never publish. Exit zero confirms
+publication. Otherwise check the catalog and retry the same copy. A verified
+skip runs the publisher again. Application media stays read-only.
+
+### Upgrade an existing launcher
+
+Keep the lock, publisher and receiver arguments. Replace the
+`python3 -IB tools/intake_transfer.py` prefix with the absolute MPX binary
+and `intake-transfer` subcommand. Use `exec` and inherit the player's rewound
+stdin descriptor directly, removing any pipe or intermediate producer.
+Preserve `MPX_IMPORT_PARENT` and check that the watcher wrapper takes the
+external file lock described above. The legacy Python adapter remains
+available for existing jobs. The receiver protocol is unchanged.
+To exercise the sender locally, set `MPX_TEST_BINARY` to the absolute test
+binary path and run
+`python3 -B -m unittest -v tests.test_intake_transfer`. The tests use temporary
+fixtures and a local Python reference receiver.

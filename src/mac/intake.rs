@@ -155,6 +155,8 @@ fn hosted(file: &mut File, suffix: &str) -> Result<()> {
     let mut child = Command::new(program)
         .arg(suffix)
         .env_clear()
+        // Preserve the desktop identity across a delayed launcher exec.
+        .env("MPX_IMPORT_PARENT", std::process::id().to_string())
         .env("HOME", std::env::var_os("HOME").ok_or(IO)?)
         .env(
             "PATH",
@@ -393,6 +395,20 @@ mod tests {
         ] {
             assert!(confirmed(&parse(bad).unwrap()).is_err())
         }
+    }
+
+    #[test]
+    #[ignore = "compile with MPX_NATIVE_IMPORT pointing at the isolated test launcher"]
+    fn hosted_copy_through_fixture_launcher() {
+        // Never invoke an operator's configured import job from a test.
+        let launcher = std::env::temp_dir().join("mpx-fixture-launcher");
+        assert_eq!(
+            option_env!("MPX_NATIVE_IMPORT"),
+            Some(launcher.to_str().unwrap())
+        );
+        let mut file = scratch().unwrap();
+        file.write_all(b"reviewed fixture").unwrap();
+        hosted(&mut file, ".flac").unwrap();
     }
 
     #[test]
