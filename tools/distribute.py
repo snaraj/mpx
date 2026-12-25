@@ -382,6 +382,16 @@ def release_notes(meta, charts, digest, merge, image_source=None):
     if meta["tag"] == "v0.3.0-alpha.5":
         highlights = ("\nTry optional private listening history and on-device insights in Settings. "
                       "History starts off. Organize can display a local collection coverage snapshot.\n")
+    elif meta["tag"] == "v0.3.0-alpha.6":
+        highlights = ("\n## What changed\n\n"
+                      "- **Organize → Review credits** checks proposals for one recording copy. "
+                      "Inspect the sources, decline, add a missing credit or undo it before moving on.\n"
+                      "- **Lyrics** previews device imports and asks before replacing or clearing them. "
+                      "The indexed player and server leave original files untouched.\n"
+                      "- The Rust FLAC decoder processes buffered input in larger chunks. "
+                      "Album thumbnails cancel earlier when the player reloads.\n\n"
+                      "Use the indexed player for credit review and lyric imports. "
+                      "The standalone portable player is unchanged in this preview.\n")
     return f"""# MPX {meta['tag']}
 
 This preview describes the verified release candidate. It does not install an update or

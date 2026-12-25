@@ -1,6 +1,6 @@
 // Run with a single disposable local serve command, as in collection.cjs.
-// All browser traffic is routed to the in-process bridge. The one write
-// target is a unique test field in the fixture's MPX overlay.
+// All browser traffic is routed to the in-process bridge. Writes are
+// confined to an empty fixture credit and a unique MPX overlay field.
 const assert = require('node:assert/strict');
 const {randomUUID} = require('node:crypto');
 const {readFileSync} = require('node:fs');
@@ -19,7 +19,21 @@ const empty = Object.fromEntries(Object.keys(snapshot).map(key=>[key,0]));
 
 async function snapshotChecks() {
   const source = readFileSync(require.resolve('../web/organize.js'),'utf8')+'\nexport {parseCoverage};';
-  const {parseCoverage} = await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
+  const {parseCoverage,parseCredits} = await import('data:text/javascript;base64,'+
+    Buffer.from(source+'\nexport {parseCredits};').toString('base64'));
+  const names = ['Fixture Producer'];
+  const evidence = [['Catalog A','recording','R1',names],['Catalog B','track','T1',names]];
+  const row = ['a'.repeat(32),'1'.repeat(64),'b'.repeat(32),'producer',evidence];
+  const parse = (...entries)=>parseCredits(JSON.stringify(['MPXCREDITS1','2'.repeat(64),entries]));
+  assert.equal(parse(row).proposals.length,1);
+  assert.equal(parse(row,row).held,2);
+  for (const bad of [['Catalog B','work','T1',names],['Catalog A','track','T1',names],
+    ['Catalog B','track','T1',['Different']],['Catalog B','release','T1',names],
+    ['Catalog B','track','R1',names]]) {
+    assert.equal(parse([...row.slice(0,4),[evidence[0],bad]]).held,1);
+  }
+  assert.throws(()=>parse([...row,0]));
+  assert.throws(()=>parse([{},...row.slice(1)]));
   for (const report of [snapshot,legacy,empty]) {
     assert.deepEqual({...parseCoverage(JSON.stringify(report,null,2)+'\n')},report);
   }
@@ -135,6 +149,7 @@ async function run() {
   const base = {op:'organize',field,filters:[],limit:40};
   const values = ['<b>Test</b>','Second'];
   const calls = [], writes = [], errors = [];
+  const credits = [];
   let stale = true, refreshed = false;
   let browser, restore = false, race = true;
   async function read(req=base) {
@@ -160,6 +175,10 @@ async function run() {
         return reply;
       }
       if (req.op !== 'organize') return send(req);
+      if (req.review) {
+        credits.push(req);
+        return send(req);
+      }
       calls.push(req);
       if (req.edit) {
         writes.push(req);
@@ -344,6 +363,49 @@ async function run() {
     assert(await facets.last().isVisible());
     assert.equal(await root.locator('.org-facet .org-options:visible').count(),1);
     assert(await p.locator('#panel').evaluate(d=>d.scrollWidth<=d.clientWidth+1));
+    const {id,version,release} = firstItem;
+    const generation = initial.catalog_generation;
+    const names = ['<b>Example</b>'];
+    const evidence = [['A','recording','A1',names],['B','track','B1',names]];
+    const upload = async (edition=release, stamp=generation) => {
+      const file = ['MPXCREDITS1',stamp,[[id,version,edition,'producer',evidence]]];
+      await root.locator('.org-editor input[type=file]').setInputFiles({
+        name:'credits.txt',mimeType:'text/plain',buffer:Buffer.from(JSON.stringify(file))
+      });
+    };
+    const credit = root.locator('.org-credit');
+    const readCredit = async (track=first)=> (await read({op:'detail',track})).tags?.producer;
+    const otherId = initial.ids[1];
+    const otherValue = await readCredit(otherId);
+    assert.equal(await readCredit(),undefined);
+    await action('credits').press('Enter');
+    await upload('b'.repeat(32));
+    await visible(action('skip-credit'));
+    await action('skip-credit').press('Enter');
+    await upload(release,'a'.repeat(64));
+    await visible(action('skip-credit'));
+    await action('skip-credit').press('Enter');
+    await upload();
+    await visible(action('accept-credit'));
+    assert.equal(await credit.locator('b').count(),0);
+    assert(await p.locator('#panel').evaluate(d=>d.scrollWidth<=d.clientWidth+1));
+    await action('decline-credit').press('Enter');
+    assert(!credits.some(c=>c.edit));
+    assert.equal(await readCredit(),undefined);
+    await upload();
+    await action('accept-credit').press('Enter');
+    await visible(action('undo-credit'));
+    assert.deepEqual(await readCredit(),names);
+    assert.deepEqual(await readCredit(otherId),otherValue);
+    const committed = credits.find(c=>c.edit);
+    assert.equal((await send(committed)).ok,false);
+    await action('undo-credit').press('Enter');
+    await visible(credit.getByText('Credit removed.',{exact:false}));
+    assert.equal(await readCredit(),undefined);
+    assert.deepEqual(await readCredit(otherId),otherValue);
+    assert.equal((await send(committed)).ok,false);
+    await action('leave-credits').press('Enter');
+    await total(initial.total);
     await review();
     // The current library can disappear while the preview is open.
     await p.locator('#saved').evaluate(b=>b.setAttribute('aria-pressed','true'));

@@ -133,6 +133,16 @@ class DistributionTests(unittest.TestCase):
                 pkg["verify_app"](app, dict(meta, platform="x86_64"))
             codesign.assert_called_once_with(["codesign", "--verify", "--strict", app], check=True)
 
+    def test_alpha_six_describes_indexed_features_and_portable_scope(self):
+        meta, charts = pkg["assets"](pkg["ROOT"], HEAD, "6")
+        meta["platform"] = "arm64"
+        text = pkg["release_notes"](meta, charts, "d" * 64, MERGE, BASE)
+        for term in ("Review credits", "Lyrics", "Rust FLAC", "portable player is unchanged",
+                     "Illustrated guide", "Linux ARM64", "Mac player"):
+            self.assertIn(term, text)
+        self.assertNotIn("Review credits", pkg["release_notes"](
+            dict(meta, tag="v0.3.0-nightly.6"), charts, "d" * 64, MERGE))
+
     def test_notes_require_both_merge_and_verification(self):
         for args in (["--notes", "notes.md"], ["--merge", MERGE],
                      ["--extras", "extras", "--verify", "candidate", "--expected", "d" * 64],

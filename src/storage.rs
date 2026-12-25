@@ -132,6 +132,13 @@ pub fn nonce() -> Result<String> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 pub fn publish(dest: &Path, fill: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    publish_checked(dest, fill, || Ok(()))
+}
+pub(crate) fn publish_checked(
+    dest: &Path,
+    fill: impl FnOnce(&mut File) -> Result<()>,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let (parent, name) = parent_fd(dest)?;
     let tmp = CString::new(format!(".mpx-{}", nonce()?)).map_err(|_| IO)?;
     #[cfg(target_os = "macos")]
@@ -149,6 +156,7 @@ pub fn publish(dest: &Path, fill: impl FnOnce(&mut File) -> Result<()>) -> Resul
     let r = (|| {
         fill(&mut f)?;
         f.sync_all().map_err(|_| IO)?;
+        check()?;
         if unsafe { renameat(d, tmp.as_ptr(), d, name.as_ptr()) } != 0 {
             return Err(IO);
         }

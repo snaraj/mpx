@@ -331,6 +331,56 @@ impl<const N: usize> First<N> {
     }
 }
 
+pub(crate) fn same_credit(key: &str, role: &str) -> bool {
+    credit(role).is_some_and(|expected| {
+        credit(&credit_key(key)) == Some(expected) || credit(&tag_key(key)) == Some(expected)
+    })
+}
+
+// Match the display spelling in explore.js even for keys that the editor
+// cannot normalize, e.g. Pro:ducer. Keep lyrics language handling separate.
+fn credit_key(key: &str) -> String {
+    key.chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '_' | '.' | ':' | '-' | '\u{feff}'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+pub(crate) fn labeled_credit<'a>(
+    key: &str,
+    role: &str,
+    mut values: impl Iterator<Item = &'a str>,
+) -> bool {
+    credit_key(key) == "credits"
+        && values.any(|s| {
+            let trim = |c: char| c.is_whitespace() || c == '\u{feff}';
+            let s = s.trim_matches(trim);
+            let Some((label, name)) = s.split_once(['—', '–', ':', '-']) else {
+                return false;
+            };
+            !name.trim_matches(trim).is_empty()
+                && label.trim_matches(trim).eq_ignore_ascii_case(role)
+        })
+}
+
+pub(crate) fn source_credit(tags: &Value, role: &str) -> Result<bool> {
+    let Value::Object(fields) = tags else {
+        return Err("invalid");
+    };
+    Ok(fields.iter().any(|(key, values)| {
+        same_credit(key, role)
+            || labeled_credit(
+                key,
+                role,
+                values
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            )
+    }))
+}
+
 fn credit(key: &str) -> Option<&'static str> {
     Some(match key {
         "songwriter" | "songwriters" => "Songwriter",

@@ -14,6 +14,18 @@ async function routeIsolation(){
     const asset='/art/'+'a'.repeat(64);
     for(const to of [origin,folderOrigin]){
       const other=to===origin?folderOrigin:origin;
+      const blob='blob:'+to+'/12345678-abcd-4321-8765-000000000001';
+      for(const [url,from,type,allow] of [
+        [blob,to,'image',true],[blob,to,'xhr',true],[blob,to,'media',true],
+        [blob,to,'script',false],[blob,other,'image',false],[blob+'?v',to,'image',false],
+        [blob+'/',to,'image',false],['blob:'+to+'/not-an-object',to,'image',false]
+      ]){
+        let continued=false;
+        await dispatch({request:()=>({url:()=>url,method:()=>'GET',resourceType:()=>type,
+          isNavigationRequest:()=>false,frame:()=>({url:()=>from,parentFrame:()=>null})}),
+          continue:()=>{continued=true;},abort:()=>{}});
+        assert.equal(continued,allow&&(dual||to===origin));
+      }
       for(const [name,method,from,header,nav=false] of [
         ['/api','POST',to,undefined],['/api','POST',to,other],['/api','POST','',to],
         ['/api','POST',other,to],['/api','GET',to,to],['/api','POST',to,to,true],
@@ -263,7 +275,8 @@ async function run(){
     await p.locator('#panel input[type=file]').setInputFiles({
       name:'notes.txt',mimeType:'text/plain',buffer:Buffer.from('Personal transcript marker')
     });
-    await p.getByText('Personal transcript marker',{exact:true}).waitFor();
+    await click('#lyrics-confirm');
+    await p.locator('.lyrics-content').getByText('Personal transcript marker',{exact:true}).waitFor();
     await close();await click('#lyrics');
     await p.getByText('Personal transcript marker',{exact:true}).waitFor();
     await close();

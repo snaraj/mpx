@@ -132,7 +132,7 @@ function lyricKey(t) {
 }
 
 // Resolve writes only on commit so a failed replacement cannot mask the old copy.
-async function imported(scope, value) {
+async function imported(scope, value, expected) {
   const db = await new Promise((resolve, reject) => {
     const req = indexedDB.open('mpx-lyrics', 1);
     req.onupgradeneeded = () => req.result.createObjectStore('imports');
@@ -147,8 +147,18 @@ async function imported(scope, value) {
         const custom = store.get(scope), legacy = store.get(scope[0]);
         tx.oncomplete = () => resolve({custom:custom.result, legacy:legacy.result});
       } else {
-        if (value === null) store.delete(scope);
-        else store.put(value, scope);
+        // Compare and write inside a single transaction. A different window
+        // may have replaced or cleared the text while this preview was open.
+        const current = store.get(scope);
+        current.onsuccess = () => {
+          if (current.result !== expected) {
+            reject(Error('changed'));
+            tx.abort();
+            return;
+          }
+          if (value === null) store.delete(scope);
+          else store.put(value, scope);
+        };
         tx.oncomplete = () => resolve();
       }
       tx.onabort = () => reject(tx.error);
@@ -398,12 +408,14 @@ export function explore({panel, el, button, call, audio, select, items, current,
     clear.hidden = true;
     const recovery = el('div', null, 'lyrics-tools');
     recovery.hidden = true;
+    const review = el('section', null, 'lyrics-review');
+    review.hidden = true;
     const copy = action('Copy earlier import to this version', 'explore-chip', () => change(legacy));
     copy.id = 'lyrics-recover';
     recovery.append(el('span', 'An earlier import has no recording version. Copy it only if it matches.'), copy);
     toolbar.append(source, add, clear, file);
     root.append(el('h3', t.title, 'explore-title'), el('div', join([t.artist, t.album]), 'explore-subtitle'),
-      toolbar, status, recovery, content,
+      toolbar, status, recovery, review, content,
       el('small', 'Imports stay on this device for this version. Original files are unchanged.', 'lyrics-note'));
     let mode, original, legacy;
     signal.addEventListener('abort', () => mode?.abort(), {once:true});
@@ -445,6 +457,12 @@ export function explore({panel, el, button, call, audio, select, items, current,
       if (!scope || add.disabled) return;
       add.disabled = clear.disabled = copy.disabled = true;
       status.textContent = '';
+      const previous = custom;
+      const finish = () => {
+        review.replaceChildren();
+        review.hidden = true;
+        add.disabled = clear.disabled = copy.disabled = false;
+      };
       try {
         let text = input;
         if (input instanceof File) {
@@ -460,10 +478,45 @@ export function explore({panel, el, button, call, audio, select, items, current,
           }
         }
         if (!alive()) return;
-        await imported(scope, text);
-        if (alive()) await display(text);
+        const removing = text === null;
+        const label = removing ? 'Remove the import and show the original lyrics if available?' :
+          (previous ? 'Replace this device’s import' : 'Add lyrics to this device') +
+          (input instanceof File ? ' from '+input.name+'?' : ' from the earlier, unversioned import?');
+        const cancel = action('Cancel','explore-chip',()=>{
+          if (!cancel.disabled) { finish(); add.focus(); }
+        });
+        cancel.id = 'lyrics-cancel';
+        const confirm = action(removing ? 'Remove import' : 'Save lyrics','explore-chip',async event=>{
+          if (!event.isTrusted || confirm.disabled || !alive() || !review.contains(confirm)) return;
+          confirm.disabled = cancel.disabled = true;
+          try {
+            await imported(scope,text,previous);
+            custom = text ?? undefined;
+            if (alive()) await display(custom);
+          } catch (error) {
+            if (!alive()) return;
+            status.textContent = error?.message==='changed' ?
+              'Another window changed these lyrics. Reopen Lyrics to see the latest import.' :
+              'Could not update lyrics in device storage.';
+          } finally {
+            finish();
+            if (alive()) add.focus();
+          }
+        });
+        confirm.id = 'lyrics-confirm';
+        review.append(el('p',label),el('small','Only this version · '+scope[2].slice(0,12)+' · Original files stay unchanged.'));
+        if (!removing) {
+          const preview = el('div',text,'lyrics-plain');
+          preview.dir = 'auto';
+          preview.tabIndex = 0;
+          preview.setAttribute('aria-label','Proposed lyrics');
+          review.append(preview);
+        }
+        review.append(cancel,confirm);
+        review.hidden = false;
+        cancel.focus();
       } catch { status.textContent = 'Could not update lyrics in device storage.'; }
-      finally { add.disabled = clear.disabled = copy.disabled = false; }
+      finally { if (review.hidden) finish(); }
     }
     file.onchange = () => {
       const input = file.files?.[0];

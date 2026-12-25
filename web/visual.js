@@ -178,12 +178,17 @@ let artworkRequests=new AbortController();
 export function suspendSleeves(){
   artworkRequests.abort();
 }
+// WebKit can tear down network access before pagehide on an ordinary
+// reload. Cancel the old document's reads before navigation starts.
+window.addEventListener('beforeunload',suspendSleeves);
 window.addEventListener('pagehide',suspendSleeves);
-window.addEventListener('pageshow',()=>{
+function resumeSleeves(){
   if(!artworkRequests.signal.aborted)return;
   artworkRequests=new AbortController();
   pump();
-});
+}
+window.addEventListener('pageshow',resumeSleeves);
+window.addEventListener('focus',resumeSleeves);
 async function load(key,stamp,local,signal){
   const hit=await read('pictures',key).catch(()=>null);
   if(signal.aborted)return false;

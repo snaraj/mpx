@@ -1390,6 +1390,157 @@ fn edit_copy(db: &Engine, field: &str, mode: &str, values: &[&str]) -> V {
     db.request(&request).unwrap()
 }
 
+fn credit_request(db: &Engine, role: &str) -> V {
+    let page = search(db, "");
+    let row = &items(&page)[0];
+    object([
+        ("op", "organize".into()),
+        ("field", role.into()),
+        (
+            "review",
+            object([
+                ("id", row.get("id").unwrap().clone()),
+                ("version", row.get("version").unwrap().clone()),
+                ("release", row.get("release").unwrap().clone()),
+                (
+                    "catalog_generation",
+                    row.get("catalog_generation").unwrap().clone(),
+                ),
+                ("role", role.into()),
+                ("values", V::Array(vec!["Proposed".into()])),
+            ]),
+        ),
+    ])
+}
+
+fn credit_edit(req: &V, preview: &V, undo: bool) -> V {
+    let V::Object(mut out) = req.clone() else {
+        unreachable!()
+    };
+    let mut edit = object([
+        ("field", req.get("field").unwrap().clone()),
+        ("mode", if undo { "reset" } else { "set" }.into()),
+        ("revision", preview.get("revision").unwrap().clone()),
+        ("total", 1usize.into()),
+    ]);
+    if !undo {
+        if let V::Object(ref mut fields) = edit {
+            fields.insert("values".into(), V::Array(vec!["Proposed".into()]));
+        }
+    }
+    out.insert("edit".into(), edit);
+    V::Object(out)
+}
+
+#[test]
+fn credit_publication_rechecks_the_recording_after_sync_on_set_and_undo() {
+    for undo in [false, true] {
+        let f = Fixture::new();
+        f.put(
+            "first.flac",
+            &flac(&["TITLE=Original", "TEST_GROUP=chosen"], false),
+        );
+        let db = f.index(true, 1);
+        // Preserve a nonempty prior overlay on both failure paths.
+        edit_copy(&db, "genre", "set", &["Prior"]);
+        let req = credit_request(&db, "producer");
+        let preview = db.request(&req).unwrap();
+        let set = credit_edit(&req, &preview, false);
+        let edit = if undo {
+            credit_edit(&req, &db.request(&set).unwrap(), true)
+        } else {
+            set
+        };
+        let path = f.state.join("organize.mpx");
+        let prior = fs::read(&path).unwrap();
+        let entries = || {
+            fs::read_dir(&f.state)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let original = entries();
+        let changed = flac(&["TITLE=Replacement", "PRODUCER=New"], false);
+        let swap = f.root.join("swap");
+        fs::write(&swap, &changed).unwrap();
+        let status = db.request_before_publish(&edit, || {
+            assert_eq!(fs::read(&path).unwrap(), prior);
+            fs::rename(&swap, f.media.join("first.flac")).unwrap();
+        });
+        assert!(!swap.exists());
+        assert_eq!(status, Err(storage::CHANGED));
+        assert_eq!(fs::read(&path).unwrap(), prior);
+        assert_eq!(entries(), original);
+        assert_eq!(db.request(&edit), Err(storage::CHANGED));
+        let reopened = f.index(true, 1);
+        let fresh = credit_request(&reopened, "producer");
+        assert_ne!(fresh, req);
+        assert_eq!(reopened.request(&edit), Err(storage::CHANGED));
+        assert_eq!(
+            reopened.request(&fresh).unwrap().get("credit"),
+            Some(&"occupied".into())
+        );
+        if !undo {
+            let detail = track(
+                &reopened,
+                "detail",
+                fresh
+                    .get("review")
+                    .unwrap()
+                    .get("id")
+                    .unwrap()
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                detail.get("tags").unwrap().get("producer"),
+                Some(&V::Array(vec!["New".into()]))
+            );
+        }
+        assert_eq!(fs::read(&path).unwrap(), prior);
+    }
+}
+
+#[test]
+fn credit_review_respects_raw_keys_and_labeled_source_and_overlay_roles() {
+    for (tag, overlay, role, occupied) in [
+        ("PRO:DUCER=Source", None, "producer", true),
+        ("CREDITS=Producer — Other", None, "producer", true),
+        ("CREDITS=Composer: Other", None, "composer", true),
+        ("LYRI.CISTS=Other", None, "lyricist", true),
+        ("CREDITS=Songwriter — Other", None, "songwriter", true),
+        ("CREDITS=Producer — Other", None, "composer", false),
+        ("TITLE=Test", Some("Composer: Other"), "composer", true),
+        ("TITLE=Test", Some("Producer — Other"), "producer", true),
+        ("TITLE=Test", Some("Producer — Other"), "lyricist", false),
+    ] {
+        let f = Fixture::new();
+        f.put("one.flac", &flac(&["TEST_GROUP=chosen", tag], false));
+        let db = f.index(true, 1);
+        if let Some(value) = overlay {
+            edit_copy(&db, "credits", "set", &[value]);
+        }
+        let query = credit_request(&db, role);
+        let preview = db.request(&query).unwrap();
+        let flag = if occupied { "occupied" } else { "empty" };
+        assert_eq!(
+            preview.get("credit").and_then(V::as_str),
+            Some(flag),
+            "{tag}"
+        );
+        let path = f.state.join("organize.mpx");
+        let old = fs::read(&path).ok();
+        let result = db.request(&credit_edit(&query, &preview, false));
+        if occupied {
+            assert_eq!(result, Err(storage::CHANGED));
+            assert_eq!(fs::read(&path).ok(), old);
+        } else {
+            assert_eq!(result.unwrap().get("credit"), Some(&"present".into()));
+        }
+    }
+}
+
 fn artist_info(db: &Engine, name: &str) -> V {
     db.request(&object([("op", "artist".into()), ("name", name.into())]))
         .unwrap()

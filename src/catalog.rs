@@ -807,7 +807,8 @@ impl Index {
     fn organizer(&self) -> Result<&crate::organize::Organizer> {
         self.facets
             .get_or_init(|| {
-                let mut facets = crate::organize::Organizer::for_snapshot(&self.generation);
+                let mut facets =
+                    crate::organize::Organizer::for_snapshot(&self.generation, &self.stamp);
                 // Reuse a single bounded read-ahead buffer for adjacent frames.
                 // Out-of-order seq values are legal. Never use the physical
                 // order instead of catalog order or share a seek cursor.
@@ -1789,6 +1790,14 @@ impl Engine {
     }
 
     pub fn request(&self, req: &V) -> Result<V> {
+        self.request_before_publish(req, || {})
+    }
+
+    pub(crate) fn request_before_publish(
+        &self,
+        req: &V,
+        before_publish: impl FnOnce(),
+    ) -> Result<V> {
         let op = string(req, "op")?;
         let index = self.active(matches!(op, "control" | "state" | "read"))?;
         let row = || index.entry(string(req, "track")?);
@@ -1800,6 +1809,29 @@ impl Engine {
             "previews" => index.previews(&self.dir, req),
             "search" => index.search(&self.dir, req),
             "organize" => {
+                let reviewed = if let Some(review) = req.get("review") {
+                    let r = index.entry(string(review, "id")?)?;
+                    if string(review, "catalog_generation")? != index.generation
+                        || string(review, "release")? != r.release.as_ref()
+                        || string(review, "version")?
+                            != sha256(format!("{}{}", r.id, r.sig).as_bytes())
+                    {
+                        return Err(CHANGED);
+                    }
+                    // A rescan may not yet have noticed a replaced recording.
+                    index
+                        .media()?
+                        .snapshot(r.rel.as_ref(), &r.sig, |_| Ok(()))?;
+                    Some((
+                        r,
+                        extra::source_credit(
+                            index.raw(r)?.get("tags").ok_or(IO)?,
+                            string(review, "role")?,
+                        )?,
+                    ))
+                } else {
+                    None
+                };
                 let organizer = index.organizer()?;
                 if signature(
                     &self
@@ -1811,7 +1843,21 @@ impl Engine {
                 {
                     return Err(CHANGED);
                 }
-                let mut reply = organizer.request(&self.dir, req)?;
+                let mut reply = organizer.checked_request(
+                    &self.dir,
+                    req,
+                    reviewed.is_some_and(|(_, occupied)| occupied),
+                    || {
+                        before_publish();
+                        if let Some((r, _)) = reviewed {
+                            // Reopen through the pinned root at the actual commit point.
+                            index
+                                .media()?
+                                .snapshot(r.rel.as_ref(), &r.sig, |_| Ok(()))?;
+                        }
+                        Ok(())
+                    },
+                )?;
                 // The same path can refer to new bytes in another window.
                 // Pair every returned ID with its version from THIS snapshot.
                 let versions = reply
