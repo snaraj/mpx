@@ -78,8 +78,8 @@ function tap(line){
 export function listening(audio){
   const entry=document.getElementById('settings');
   const storage=profiles(),data=storage.read(),current=()=>data[data.slot];
-  let active,legacy,starting,unavailable=false,storageWarning=false;
-  let tab='Equalizer',fine=false,undo=[],redo=[],writeTimer,preview,frame=0,meter,hold=0;
+  let active,legacy,unavailable=false,storageWarning=false;
+  let tab='Equalizer',fine=false,undo=[],redo=[],writeTimer,preview,reviewedRate,frame=0,meter,hold=0;
   let lastTime=0,chartReading,refresh=()=>{};
   const sheet=identified(node('dialog'),'soundSheet');
   sheet.setAttribute('aria-labelledby','soundHeading');
@@ -135,6 +135,7 @@ export function listening(audio){
       source.disconnect();
       line.r?.close();
       line.r=null;
+      line.connected=false;
     };
     line.reset=()=>{
       line.disconnect();
@@ -146,6 +147,7 @@ export function listening(audio){
         line.r?.close();line.r=null;
         source.connect(target);fail();
       }
+      line.connected=true;
     };
     line.reset();
     return line;
@@ -162,13 +164,13 @@ export function listening(audio){
   // Browser media elements may be captured only once. A custom-scheme
   // AVFoundation track stays on its existing output to avoid a silent source.
   let mediaUntil=Infinity;
-  function gate(){
+  function gate(primed=false){
     if(!legacy)return;
     const {target,ctx}=legacy,now=ctx.currentTime;
     const left=mediaUntil-performance.now()/1000;
     const level=target.gain;
     level.cancelScheduledValues(now);
-    level.setValueAtTime(!audio.paused&&!audio.muted&&left>0?1:0,now);
+    level.setValueAtTime((primed===true||!audio.paused)&&!audio.muted&&audio.volume!==0&&left>0?1:0,now);
     if(left>0&&Number.isFinite(left))level.setValueAtTime(0,now+left);
   }
   function lease(seconds){
@@ -176,7 +178,6 @@ export function listening(audio){
     gate();
   }
   function silence(){
-    if(starting){const ctx=starting;starting=null;ctx.close().catch(()=>{});}
     if(legacy){
       const {ctx,target}=legacy;
       target.gain.cancelScheduledValues(ctx.currentTime);
@@ -188,35 +189,29 @@ export function listening(audio){
   function media(){
     if(location.protocol==='mpx:'||(!current().enabled&&!legacy))return;
     if(typeof AudioContext!=='function'){unavailable=true;refreshPath();return;}
-    if(legacy){
-      legacy.ctx.resume().catch(()=>{unavailable=true;refreshPath();});
-      return;
-    }
-    if(starting)return;
+    // Capture and connect before play(), even if resume() is still pending.
+    // Never let completion of an old resume re-arm an interrupted source.
     let ctx;
-    const src=audio.src;
     try{
-      ctx=new AudioContext();
-      starting=ctx;
-      const target=ctx.createGain();
-      target.gain.value=0;
-      target.connect(ctx.destination);
-      ctx.resume().then(()=>{
-        if(starting!==ctx||ctx.state!=='running'||!current().enabled||active||
-           audio.src!==src||audio.paused||audio.ended||performance.now()/1000>=mediaUntil)throw Error();
+      if(!legacy){
+        ctx=new AudioContext();
+        const target=ctx.createGain();
+        target.gain.value=0;
+        target.connect(ctx.destination);
         legacy=create(ctx,target,ctx.createMediaElementSource(audio));
-        starting=null;
-        unavailable=false;
-        gate();watch();
-      }).catch(()=>{
-        if(starting===ctx){starting=null;unavailable=true;}
-        if(legacy?.ctx!==ctx)ctx.close().catch(()=>{});
-        refreshPath();
-      });
-    }catch{unavailable=true;starting=null;ctx?.close().catch(()=>{});refreshPath();}
+      }else if(!legacy.connected)legacy.reset();
+      unavailable=false;
+      gate(true);
+      legacy.ctx.resume().catch(()=>{unavailable=true;refreshPath();});
+    }catch{
+      unavailable=true;
+      if(ctx&&legacy?.ctx!==ctx)ctx.close().catch(()=>{});
+      refreshPath();
+    }
   }
   audio.addEventListener('playing',()=>{
-    if(legacy&&!legacy.r)legacy.reset();
+    if(audio.paused||audio.ended)return;
+    if(legacy&&!legacy.connected)legacy.reset();
     gate();watch();
   });
   for(const name of ['pause','ended','emptied'])audio.addEventListener(name,()=>{
@@ -438,6 +433,11 @@ export function listening(audio){
     field.setAttribute('aria-label','Preset text');field.maxLength=65537;field.spellcheck=false;
     const summary=node('p',null,'snd-hint');
     const confirm=button('Apply to '+data.slot,()=>{
+      if(preview&&reviewedRate!==rate()){
+        cancel();
+        summary.textContent='Playback sample rate changed. Review the import again.';
+        return;
+      }
       if(preview)replace(preview);
     });
     const cancel=()=>{preview=null;confirm.disabled=true;summary.textContent='';};
@@ -447,7 +447,8 @@ export function listening(audio){
       try{
         preview=storage.decode(field.value);
         const p=preview;
-        const check=response(p,rate(),[]);
+        reviewedRate=rate();
+        const check=response(p,reviewedRate,[]);
         summary.textContent=(p.enabled?'On':'Bypassed')+' · '+signed(p.preamp)+' dB preamp · '+p.bands.filter(Boolean).length+
           ' adjusted bands · '+p.filters.length+' filters · '+p.mode+' · '+p.width+'% width · '+p.crossfeed+'% crossfeed'+
           (p.dynamics?' · Compressor':'')+(p.guard?' · Soft clip':'')+(p.echo?' · Echo':'')+(p.chorus?' · Chorus':'')+
@@ -575,5 +576,5 @@ export function listening(audio){
     entry.focus({preventScroll:true});
   };
   addEventListener('resize',()=>{if(sheet.open)paint();});
-  return {route,media,lease,pause};
+  return {route,media,lease,pause,volume:gate};
 }

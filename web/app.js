@@ -1417,11 +1417,12 @@ $('repeat').onclick=()=>{
 function setVolume(value){
   audio.volume=Math.min(1,Math.max(0,value));
   audio.muted=false;
+  sound.volume();
 }
 $('volume').oninput=()=>setVolume(Number($('volume').value)/100);
 $('mute').onclick=()=>{
   if(!audio.volume)setVolume(0.5);
-  else audio.muted=!audio.muted;
+  else {audio.muted=!audio.muted;sound.volume();}
 };
 audio.onvolumechange=()=>{
   outputSettings();

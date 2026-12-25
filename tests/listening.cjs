@@ -240,8 +240,8 @@ async function processedJoin(browser){
 }
 
 // Instrument the element boundary independently of real decoders. The
-// processor is deliberately unavailable so the dry failure path is exercised.
-async function mediaContinuity(browser){
+// same harness exercises a saved correction and a deliberately failed rack.
+async function mediaContinuity(browser,failure){
   const bridge=fixtureBridge(fixtures());
   const ctx=await browser.newContext({serviceWorkers:'block'});
   try{
@@ -249,19 +249,19 @@ async function mediaContinuity(browser){
     const page=await ctx.newPage();
     await page.goto(origin);
     await page.waitForSelector('#tracks .track');
-    const result=await page.evaluate(async()=>{
+    const result=await page.evaluate(async failure=>{
       const {listening}=await import('/sound.js');
       const {flat}=await import('/profiles.js');
       const before=flat();
-      const p={...before,enabled:true,crossfeed:30};
+      const p={...before,enabled:true,preamp:-24,crossfeed:failure?30:0};
       localStorage.setItem('mpx.sound.v1',JSON.stringify({slot:'A',A:p,B:before,presets:[]}));
       const created=[],pending=[];
       const element=Object.assign(new EventTarget(),{src:'blob:private',muted:false,
-        paused:false,ended:false,pause(){this.paused=true;}});
+        paused:true,volume:1,ended:false,pause(){this.paused=true;}});
       class FakeContext{
         constructor(){
           created.push(this);
-          this.sampleRate=48000;
+          this.sampleRate=32000;
           this.state='running';
           this.currentTime=1;
           this.captured=0;
@@ -270,7 +270,7 @@ async function mediaContinuity(browser){
         createGain(){
           const gain={events:[],cancelScheduledValues(){this.events=[];},
             setValueAtTime(level,at){this.events.push({level,at});}};
-          const node={gain,connect(){},disconnect(){}};
+          const node={gain,connect(to){this.to=to;},disconnect(){this.to=null;}};
           this.target??=node;
           return node;
         }
@@ -284,30 +284,49 @@ async function mediaContinuity(browser){
       window.AudioContext=FakeContext;
       const sound=listening(element);
       const flush=async()=>{pending.shift()();await Promise.resolve();await Promise.resolve();};
+      document.getElementById('settings').click();
+      const sheet=document.getElementById('soundSheet');
+      const click=text=>[...sheet.querySelectorAll('button')].find(b=>b.textContent===text).click();
+      click('Presets');
+      sheet.querySelector('textarea').value='Preamp: -8 dB';
+      click('Review import');
       sound.media();
+      const line=created[0];
+      const routed=()=>failure?line.source.to===line.target:
+        Math.abs(line.source.to.to.gain.value-10**(-24/20))<1e-6;
+      const early=routed();
+      element.paused=false;
+      click('Apply to A');
+      const stale=sheet.textContent.includes('Review the import again.');
+      sheet.close();
       sound.pause();
       await flush();
+      const cancelled=!line.source.to&&line.target.gain.events[0].level===0;
       element.paused=false;
       sound.lease(6);
       sound.media();
       await flush();
-      const line=created.at(-1);
-      const direct=()=>line.source.to===line.target;
       const events=()=>line.target.gain.events;
-      const dry=direct(),cutoff=events().at(-1);
+      const live=routed(),cutoff=events().at(-1);
+      element.volume=0;
+      sound.volume();
+      const quiet=events()[0]?.level===0;
+      element.volume=1;
+      element.dispatchEvent(new Event('volumechange'));
+      const restored=events()[0]?.level===1;
       sound.pause();
       const silent=!line.source.to&&events()[0]?.level===0;
       element.paused=false;
       sound.media();
       await flush();
       element.dispatchEvent(new Event('playing'));
-      const resumed=direct()&&events()[0]?.level===1;
+      const resumed=routed()&&events()[0]?.level===1;
       sound.lease(0);
-      return [created[0].captured,line.captured,dry,cutoff.level===0&&cutoff.at>1&&cutoff.at<=7,
-        silent,resumed,events()[0]?.level===0];
-    });
-    assert.deepEqual(result,[0,1,true,true,true,true,true]);
+      return {once:created.length===1&&line.captured===1,early,stale,cancelled,live,quiet,restored,
+        cutoff:cutoff.level===0&&cutoff.at>1&&cutoff.at<=7,silent,resumed,expired:events()[0]?.level===0};
+    },failure);
+    for(const [phase,ok] of Object.entries(result))assert.ok(ok,'Media '+phase+' (failure='+failure+')');
   }finally{await ctx.close();}
 }
 
-module.exports={run:async browser=>{await run(browser);await processedJoin(browser);await mediaContinuity(browser);}};
+module.exports={run:async browser=>{await run(browser);await processedJoin(browser);await mediaContinuity(browser,false);await mediaContinuity(browser,true);}};
