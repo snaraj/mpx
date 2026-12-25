@@ -6,6 +6,12 @@ Measure startup, first facet construction, repeated filters and rescans separate
 
 For an authorized FLAC compare `mpx decode-flac` on standard input with independent raw signed little-endian integer PCM at matching sample rate, bit depth and channel count. Check both exit statuses before comparing length and every byte. Separately compare streamed byte ranges with the source and check actual playback progress and seeking in each player. An integer PCM match ends at decoder output. It does not certify OS mixing or DAC output.
 
+## Buffered FLAC regression checks
+
+Use the same source PCM for every build and compare every resulting byte. Include stereo 16-bit and 24-bit material at 44.1, 48, 88.2, 96, 176.4 and 192 kHz. Include a short final block. Run the Rust FLAC tests in both debug and optimized builds. They exercise partial words, frame limits, padding, long residuals, short reads, invalid footers and alignment across successive frames.
+
+Measure first PCM from a fresh process separately from sustained decoding. Alternate old and new builds, prewarm the inputs, and compare medians, p95, CPU time and peak resident memory. Repeat with the reader limited to 1–4 bytes per call. The fast path only reads words already available in the buffer. Repeated tiny refills may cost more than the byte-at-a-time path. Keep this case separate from file and buffered stream results. Do not extrapolate command timings to a browser or an output device.
+
 ## Historical reference player results
 
 Measured 23 December 2026 with generated music. The source library on the Windows computer was unavailable during these runs. No personal recordings, playlists or images were used.

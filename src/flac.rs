@@ -128,18 +128,46 @@ const CRC16: [u16; 256] = {
     table
 };
 
-fn crc16(crc: u16, byte: u8) -> u16 {
+const fn crc16(crc: u16, byte: u8) -> u16 {
     (crc << 8) ^ CRC16[((crc >> 8) as u8 ^ byte) as usize]
 }
 
-// The bit reservoir fetches only bytes needed by the current field. At the
-// footer there are at most seven padding bits and no checksum bytes buffered.
+// Each extra table advances a byte's CRC by one more zero byte. Combining
+// four independent contributions shortens the serial CRC dependency.
+const fn advance_crc16(mut table: [u16; 256]) -> [u16; 256] {
+    let mut i = 0;
+    while i < 256 {
+        table[i] = crc16(table[i], 0);
+        i += 1;
+    }
+    table
+}
+
+fn crc16_bytes(mut crc: u16, bytes: &[u8]) -> u16 {
+    const PLUS_1: [u16; 256] = advance_crc16(CRC16);
+    const PLUS_2: [u16; 256] = advance_crc16(PLUS_1);
+    const PLUS_3: [u16; 256] = advance_crc16(PLUS_2);
+
+    let mut words = bytes.chunks_exact(4);
+    for word in words.by_ref() {
+        let [hi, lo] = crc.to_be_bytes();
+        crc = PLUS_3[(hi ^ word[0]) as usize]
+            ^ PLUS_2[(lo ^ word[1]) as usize]
+            ^ PLUS_1[word[2] as usize]
+            ^ CRC16[word[3] as usize];
+    }
+    words.remainder().iter().copied().fold(crc, crc16)
+}
+
+// The first `pending` bytes of the reader's buffer have entered the bit
+// reservoir but have not yet been consumed or included in len and crc.
 struct Frame<'a, R> {
-    input: &'a mut R,
+    input: &'a mut BufReader<R>,
     limit: usize,
     len: usize,
     header_crc: u8,
     crc: u16,
+    pending: usize,
     cache: u64,
     left: u32,
 }
@@ -151,21 +179,47 @@ struct Header {
     assignment: u8,
 }
 
-impl<'a, R: BufRead> Frame<'a, R> {
-    fn new(input: &'a mut R, limit: usize) -> Self {
+impl<'a, R: Read> Frame<'a, R> {
+    fn new(input: &'a mut BufReader<R>, limit: usize) -> Self {
         Self {
             input,
             limit,
             len: 0,
             header_crc: 0,
             crc: 0,
+            pending: 0,
             cache: 0,
             left: 0,
         }
     }
 
+    // Look only at already buffered input. With fewer than 32 live bits,
+    // appending a word leaves at most 63 and never discards unread bits.
+    #[inline]
+    fn prefetch(&mut self) {
+        if self.left >= 32 || self.pending + 4 > self.limit - self.len {
+            return;
+        }
+        if let Some(&word) = self.input.buffer()[self.pending..].first_chunk::<4>() {
+            self.cache = (self.cache << 32) | u64::from(u32::from_be_bytes(word));
+            self.left += 32;
+            self.pending += 4;
+        }
+    }
+
+    fn consume_pending(&mut self) {
+        self.crc = crc16_bytes(self.crc, &self.input.buffer()[..self.pending]);
+        self.input.consume(self.pending);
+        self.len += self.pending;
+        self.pending = 0;
+    }
+
     #[inline]
     fn byte(&mut self) -> Result<u8> {
+        // A field crossing the reservoir boundary needs all pending bytes.
+        if self.pending != 0 {
+            self.consume_pending();
+        }
         if self.len >= self.limit {
             return Err("range");
         }
@@ -290,6 +344,23 @@ impl<'a, R: BufRead> Frame<'a, R> {
         }
     }
 
+    // Read a whole Rice code when the unary stop bit and k remainder
+    // bits are both present. Long runs and short reads use the byte path.
+    #[inline]
+    fn rice(&mut self, k: u32) -> Result<u32> {
+        self.prefetch();
+        if self.left > k {
+            let q = (self.cache << (64 - self.left)).leading_zeros();
+            if q + k < self.left {
+                require(q <= u32::MAX >> k)?;
+                self.left -= q + 1 + k;
+                return Ok((q << k) | ((self.cache >> self.left) as u32 & ((1u32 << k) - 1)));
+            }
+        }
+        let q = self.unary(u32::MAX >> k)?;
+        Ok((q << k) | self.bits(k)? as u32)
+    }
+
     fn residuals(
         &mut self,
         samples: &mut [i64],
@@ -319,8 +390,7 @@ impl<'a, R: BufRead> Frame<'a, R> {
                 let residual = if let Some(n) = raw {
                     self.signed(n)?
                 } else {
-                    let q = self.unary(u32::MAX >> k)?;
-                    let folded = (q << k) | self.bits(k)? as u32;
+                    let folded = self.rice(k)?;
                     require(folded != u32::MAX)?;
                     i64::from(folded >> 1) ^ -i64::from(folded & 1)
                 };
@@ -365,6 +435,7 @@ impl<'a, R: BufRead> Frame<'a, R> {
             0 => samples.fill(self.signed(width)?),
             1 => {
                 for sample in samples.iter_mut() {
+                    self.prefetch();
                     *sample = self.signed(width)?;
                 }
             }
@@ -409,6 +480,13 @@ impl<'a, R: BufRead> Frame<'a, R> {
     }
 
     fn finish(&mut self, info: &Info) -> Result<()> {
+        // Whole unread bytes belong to the footer or a later frame. Leave
+        // them in the reader and include only the final padding in the CRC.
+        let unread = self.left / 8;
+        self.pending -= unread as usize;
+        self.cache >>= 8 * unread;
+        self.left %= 8;
+        self.consume_pending();
         require(self.bits(self.left)? == 0)?;
         let expected = self.crc;
         let actual = u16::from_be_bytes([self.byte()?, self.byte()?]);
@@ -738,6 +816,87 @@ mod tests {
     }
 
     #[test]
+    fn word_crc_matches_byte_updates_including_tails() {
+        let bytes: Vec<u8> = (0..=255).map(|i| (i * 149 + 37) as u8).collect();
+        for seed in [0, 0xffff, 0x2468] {
+            let mut expected = seed;
+            for (i, &byte) in bytes.iter().enumerate() {
+                assert_eq!(crc16_bytes(seed, &bytes[..i]), expected);
+                expected = crc16(expected, byte);
+            }
+            assert_eq!(crc16_bytes(seed, &bytes), expected);
+        }
+    }
+
+    #[test]
+    fn rice_lookahead_preserves_padding_crc_and_next_frame() {
+        for k in 0..=30 {
+            let mut b = Bits::default();
+            b.put(8, 8 << 1); // FIXED order 0
+            b.put(6, 1 << 4); // Rice2, one partition
+            b.put(5, k as i64);
+            let mut expected = Vec::new();
+            for i in 0..16 {
+                // Include a unary run spanning multiple reservoir loads.
+                let q = if k == 0 && i == 7 { 80 } else { i % 3 };
+                let r = (i * 1234567) & ((1i64 << k) - 1);
+                for _ in 0..q {
+                    b.put(1, 0);
+                }
+                b.put(1, 1);
+                b.put(k, r);
+                let folded = (q << k) | r;
+                expected.push((folded >> 1) ^ -(folded & 1));
+            }
+            let first = frame(16, 0, &b);
+            let mut frames = first.clone();
+            frames.extend(packet(&[255, 248, 0x60, 0, 1, 15], &b.0));
+            let mut data = stream(32, 1, 32, &frames);
+            expect(&data, 32, 1, &expected.repeat(2));
+
+            // Alternate between whole-word reads and the byte fallback.
+            for capacity in [1, 3, 4, 5, 7, 13, 32] {
+                let mut reader = BufReader::with_capacity(capacity, data.as_slice());
+                let (info, _) = metadata(&mut reader).unwrap();
+                let mut f = Frame::new(&mut reader, first.len());
+                f.header(&info).unwrap();
+                let mut samples = [0; 16];
+                f.subframe(&mut samples, 32).unwrap();
+                f.finish(&info).unwrap();
+                assert_eq!(samples.as_slice(), expected);
+                assert_eq!(f.len, first.len());
+                assert_eq!(peek(&mut reader), Ok(Some(255)));
+            }
+            data[42 + first.len() - 1] ^= 1;
+            reject(&data);
+        }
+    }
+
+    #[test]
+    fn prefetched_rice_checks_quotient_padding_and_frame_budget() {
+        let mut b = Bits::default();
+        b.put(8, 8 << 1);
+        b.put(6, 1 << 4);
+        b.put(5, 30);
+        b.put(5, 1); // quotient 4 cannot fit above a 30-bit remainder
+        b.put(30, 0);
+        reject(&stream(32, 1, 1, &frame(1, 0, &b)));
+
+        let mut b = Bits::default();
+        b.put(8, 8 << 1);
+        b.put(10, 0);
+        b.put(16, 0xffff); // 16 zero residuals
+        let good = frame(16, 0, &b);
+        let mut data = stream(24, 1, 16, &good);
+        data[17] = (good.len() - 1) as u8;
+        let mut pcm = Vec::new();
+        assert_eq!(decode(&data[..], &mut pcm), Err("range"));
+        assert!(pcm.is_empty());
+        b.put(1, 1); // invalid padding, with a valid frame checksum
+        reject(&stream(24, 1, 16, &frame(16, 0, &b)));
+    }
+
+    #[test]
     fn partitioned_rice_first_partition_warmup_and_signed_escape() {
         let mut b = Bits::default();
         b.put(8, 9 << 1); // FIXED order 1
@@ -832,7 +991,9 @@ mod tests {
 
     #[test]
     fn coded_numbers_reject_overlong_illegal_and_out_of_range_sequences() {
-        let read = |mut bytes: &[u8], variable| Frame::new(&mut bytes, MAX_FRAME).number(variable);
+        let read = |bytes: &[u8], variable| {
+            Frame::new(&mut BufReader::new(bytes), MAX_FRAME).number(variable)
+        };
         assert_eq!(read(&[0xc2, 0x80], false), Ok(128));
         assert_eq!(
             read(&[0xfd, 0xbf, 0xbf, 0xbf, 0xbf, 0xbf], false),
@@ -1041,9 +1202,9 @@ mod tests {
         let mut out = Counter::default();
         assert_eq!(decode(&data[..], &mut out), Ok(65535));
         assert_eq!(out.0, 65535 * 32);
-        let mut reader = &[0; 4][..];
+        let mut reader = BufReader::new(&[0; 4][..]);
         assert_eq!(Frame::new(&mut reader, 3).unary(u32::MAX), Err("range"));
-        assert_eq!(reader.len(), 1);
+        assert_eq!(reader.fill_buf().unwrap(), &[0]);
     }
 
     #[test]
