@@ -129,6 +129,26 @@ function supportsBlobs(){
 }
 const blocks=id=>IDBKeyRange.bound([id,0],[id,Number.MAX_SAFE_INTEGER]);
 export const savedItems=()=>read('catalog');
+// Other windows can save or remove copies at any time. Read one consistent
+// snapshot of the requested versions without loading unrelated offline rows.
+export async function savedVersions(items){
+  const versions=new Map(items.map(t=>[t.id,[]]));
+  const ids=versions.keys();
+  await change(['catalog'],null,(store,then)=>{
+    const table=store('catalog');
+    function next(){
+      const {value:id,done}=ids.next();
+      if(done)return;
+      const prefix=id+':';
+      then(table.getAll(IDBKeyRange.bound(prefix,prefix+'\uffff')),rows=>{
+        versions.set(id,rows);
+        next();
+      });
+    }
+    for(let i=0;i<Math.min(16,versions.size);i++)next();
+  },'readonly');
+  return versions;
+}
 export const pendingItems=()=>read('pending');
 export const localCover=async hash=>{
   const value=await read('covers',hash);

@@ -1,5 +1,5 @@
 import {continuous,queuePlan} from './gapless.js';
-import {savedItems,localAudio,localCover,audioUrl,save,rename,offlineControls,playbackCache,openPlaylistCopy} from './local.js';
+import {savedItems,savedVersions,localAudio,localCover,audioUrl,save,rename,offlineControls,playbackCache,openPlaylistCopy} from './local.js';
 import {sleeve,dropSleeve,resetSleeves,labels,restored,saveLabels,shelfHint,primeShelf} from './visual.js';
 import {organize} from './organize.js';
 import {lists} from './lists.js';
@@ -351,8 +351,7 @@ function downloadButton(label,disabled,checked=false){
 }
 // Match the source version even when the device copy has a local title edit.
 let indexedCopies,copiesByTrack;
-function copyStatus(t){
-  if(!t)return '';
+function copyIndex(){
   if(indexedCopies!==saved){
     copiesByTrack=new Map();
     for(const row of saved){
@@ -362,8 +361,12 @@ function copyStatus(t){
     }
     indexedCopies=saved;
   }
-  const versions=copiesByTrack.get(t.id);
-  if(!versions)return '';
+  return copiesByTrack;
+}
+function copyStatus(t){
+  if(!t)return '';
+  const versions=copyIndex().get(t.id);
+  if(!versions?.length)return '';
   return versions.some(s=>t.sha256===''?sameVersion(t,s):s.sha256===t.sha256)?'saved':'outdated';
 }
 function updateControls(){
@@ -1310,13 +1313,25 @@ function edit(t) {
   });
   body.append(name,submit,msg);name.focus();
 }
-$('download').onclick=()=>{
+$('download').onclick=async()=>{
   if(!selected||busy)return;
   if(view==='saved')return edit(selected);
   // Pin both choices to the displayed recording even if playback advances.
   const song=selected,tracks=libraryComplete?albumTracks(song,false):[];
+  const body=panel('Save offline'),pending=el('p','Checking this device…');
+  body.append(pending);
+  let snapshot;
+  try{snapshot=await savedVersions([song,...tracks]);}
+  catch{
+    pending.textContent='Could not check saved music. Reopen this panel to retry.';
+    return;
+  }
+  if(!pending.isConnected||!$('panel').open)return;
+  pending.remove();
+  const index=copyIndex();
+  for(const [id,rows] of snapshot)index.set(id,rows);
+  updateControls();
   const status=copyStatus(song),stored=tracks.filter(t=>copyStatus(t)==='saved').length;
-  const body=panel('Save offline');
   function choice(id,label,description,items,disabled){
     const action=button(label,()=>{
       $('panel').close();

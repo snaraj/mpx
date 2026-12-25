@@ -143,6 +143,7 @@ async function exercise(items){
     await wait(()=>get('tracks').children.length===2,'app album');
     ok(!get('description').querySelector('#saveAlbum'),'duplicate save action');
     get('download').click();
+    await wait(()=>get('saveSong'),'offline status');
     ok(get('panel').open&&!get('saveSong').disabled&&!get('saveAlbum').disabled,'save scopes');
     get('saveSong').click();
     ok(!get('panel').open&&get('download').disabled&&get('download').ariaLabel.startsWith('Download 1 of 1')
@@ -159,11 +160,13 @@ async function exercise(items){
     ok(starts[0]===524288,'resume button restarted');
     await count(1);
     get('download').click();
+    await wait(()=>get('saveSong'),'offline status');
     ok(get('saveSong').disabled&&!get('saveAlbum').disabled,'remaining album available');
     get('saveAlbum').click();
     await notice('2 tracks offline · 1 newly saved');
     await count(2);
     get('download').click();
+    await wait(()=>get('saveSong'),'offline status');
     ok(get('saveSong').disabled&&get('saveAlbum').disabled,'saved album status');
     get('panel').close();
     get('saved').click();

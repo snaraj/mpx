@@ -80,7 +80,7 @@ async function exercise() {
     assert.equal(await download.getAttribute('title'),'Save offline');
     await download.press('Enter');
     const dialog=p.getByRole('dialog',{name:'Save offline'});
-    assert.ok(await dialog.getByRole('button',{name:'Save selected song',exact:true}).isEnabled());
+    await dialog.locator('#saveSong:enabled').waitFor();
     assert.ok(await dialog.getByRole('button',{name:'Save album',exact:true}).isEnabled());
     await p.keyboard.press('Escape');
     await dialog.waitFor({state:'hidden'});
