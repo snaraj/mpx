@@ -81,13 +81,13 @@ const item={id:'id',version:'one',title:'Song',artist:'Performer',album:'Album',
   release:'release',edition:'Deluxe',tags:{genre:['Jazz','Blue'],lyrics:['sensitive']},
   sha256:'excluded',audio:{duration:120},path:'excluded'};
 let listeningHistory;
-function player(){
+function player(drain){
   const win=globalThis.window=new EventTarget();
   const doc=globalThis.document=new EventTarget();
   const audio=Object.assign(new EventTarget(),{paused:true,currentTime:0,duration:120,volume:1,readyState:4,playbackRate:1});
   const status={occurrence:1,item,repeat:'off',shuffle:false,playlist:false};
   const errors=[];
-  const log=listeningHistory(audio,()=>status.observer?null:status,n=>errors.push(n));
+  const log=listeningHistory(audio,()=>status.observer?null:status,n=>errors.push(n),drain);
   const event=name=>audio.dispatchEvent(new Event(name));
   function step(elapsed,seconds=elapsed/1000){
     advance(elapsed);
@@ -220,6 +220,37 @@ async function gapless(){
   assert.doesNotMatch((await log.exportPage()).text,/excluded|sensitive/);
 }
 
+async function lastProgress(){
+  for(const mode of ['paused','off']){
+    const db=origin(),play={};
+    let calls=0;
+    const p=player(()=>{
+      calls++;
+      p.log.played(item,play,1,.2,.05,.05);
+    });
+    await p.log.change('on');
+    assert.equal(calls,0,'fresh opt-in cannot backfill');
+    advance(200);
+    p.log.played(item,play,1,0,.2,.2);
+    advance(50);
+    await p.log.change(mode);
+    assert.equal(calls,1);
+    assert.deepEqual(db.rows().map(r=>r.listened_ms),[250]);
+  }
+  const db=origin(),p=player();
+  p.status.local=true;
+  await p.log.change('on');
+  p.start();p.step(200);
+  // Final progress before disconnecting the offline graph. No timeupdate.
+  advance(75);p.audio.currentTime=.275;
+  p.log.stop('skipped');
+  p.status.observer=true;
+  p.pause();
+  await p.log.change('off');
+  assert.deepEqual(db.rows().map(r=>[r.listened_ms,r.end_reason,r.context.source]),
+    [[275,'skipped','offline']]);
+}
+
 async function crossWindow(){
   const db=origin(),viewer=player(),name='mpx.history.v1';
   const changed=p=>p.win.dispatchEvent(Object.assign(new Event('storage'),{key:name}));
@@ -295,7 +326,38 @@ async function crossWindow(){
   await abandoned;
   assert.equal(db.settings.get(name),fresh);
   assert(recover.log.state.on&&late.log.state.on);
-  assert.deepEqual(late.errors,[]);
+  assert.match(late.errors.at(-1),/Deletion is unconfirmed/);
+}
+
+async function staleActions(){
+  const db=origin(),a=player();
+  await a.log.change('on');
+  a.start();a.step(500);a.pause();
+  await a.log.change('paused');
+  const b=player();
+  await b.log.change('on');
+  // No storage event yet. Off still means off even after another tab resumed.
+  assert.equal(await a.log.change('off'),true);
+  assert.ok(!a.log.state.on);
+  a.start();a.step(1000);a.pause();
+  await settle();
+  assert.deepEqual(db.rows().map(r=>r.listened_ms),[500]);
+  assert.equal(await b.log.change('clear'),false);
+  assert.match(b.errors.at(-1),/Deletion is unconfirmed/);
+  assert.equal((await b.log.exportPage()).count,1);
+  assert.equal(await b.log.change('clear'),true);
+  assert.equal((await b.log.exportPage()).count,0);
+  await b.log.change('on');
+  const read=localStorage.getItem;
+  localStorage.getItem=()=>{throw Error('Temporary unavailable');};
+  const recovered=player();
+  assert(recovered.log.state.error);
+  localStorage.getItem=read;
+  assert.equal(await recovered.log.change('off'),true);
+  assert(!recovered.log.state.on);
+  recovered.start();recovered.step(1000);recovered.pause();
+  advance(1100);await settle();
+  assert.equal(db.rows().length,0);
 }
 
 async function storageFailures(){
@@ -413,7 +475,9 @@ async function run(){
   await controls();
   await gapless();
   await modes();
+  await lastProgress();
   await crossWindow();
+  await staleActions();
   await storageFailures();
   await retention();
   assert.equal(requests,0);

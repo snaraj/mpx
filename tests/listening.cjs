@@ -136,7 +136,7 @@ async function run(browser){
     async function coverage(){
       const missing=await sheet.evaluate(dialog=>{
         const errors=[];
-        for(const item of dialog.querySelectorAll('button,select,input,textarea,canvas,.snd-info,.snd-legend span')){
+        for(const item of dialog.querySelectorAll('button,select,input,textarea,a[href],canvas,.snd-info,.snd-legend span')){
           const text=document.getElementById(item.getAttribute('aria-describedby'));
           if(!text||text.getAttribute('role')!=='tooltip'||!text.querySelector('strong')||
             (text.querySelector('p')?.textContent.length||0)<20||

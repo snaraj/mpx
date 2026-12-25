@@ -153,7 +153,7 @@ const journal=listeningHistory(audio,path=>{
       !sound.mediaReady()||(!isLocal&&(!outputLease||remaining(outputLease)<=0))))return;
   return {item:current,occurrence:loading,local:isLocal,repeat,shuffle,
     playlist:isLocal?!!playingCopy:!!state.playlist};
-},notify);
+},notify,()=>output.drain());
 const sound=listening(audio,notify,journal,{createInsights,renderInsights});
 const output=continuous({
   route:sound.route,played:journal.played,
@@ -1163,6 +1163,9 @@ async function apply(nextState,stamp,force=false,explicitPlay=false){
   if(stamp.number<=reconcileAfter||nextState.rev<state.rev||
      (nextState.rev===state.rev&&(nextState.position_seq??0)<(state.position_seq??0)))return;
   if(remaining(stamp)<=0){checkOutput();return;}
+  // Finish the processed offline element while its graph is still connected.
+  // A passive room refresh must leave the local clock alone.
+  if(isLocal&&force&&nativeOnly)journal.stop(audio.ended?'ended':'skipped');
   // Take the final media sample before releasing the old owner's lease.
   if(!isLocal&&ownsSource()&&nativeOnly&&(!sameTurn(state,nextState)||!nextState.playing)){
     journal.stop(audio.ended?'ended':nextState.owner&&nextState.owner!==id?'handoff':

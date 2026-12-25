@@ -767,7 +767,11 @@ export function listening(audio,report=()=>{},journal=null,insights=null){
         'Reveal saved track details and times for all libraries opened at this address in this profile? Save each page separately, up to 250 intervals per page.'),
         row(explain(button('Cancel',dismiss),'Cancel','Return to History without clearing or revealing any saved records.'),
           explain(button(remove?'Confirm clear':'Confirm export',()=>{
-            if(remove){dismiss();void journal.change('clear');}else void show();
+            if(!remove)return void show();
+            dismiss();
+            journal.change('clear').then(cleared=>{
+              if(!signal.aborted&&!cleared)message.textContent='Deletion is unconfirmed. Check storage and review the current history before confirming again.';
+            });
           }),remove?'Confirm clear':'Confirm export',remove?
             'Erase history for all libraries opened at this address in this profile. Exported files stay on disk.':
             'Display the first page of private records so you can save or copy them.')));
@@ -777,9 +781,13 @@ export function listening(audio,report=()=>{},journal=null,insights=null){
     journal.watch(()=>{
       dismiss();
       const {on,paused,error,changing}=journal.state;
-      keep.checked=on||paused;
+      // Retain the user's selected state while the disabled controls
+      // wait for the committed generation. No grant exists while pending.
+      if(!changing){
+        keep.checked=on||paused;
+        pause.checked=paused;
+      }
       keep.disabled=clear.disabled=changing;
-      pause.checked=paused;
       pause.disabled=changing||error||!keep.checked;
       stats.disabled=out.disabled=changing||on||error;
       message.textContent=changing?'Updating…':error?'Recording stopped. Check storage and turn off Keep listening history to retry access without recording.':

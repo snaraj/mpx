@@ -98,7 +98,7 @@ function database(){
 
 // The owner supplies the actual output, independent of the visible album,
 // slider preview, polling cursor, or the room's next predicted recording.
-export function listeningHistory(audio,source,report=()=>{}){
+export function listeningHistory(audio,source,report=()=>{},drain=()=>{}){
   const store=database(),dirty=new Map();
   let token=reading(),since=performance.now(),error=false,changing=false,away=false;
   let play,segment,native,started=false,timer,writing,lastWrite=-Infinity;
@@ -138,7 +138,7 @@ export function listeningHistory(audio,source,report=()=>{}){
     }
     token=reading();
     refresh();
-    report('History paused. Local storage failed. Recent intervals may be missing. Check space or export saved history.');
+    report('History paused. Local storage failed. Recent intervals may be missing. Check space and turn recording off to retry.');
   }
   function preferenceChanged(){
     const next=reading();
@@ -318,10 +318,28 @@ export function listeningHistory(audio,source,report=()=>{}){
   window.addEventListener('pagehide',()=>{stop();away=true;refresh();flush();});
   window.addEventListener('pageshow',()=>{away=false;preferenceChanged();});
   async function change(mode){
-    if(changing||pending(token)&&!error)return;
+    const conflict=()=>{
+      preferenceChanged();
+      report(mode==='clear'?'History changed. Deletion is unconfirmed. Review the current history before confirming again.':
+        'History changed in another window. Check the current recording preference.');
+      return false;
+    };
+    if(changing||pending(token)&&!error)return conflict();
     const visible=reading();
-    if(visible===null){fail();return;}
-    if(visible!==token){preferenceChanged();return;}
+    if(visible===null){fail();return false;}
+    if(visible!==token){
+      // A consent grant or destructive action belongs to the generation
+      // the user saw. An explicit request to stop must survive a delayed
+      // storage event or a newly readable, previously enabled preference.
+      if(mode!=='off'&&mode!=='paused')return conflict();
+      reset();
+      token=visible;
+    }
+    // Account for frames already played between scheduler ticks. Do
+    // this while the old consent is still valid, never on a fresh opt-in.
+    if(enabled(token)&&!error&&mode!=='on'){
+      try{drain();}catch{cut('interrupted');}
+    }
     if(started)sample(true);
     cut('interrupted');
     changing=true;
@@ -339,15 +357,17 @@ export function listeningHistory(audio,source,report=()=>{}){
       clearTimeout(recovery);
       refresh();
       await store.change(previous,marker,next,saved,mode==='clear');
-      if(reading()!==marker)return;
+      if(reading()!==marker)return conflict();
       localStorage.setItem(preference,next);
       if(reading()!==next)throw Error();
       token=next;
       error=false;
+      return true;
     }catch{
       // A different window may have recovered an abandoned marker
       // while this open was stalled. Do not revoke its newer grant.
-      if(!published||reading()===marker)fail();
+      if(!published||reading()===marker){fail();return false;}
+      return conflict();
     }finally{
       changing=false;
       preferenceChanged();
