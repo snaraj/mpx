@@ -92,13 +92,17 @@ def native(work, env, test=False):
     build_env = dict(env)
     if sys.platform == "darwin":
         build_env["DYLD_LIBRARY_PATH"] = str(Path(root) / "lib")
-        if test:
-            build_env["MPX_NATIVE_IMPORT"] = str(work / "mpx-fixture-launcher")
     subprocess.run([compiler, "--edition=2021", "-C", "opt-level=3", "-Dwarnings", *flags,
                     "src/main.rs", "-o", out], cwd=work, env=build_env, check=True)
     if test:
         subprocess.run([out, "--quiet"], cwd=work, env=env, check=True)
         if sys.platform == "darwin":
+            # The default asset tests must retain the unconfigured build.
+            # Bind only the isolated launcher test to this temporary path.
+            subprocess.run([compiler, "--edition=2021", "-Dwarnings", "--test",
+                            "src/main.rs", "-o", work / "native-import-tests"],
+                           cwd=work, check=True, env={**build_env,
+                           "MPX_NATIVE_IMPORT": str(work / "mpx-fixture-launcher")})
             # Keep subprocesses out of parallel tests that depend on pipe EOF.
             syntax = subprocess.run(
                 [out, "--ignored", "--exact", "mac::assets::tests::embedded_player_javascript_parses"],
@@ -171,10 +175,10 @@ def run_gate(work, env):
 
     # Audit the exact staged compiler inputs before uploading any archive.
     runpy.run_path(str(work / "packaging/build.py"))["sources"]()
-    tests = native(work, env, test=True)
+    native(work, env, test=True)
     player = native(work, env)
     if sys.platform == "darwin":
-        check_hosted_import(work, env, tests, player)
+        check_hosted_import(work, env, work / "native-import-tests", player)
     env = {**env, 'MPX_TEST_BINARY': str(player)}
     release = runpy.run_path(str(work / "tools/version.py"))["check"]()
     actual = subprocess.check_output([env["MPX_TEST_BINARY"], "--version"], env=env, text=True)
