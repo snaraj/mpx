@@ -54,3 +54,7 @@ update-server:
 	python3 -IB tools/updates.py server --tag "$$MPX_TAG" --revision "$$MPX_HEAD" --merge "$$MPX_MERGE" --previous "$$MPX_PREVIOUS"
 update-mac:
 	python3 -IB tools/updates.py mac --tag "$$MPX_TAG" --revision "$$MPX_HEAD" --merge "$$MPX_MERGE" --prefix "$$MPX_MAC_PREFIX"
+
+.PHONY: publish-preview
+publish-preview:
+	python3 -IB tools/updates.py publish --tag "$$MPX_TAG" --revision "$$MPX_HEAD" --merge "$$MPX_MERGE"

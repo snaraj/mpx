@@ -157,9 +157,104 @@ def activate(args, meta, folder, charts, signers):
                         "--apply"], cwd=ROOT, env=env, check=True)
 
 
+def publish(args, meta, folder, charts, signers):
+    """Publish a pre-authorized signed alpha only after the remote draft round trip."""
+    import json
+    repo = os.environ.get("MPX_PRIVATE_REPO", "")
+    require(args.channel == "alpha" and re.fullmatch(r"v0\..+", args.tag)
+            and re.fullmatch(r"[a-zA-Z0-9-]+/mpx", repo), "Select a private MPX alpha repository")
+    require(os.environ.get("GH_HOST", "github.com") == "github.com", "Unexpected Git host")
+    tag = args.tag
+    require(git("remote", "get-url", "--push", "origin") in {
+        f"{prefix}{repo}{suffix}" for prefix in ("https://github.com/", "git@github.com:")
+        for suffix in ("", ".git")}, "Repository differs from origin")
+    obj = git("rev-parse", "--verify", "refs/tags/" + tag + "^{tag}")
+    digest = signed_digest(tag, args.revision, args.merge, signers)
+    require(obj == git("rev-parse", "--verify", "refs/tags/" + tag + "^{tag}"),
+            "Local release tag changed")
+
+    def gh(*cmd):
+        return subprocess.check_output(["gh", *cmd], cwd=ROOT,
+            stderr=subprocess.DEVNULL, timeout=300, env=dict(os.environ, GH_PROMPT_DISABLED="1"))
+
+    def api(path, *extra):
+        return json.loads(gh("api", "--hostname", "github.com", "repos/" + repo + path, *extra))
+
+    def gate():
+        remote = api("")
+        require(remote["private"] is True and remote["visibility"] == "private"
+                and not remote["archived"] and not remote["fork"]
+                and remote["full_name"] == repo and remote["permissions"]["admin"] is True,
+                "Private repository gate failed")
+        require(api("/branches/main")["commit"]["sha"] == args.merge
+                and api("/git/ref/tags/" + tag)["object"]["sha"] == obj,
+                "Signed tag or reviewed main changed")
+
+    def matching():
+        matches = [r for r in api("/releases?per_page=100") if r["tag_name"] == tag]
+        require(len(matches) <= 1, "Ambiguous release")
+        return matches[0] if matches else None
+
+    # Copy only known files to isolated names and verify again, so a later
+    # change in the build directory cannot alter the upload.
+    with tempfile.TemporaryDirectory() as tmp:
+        snapshot = Path(tmp)
+        source = dist.verify(ROOT, folder, meta, charts, digest)
+        require(source, "Private publication requires both server and guide")
+        names = sorted(["SHA256SUMS", "release.json", dist.mac_name(meta),
+                        dist.portable_name(meta), *dist.extra_names(meta), *charts])
+        for name in names:
+            (snapshot / name).write_bytes((folder / name).read_bytes())
+        dist.verify(ROOT, snapshot, meta, charts, digest)
+        notes = dist.release_notes(meta, charts, digest, args.merge, source)
+        title = "MPX " + tag + " · Private preview"
+        gate()
+        record = matching()
+        if record is None:
+            with tempfile.TemporaryDirectory() as aux:
+                note = Path(aux) / "notes.md"
+                note.write_text(notes, encoding="utf-8")
+                gh("release", "create", tag, "--repo", "github.com/" + repo,
+                   "--draft", "--prerelease", "--verify-tag", "--title", title,
+                   "--notes-file", str(note), *(str(snapshot / n) for n in names))
+            record = matching()
+        require(record and type(record["id"]) is int and record["id"] > 0, "Missing release")
+        url = "/releases/" + str(record["id"])
+
+        def verify_remote():
+            gate()
+            state = api(url)
+            require(state["tag_name"] == tag and state["prerelease"] is True
+                    and state["name"] == title and state["body"].replace("\r\n", "\n").strip() == notes.strip()
+                    and type(state["draft"]) is bool, "Release metadata changed")
+            assets = state["assets"]
+            require(sorted(a["name"] for a in assets) == names, "Unexpected asset list")
+            for item in assets:
+                path = snapshot / item["name"]
+                require(item["state"] == "uploaded" and type(item["id"]) is int and item["id"] > 0
+                        and item["size"] == path.stat().st_size, "Asset incomplete")
+                data = gh("api", "--hostname", "github.com", "repos/" + repo +
+                          "/releases/assets/" + str(item["id"]), "-H", "Accept: application/octet-stream")
+                require(data == path.read_bytes(), "Downloaded artifact mismatch")
+            latest = api(url)
+            for observed in (latest, state):
+                for item in observed["assets"]:
+                    item.pop("download_count", None)
+                observed.pop("updated_at", None)
+            require(latest == state, "Release changed during validation")
+            return state["draft"]
+
+        if verify_remote():
+            gate()
+            api(url, "--method", "PATCH", "-F", "draft=false", "-F", "prerelease=true",
+                "-f", "make_latest=false")
+            require(not verify_remote(), "Publication incomplete")
+        print("Private prerelease verified", tag, len(names), "assets")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("action", choices=["package", "mac", "server"])
+    parser.add_argument("action", choices=["package", "mac", "server", "publish"])
     parser.add_argument("--channel", choices=["manual", "alpha", "nightly"],
                         default=os.environ.get("MPX_UPDATE_CHANNEL", "manual"))
     parser.add_argument("--tag", default="")
@@ -182,6 +277,8 @@ def main():
     folder = ROOT / ".local" / (args.tag + "-" + args.revision[:12])
     if args.action == "package":
         package(meta, number, args.channel, folder, args.merge, args.extras)
+    elif args.action == "publish":
+        publish(args, meta, folder, charts, signers)
     else:
         activate(args, meta, folder, charts, signers)
 

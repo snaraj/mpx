@@ -1604,6 +1604,10 @@ $('device').onclick=()=>{
       const slot=Number(selection.value);
       if(!Number.isInteger(slot)||slot<0||slot>8)return;
       if(slot===roomSlot&&!generationChanged&&online)return;
+      if(changing){
+        message.textContent='Playback is changing. Try again when it settles.';
+        return;
+      }
       const panel=$('panel');
       const current=()=>panel.open&&selection.isConnected&&selection.value===String(slot);
       join.disabled=selection.disabled=true;
@@ -1622,7 +1626,23 @@ $('device').onclick=()=>{
         if(!current()||pending.signal.aborted)throw Error();
         // A reload gets a new controller identity. Release even a paused
         // lease so a quick return cannot send Play to the departed window.
-        if(!generationChanged&&state.owner===id&&!(await command('leave',cursorFields())))throw Error();
+        if(!generationChanged){
+          // A control may have committed even if its reply was lost. Stop
+          // local commands during the read. When a newer turn is observed,
+          // reconcile before allowing the user to retry the switch.
+          if(changing)throw Error();
+          const stamp=requestTime();
+          let fresh;
+          changing=true;
+          try{fresh=await call('state',{client:id},pending.signal);}
+          finally{changing=false;}
+          if(!current()||pending.signal.aborted)throw Error();
+          if(fresh.rev!==state.rev||!sameTurn(fresh,state)){
+            void apply(fresh,stamp).catch(()=>{});
+            throw Error();
+          }
+          if(fresh.owner===id&&!(await command('leave',cursorFields())))throw Error();
+        }
         if(!current()||pending.signal.aborted)throw Error();
         if(slot)sessionStorage.setItem(roomKey,String(slot));
         else sessionStorage.removeItem(roomKey);

@@ -84,7 +84,26 @@ async function run(engine){
         assert(result.playing&&result.owner);
         return result.owner;
       };
-      const previous=await start();
+      // Commit a selection but retain its response. Losing this lease
+      // would leave the server playing to a window that no longer exists.
+      let reply,accept;
+      const blocked=new Promise(r=>reply=r),committed=new Promise(r=>accept=r);
+      bridge.call=async req=>{
+        const result=await call(req);
+        if(req.op==='control'&&req.action==='select'){accept();await blocked;}
+        return result;
+      };
+      const first=start();
+      await committed;
+      await p.click('#device');
+      await p.selectOption('#listeningSession','0');
+      await p.getByRole('button',{name:'Join session'}).click();
+      await p.getByText('Playback is changing.',{exact:false}).waitFor();
+      assert.equal(await session(),'2');
+      await p.click('#panel form button');
+      bridge.call=call;
+      reply();
+      const previous=await first;
       assert.equal(await session(),'2');
       await switchTo(0);
       const departed=await room();
