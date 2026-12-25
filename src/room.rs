@@ -9,6 +9,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_QUEUE: usize = 500;
@@ -54,9 +55,17 @@ extern "C" {
     fn flock(fd: c_int, operation: c_int) -> c_int;
     fn openat(dir: c_int, file: *const c_char, flags: c_int, ...) -> c_int;
     fn renameat(dir: c_int, from: *const c_char, dest: c_int, to: *const c_char) -> c_int;
-    #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "musl"))]
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "musl",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long;
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64", target_env = "musl")))]
+    #[cfg(not(all(
+        target_os = "linux",
+        target_env = "musl",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
     #[cfg_attr(target_os = "linux", link_name = "renameat2")]
     #[cfg_attr(target_os = "macos", link_name = "renameatx_np")]
     fn rename_exclusive(
@@ -79,11 +88,18 @@ fn install(dir: &File, from: &CStr, to: &CStr) -> Result<()> {
     let fd = dir.as_raw_fd();
     // SAFETY: both NUL-terminated basenames and the pinned directory are
     // borrowed for the entire call. Neither descriptor ownership nor lifetime changes.
-    #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "musl"))]
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "musl",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     let rc = unsafe {
-        // The bundled musl lacks the renameat2 symbol. AArch64 uses the
-        // generic Linux syscall number. Do not fall back to replacement.
-        const SYS_RENAMEAT2: std::ffi::c_long = 276;
+        // Rust's bundled musl does not expose renameat2. Keep atomic
+        // no-replace semantics using each supported 64-bit Linux ABI.
+        #[cfg(target_arch = "aarch64")]
+        const SYS_RENAMEAT2: std::ffi::c_long = 276; // Linux generic syscall table
+        #[cfg(target_arch = "x86_64")]
+        const SYS_RENAMEAT2: std::ffi::c_long = 316; // x86 syscall_64.tbl
         syscall(
             SYS_RENAMEAT2,
             i64::from(fd),
@@ -93,7 +109,11 @@ fn install(dir: &File, from: &CStr, to: &CStr) -> Result<()> {
             i64::from(EXCLUSIVE),
         )
     };
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64", target_env = "musl")))]
+    #[cfg(not(all(
+        target_os = "linux",
+        target_env = "musl",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
     let rc = unsafe { rename_exclusive(fd, from.as_ptr(), fd, to.as_ptr(), EXCLUSIVE) };
     if rc != 0 {
         return Err(
@@ -246,7 +266,7 @@ impl Store {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Room {
     rev: u64,
     track: Option<String>,
@@ -434,11 +454,13 @@ impl Room {
         available: impl Fn(&str) -> bool,
     ) -> Result<()> {
         let field = |key| req.get(key).ok_or("invalid");
-        if integer(field("rev")?) != Some(self.rev) {
+        let action = field("action")?.as_str().ok_or("invalid")?;
+        // Both transaction paths checked the revision under the room lock.
+        // A remote pause is allowed, but only the owner may give up its lease.
+        if action == "leave" && self.owner.as_deref() != Some(client) {
             return Err("changed");
         }
-        let action = field("action")?.as_str().ok_or("invalid")?;
-        if action == "take"
+        if matches!(action, "take" | "leave")
             && (req.get("track").is_some() || req.get("occurrence").is_some())
             && (self.track.as_deref() != Some(id(field("track")?)?)
                 || integer(field("occurrence")?) != Some(self.occurrence))
@@ -446,11 +468,9 @@ impl Room {
             return Err("changed");
         }
         // Explicit seeks are transport commands from either controller.
-        // Progress and a pause checkpoint may only come from the live owner.
-        // Pausing still wins if a progress sample just landed at this rev.
-        if matches!(action, "position" | "seek")
-            || (action == "pause" && req.get("position_ms").is_some())
-        {
+        // A final checkpoint cannot roll back progress reported at this rev.
+        let stopping = matches!(action, "pause" | "leave");
+        if matches!(action, "position" | "seek") || (stopping && req.get("position_ms").is_some()) {
             let track = id(field("track")?)?;
             if self.track.as_deref() != Some(track)
                 || integer(field("occurrence")?) != Some(self.occurrence)
@@ -471,10 +491,10 @@ impl Room {
                     return Err("changed");
                 }
             }
-            if action != "pause" && !available(track) {
+            if !stopping && !available(track) {
                 return Err("missing");
             }
-            if action != "pause" || ms > cursor.ms {
+            if !stopping || ms > cursor.ms {
                 cursor.seq = cursor
                     .seq
                     .checked_add(1)
@@ -564,6 +584,11 @@ impl Room {
             "clear" => self.queue.clear(),
             "seek" => {}
             "take" if self.track.is_some() => self.owner = Some(client.to_owned()),
+            "leave" => {
+                self.playing = false;
+                self.owner = None;
+                self.heartbeat = None;
+            }
             "play" | "pause" if self.track.is_some() => self.playing = action == "play",
             _ => return Err("invalid"),
         }
@@ -639,15 +664,104 @@ pub fn request(dir: &Path, req: &Value, available: impl Fn(&str) -> bool) -> Res
     })
 }
 
+// The proxy's workers share a process. Pin the directory so inode reuse
+// cannot attach a replacement library to a previous library's queue.
+const MAX_SLOTS: u64 = 8;
+const MAX_SESSIONS: usize = 32;
+static SESSIONS: Mutex<Vec<Session>> = Mutex::new(Vec::new());
+
+struct Session {
+    _dir: File,
+    library: String,
+    slot: u64,
+    generation: String,
+    room: Room,
+}
+
+impl Session {
+    fn revision(&self) -> String {
+        format!("{}.{}", self.generation, self.room.rev)
+    }
+
+    fn apply(
+        &mut self,
+        req: &Value,
+        command: Option<&str>,
+        now: f64,
+        available: impl Fn(&str) -> bool,
+    ) -> Result<Value> {
+        // Keep lease expiry even when the pending edit loses its revision.
+        let poller = req
+            .get("client")
+            .and_then(Value::as_str)
+            .filter(|_| command.is_none());
+        self.room.lease(poller, now)?;
+        if let Some(client) = command {
+            if req.get("session_rev").and_then(Value::as_str) != Some(self.revision().as_str()) {
+                return Err("changed");
+            }
+            let mut next = self.room.clone();
+            next.control(req, client, now, available)?;
+            self.room = next;
+        }
+        let mut reply = self.room.value(false);
+        if let Value::Object(fields) = &mut reply {
+            fields.insert("session".into(), self.slot.into());
+            fields.insert("session_rev".into(), self.revision().into());
+        }
+        Ok(reply)
+    }
+}
+
+pub(crate) fn session_slot(req: &Value, op: &str) -> Result<Option<u64>> {
+    if ["session_id", "sessionId", "sessionRev"]
+        .iter()
+        .any(|key| req.get(key).is_some())
+    {
+        return Err("invalid");
+    }
+    let revision = req.get("session_rev");
+    let Some(slot) = req.get("session") else {
+        return if revision.is_none() {
+            Ok(None)
+        } else {
+            Err("invalid")
+        };
+    };
+    // A legacy server ignores extra fields. Omit its required control
+    // revision so even a reconnect to an older server cannot edit room.json.
+    if req.get("rev").is_some() {
+        return Err("invalid");
+    }
+    match op {
+        "state" if revision.is_none() => {
+            if let Some(client) = req.get("client") {
+                id(client)?;
+            }
+        }
+        "control"
+            if revision
+                .and_then(Value::as_str)
+                .is_some_and(|s| (1..=53).contains(&s.len())) => {}
+        _ => return Err("invalid"),
+    }
+    slot.as_u64()
+        .filter(|s| (1..=MAX_SLOTS).contains(s))
+        .map(Some)
+        .ok_or("invalid")
+}
+
 fn transact(
     dir: &Path,
     req: &Value,
     available: impl Fn(&str) -> bool,
     clock: impl FnOnce() -> Result<f64>,
 ) -> Result<Value> {
-    let command = match req.get("op").and_then(Value::as_str) {
-        Some("state") => None,
-        Some("control") if req.get("action").is_some() => {
+    let op = req.get("op").and_then(Value::as_str).ok_or("invalid")?;
+    let slot = session_slot(req, op)?;
+    let command = match op {
+        "state" => None,
+        "control" if req.get("action").is_some() => {
             Some(id(req.get("client").ok_or("invalid")?)?)
         }
         _ => return Err("invalid"),
@@ -660,6 +774,33 @@ fn transact(
         _ => return Err("changed"),
     }
     let saved = Store::load(&store.dir)?;
+    if let Some(slot) = slot {
+        let library = crate::storage::identity(&store.dir.metadata().map_err(|_| IO)?);
+        // Lock order is always room.lock then SESSIONS. No session files.
+        let mut sessions = SESSIONS.lock().map_err(|_| IO)?;
+        let now = clock()?;
+        let session = match sessions
+            .iter_mut()
+            .find(|s| s.library == library && s.slot == slot)
+        {
+            Some(session) => session,
+            None if command.is_some() => return Err("changed"),
+            None => {
+                if sessions.len() >= MAX_SESSIONS {
+                    return Err("busy");
+                }
+                sessions.push(Session {
+                    _dir: store.dir.try_clone().map_err(|_| IO)?,
+                    library,
+                    slot,
+                    generation: crate::storage::nonce()?,
+                    room: Room::default(),
+                });
+                sessions.last_mut().ok_or(IO)?
+            }
+        };
+        return session.apply(req, command, now, available);
+    }
     let new = saved.is_none();
     let mut room = saved.unwrap_or_default();
     // Read the clock under lock: a waiting process must not appear to predate
@@ -674,6 +815,9 @@ fn transact(
         store.save(&room, DATA, new)?;
     }
     if let Some(client) = command {
+        if integer(req.get("rev").ok_or("invalid")?) != Some(room.rev) {
+            return Err("changed");
+        }
         room.control(req, client, now, available)?;
         store.save(&room, DATA, new)?;
     }
@@ -750,6 +894,242 @@ mod tests {
 
     fn queue(items: &[&str]) -> Value {
         Value::Array(items.iter().copied().map(Value::from).collect())
+    }
+
+    fn scoped(slot: u64, state: Option<&Value>, mut req: Value) -> Value {
+        if let Value::Object(fields) = &mut req {
+            fields.insert("session".into(), slot.into());
+            if let Some(state) = state {
+                fields.remove("rev");
+                fields.insert(
+                    "session_rev".into(),
+                    state.get("session_rev").unwrap().clone(),
+                );
+            }
+        }
+        req
+    }
+
+    fn poll(slot: u64) -> Value {
+        scoped(slot, None, object([("op", "state".into())]))
+    }
+
+    fn at_revision(state: &Value, mut req: Value) -> Value {
+        if let Some(slot) = state.get("session") {
+            return scoped(slot.as_u64().unwrap(), Some(state), req);
+        }
+        if let Value::Object(fields) = &mut req {
+            fields.insert("rev".into(), state.get("rev").unwrap().clone());
+        }
+        req
+    }
+
+    #[test]
+    fn leave_and_return_immediately_to_either_room() {
+        let dir = Fixture::new();
+        // Same clock throughout. No expiry or takeover can mask a stale owner.
+        let run = |state: &Value, req| dir.run(10., at_revision(state, req)).unwrap();
+        let start = |state: &Value, client| {
+            run(
+                state,
+                command(0, client, "sequence", [("tracks", queue(&["a", "b", "b"]))]),
+            )
+        };
+        let a = start(&dir.state(10., "first"), "first");
+        let checkpoint = command(
+            0,
+            "first",
+            "leave",
+            [
+                ("track", "a".into()),
+                ("occurrence", 1u64.into()),
+                ("position_ms", 4200u64.into()),
+            ],
+        );
+        let left = run(&a, checkpoint);
+        assert_eq!(left.get("owner"), Some(&Value::Null));
+        assert_eq!(left.get("playing"), Some(&false.into()));
+        assert_eq!(left.get("rev"), Some(&2u64.into()));
+        let disk = json::parse(&fs::read_to_string(dir.0.join("room.json")).unwrap()).unwrap();
+        assert_eq!(disk, left);
+        let b = start(&dir.run(10., poll(1)).unwrap(), "second");
+        let paused = run(&b, command(0, "second", "pause", []));
+        let departed = run(&paused, command(0, "second", "leave", []));
+        assert_eq!(departed.get("owner"), Some(&Value::Null));
+        let back = run(&dir.state(10., "first"), command(0, "third", "play", []));
+        assert_eq!(back.get("owner"), Some(&"third".into()));
+        assert_eq!(back.get("playing"), Some(&true.into()));
+        assert_eq!(back.get("position_ms"), Some(&4200u64.into()));
+        assert_eq!(back.get("queue"), Some(&queue(&["b", "b"])));
+        assert_eq!(back.get("occurrence"), a.get("occurrence"));
+        assert_eq!(dir.run(10., poll(1)).unwrap(), departed);
+        run(&back, command(0, "third", "leave", []));
+        let resumed = run(&departed, command(0, "fourth", "play", []));
+        assert_eq!(resumed.get("owner"), Some(&"fourth".into()));
+        assert_eq!(resumed.get("playing"), Some(&true.into()));
+        assert_eq!(resumed.get("queue"), b.get("queue"));
+    }
+
+    #[test]
+    fn leave_rejects_foreign_stale_and_wrong_occurrence() {
+        let dir = Fixture::new();
+        for probe in [object([("op", "state".into())]), poll(2)] {
+            let initial = dir.run(1., probe.clone()).unwrap();
+            let run = |state: &Value, req| dir.run(2., at_revision(state, req));
+            let live = run(
+                &initial,
+                command(0, "owner", "select", [("track", "a".into())]),
+            )
+            .unwrap();
+            let seek = command(
+                0,
+                "owner",
+                "seek",
+                [
+                    ("track", "a".into()),
+                    ("occurrence", 1u64.into()),
+                    ("position_ms", 900u64.into()),
+                ],
+            );
+            let current = run(&live, seek).unwrap();
+            let leave = |client, occurrence: u64| {
+                command(
+                    0,
+                    client,
+                    "leave",
+                    [
+                        ("track", "a".into()),
+                        ("occurrence", occurrence.into()),
+                        ("position_ms", 800u64.into()),
+                    ],
+                )
+            };
+            assert_eq!(run(&live, leave("owner", 1)), Err("changed"));
+            assert_eq!(run(&current, leave("foreign", 1)), Err("changed"));
+            assert_eq!(run(&current, leave("owner", 2)), Err("changed"));
+            assert_eq!(dir.run(2., probe).unwrap(), current);
+            let left = run(&current, leave("owner", 1)).unwrap();
+            assert_eq!(left.get("position_ms"), current.get("position_ms"));
+            assert_eq!(left.get("position_seq"), current.get("position_seq"));
+            assert_eq!(left.get("owner"), Some(&Value::Null));
+            assert_eq!(run(&left, command(0, "owner", "leave", [])), Err("changed"));
+        }
+    }
+
+    #[test]
+    fn independent_session_queues_leases_and_paused_takeover() {
+        let dir = Fixture::new();
+        let default = dir
+            .run(
+                1.,
+                command(0, "legacy", "enqueue", [("track", "saved".into())]),
+            )
+            .unwrap();
+        let disk = fs::read(dir.0.join("room.json")).unwrap();
+        let begin = |slot, owner, items: &[&str]| {
+            let state = dir.run(1., poll(slot)).unwrap();
+            assert_eq!(state.get("session"), Some(&slot.into()));
+            dir.run(
+                1.,
+                scoped(
+                    slot,
+                    Some(&state),
+                    command(0, owner, "sequence", [("tracks", queue(items))]),
+                ),
+            )
+            .unwrap()
+        };
+        let a = begin(1, "one", &["t", "u", "u"]);
+        let b = begin(2, "two", &["t", "v"]);
+        let pause = command(
+            0,
+            "one",
+            "pause",
+            [
+                ("track", "t".into()),
+                ("occurrence", 1u64.into()),
+                ("position_ms", 4200u64.into()),
+            ],
+        );
+        assert_eq!(
+            dir.run(2., scoped(2, Some(&a), pause.clone())),
+            Err("changed")
+        );
+        let paused = dir.run(2., scoped(1, Some(&a), pause.clone())).unwrap();
+        assert_eq!(dir.run(2., scoped(1, Some(&a), pause)), Err("changed"));
+        let take = command(
+            0,
+            "three",
+            "take",
+            [("track", "t".into()), ("occurrence", 1u64.into())],
+        );
+        let moved = dir.run(3., scoped(1, Some(&paused), take.clone())).unwrap();
+        assert_eq!(moved.get("owner"), Some(&"three".into()));
+        assert_eq!(moved.get("position_ms"), Some(&4200u64.into()));
+        assert_eq!(moved.get("playing"), Some(&false.into()));
+        assert_eq!(moved.get("queue"), Some(&queue(&["u", "u"])));
+        assert_eq!(dir.run(3., poll(2)).unwrap(), b);
+        let live = dir.run(10., scoped(2, Some(&b), take)).unwrap();
+        assert_eq!(live.get("playing"), Some(&true.into()));
+        assert_eq!(live.get("queue"), Some(&queue(&["v"])));
+        assert!(live.get("position_ms").is_none());
+        let expired = dir.run(18., poll(1)).unwrap();
+        assert_eq!(expired.get("owner"), Some(&Value::Null));
+        assert_eq!(expired.get("position_ms"), Some(&4200u64.into()));
+        assert_eq!(dir.run(18., poll(2)).unwrap(), live);
+        assert_eq!(dir.state(18., "legacy"), default);
+        assert_eq!(fs::read(dir.0.join("room.json")).unwrap(), disk);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn scoped_wire_validation_and_library_boundaries() {
+        let dir = Fixture::new();
+        let media = Fixture::new();
+        let state = dir.0.canonicalize().unwrap();
+        crate::scan(&state, &media.0.canonicalize().unwrap(), false).unwrap();
+        let engine = crate::Engine::open(&state).unwrap();
+        let wire =
+            |req: Value| json::parse(&crate::reply(&engine, req.stringify().as_bytes())).unwrap();
+        let invalid = object([("ok", false.into()), ("error", "invalid".into())]);
+        for slot in [
+            Value::Null,
+            true.into(),
+            0u64.into(),
+            9u64.into(),
+            "1".into(),
+            "../x".into(),
+            Value::Num("1.5".into()),
+        ] {
+            assert_eq!(
+                wire(object([("op", "state".into()), ("session", slot)])),
+                invalid
+            );
+        }
+        for op in ["search", "audio_capabilities", "read_binary", "playlists"] {
+            assert_eq!(
+                wire(object([("op", op.into()), ("session", 1u64.into())])),
+                invalid
+            );
+        }
+        for key in ["sessionId", "session_id", "sessionRev", "session_rev"] {
+            assert_eq!(
+                wire(object([("op", "state".into()), (key, "1".into())])),
+                invalid
+            );
+        }
+        let first = wire(poll(8)).get("result").unwrap().clone();
+        let clear = command(0, "one", "clear", []);
+        assert_eq!(wire(scoped(8, None, clear.clone())), invalid);
+        let request = scoped(8, Some(&first), clear);
+        assert!(request.get("rev").is_none());
+        let other = Fixture::new();
+        assert_eq!(other.run(1., request.clone()), Err("changed"));
+        other.run(1., poll(8)).unwrap();
+        assert_eq!(other.run(1., request.clone()), Err("changed"));
+        assert_eq!(wire(request.clone()).get("ok"), Some(&true.into()));
+        assert_eq!(wire(request).get("error"), Some(&"changed".into()));
+        assert_eq!(dir.state(2., "legacy").get("rev"), Some(&0u64.into()));
     }
 
     #[test]
@@ -1234,8 +1614,19 @@ mod tests {
     #[test]
     fn simultaneous_controls_have_only_one_winner() {
         let dir = Fixture::new();
+        let initial = dir.run(1., poll(1)).unwrap();
+        let add = |track: &str| command(0, "x", "enqueue", [("track", track.into())]);
+        race(&dir, add("a"));
+        race(&dir, scoped(1, Some(&initial), add("b")));
+        assert_eq!(dir.state(5., "x").get("queue"), Some(&queue(&["a"])));
+        assert_eq!(
+            dir.run(5., poll(1)).unwrap().get("queue"),
+            Some(&queue(&["b"]))
+        );
+    }
+
+    fn race(dir: &Fixture, req: Value) {
         let barrier = std::sync::Barrier::new(8);
-        let req = command(0, "x", "enqueue", [("track", "a".into())]);
         std::thread::scope(|scope| {
             let handles: Vec<_> = (0..8)
                 .map(|_| {
@@ -1254,6 +1645,5 @@ mod tests {
             }
             assert_eq!(wins, 1);
         });
-        assert_eq!(dir.state(5., "x").get("queue"), Some(&queue(&["a"])));
     }
 }

@@ -12,6 +12,8 @@ from deploy import reconcile as r
 class DeliveryTests(TestCase):
     def setUp(self):
         self.pin = dict(source='a'*40, image='localhost/mpx@sha256:'+'f'*64, manifest='b'*64, archive='c'*64)
+        self.cri = json.dumps({'status': {'repoDigests': [self.pin['image']]}}).encode()
+        self.hit = (self.pin['image']+'\ncomplete\n').encode()
         meta = dict(labels=r.LABELS, namespace='mpx', name=r.NAME)
         self.policy = dict(apiVersion='networking.k8s.io/v1', kind='NetworkPolicy', metadata=meta, spec=dict(
             podSelector=dict(matchLabels=r.LABELS), policyTypes=['Ingress','Egress'], ingress=[], egress=[]))
@@ -66,14 +68,15 @@ class DeliveryTests(TestCase):
                 r.verify_resident('fixture')
 
     def test_promotion_binds_signed_source_and_successful_smoke_to_archive(self):
-        with mock.patch.object(r, 'execute', side_effect=[b'fixture archive', b'']) as execute:
+        with mock.patch.object(r, 'execute', side_effect=[b'fixture archive', b'', self.cri]) as execute:
             r.promote('fixture', self.pin)
         source = self.pin['source']
         checksum = hashlib.sha256(b'fixture archive').hexdigest()
-        first, second = execute.call_args_list
+        first, second, inspection = execute.call_args_list
         self.assertEqual(first, mock.call('git', '--no-replace-objects', 'archive', '--format=tar', source))
         self.assertEqual(second.args, ('fixture', 'run', '/bin/sh -s -- '+source+' '+checksum+' '+
-                                       self.pin['archive']+' '+self.pin['image']))
+                                       self.pin['archive']+" '"+self.pin['image']+"'"))
+        self.assertEqual(inspection, mock.call('fixture','run',"sudo -n crictl inspecti '"+self.pin['image']+"'"))
         script = second.kwargs['data'].decode().replace('sudo -n ', 'operator ')
         self.assertNotIn('sudo', script)
         # Run the stage selection and gating logic with no actual transport,
@@ -89,16 +92,15 @@ sha256sum() {
 }
 operator() {
   case "$*" in
-    'ctr -n mpx-dev images ls') test "$present" = yes && echo "$reference type ${reference#*@}" ;;
+    "ctr -n mpx-dev images ls name==\"$reference\"")
+      if test "$present" = yes; then echo "$reference type ${reference#*@}"; fi ;;
     'ctr -n k8s.io images import --digests --local image.tar') : > imported ;;
-    'ctr -n k8s.io images ls')
-      echo "localhost/mpx:$revision type ${reference#*@}"
-      echo "$reference type ${reference#*@}" ;;
-    'crictl inspecti '*) echo inspected ;;
+    "ctr -n k8s.io images ls name==\"localhost/mpx:$revision\"")
+      echo "localhost/mpx:$revision type ${reference#*@}" ;;
+    "ctr -n k8s.io images ls name==\"$reference\"") echo "$reference type ${reference#*@}" ;;
     *) return 1 ;;
   esac
 }
-jq() { grep -qx inspected; }
 '''
         fields = [source, checksum, self.pin['archive'], self.pin['image']]
         for failure in ('', 'missing', 'wrong-pin', 'changed-source', 'changed-image', 'unregistered'):
@@ -117,6 +119,204 @@ jq() { grep -qx inspected; }
                                       env=env, cwd=home, capture_output=True, timeout=5)
                 self.assertEqual(proc.returncode == 0, not failure)
                 self.assertEqual((stage/'imported').exists(), not failure)
+
+    def test_cache_probe_is_exact_and_requires_success(self):
+        ref = self.pin['image']
+        with mock.patch.object(r, 'execute', side_effect=[self.hit, self.cri]) as execute:
+            self.assertTrue(r.image_cached('fixture', ref))
+        probe, inspect = execute.call_args_list
+        self.assertEqual(probe, mock.call('fixture','run',
+            f"""sudo -n ctr -n k8s.io images ls --quiet 'name=="{ref}"' && echo complete"""))
+        self.assertEqual(inspect, mock.call('fixture','run',f"sudo -n crictl inspecti '{ref}'"))
+        with mock.patch.object(r, 'execute', return_value=b'complete\n') as execute:
+            self.assertFalse(r.image_cached('fixture',ref))
+            execute.assert_called_once()
+        for bad in (b'',b'\ncomplete\n',b'other\ncomplete\n',self.hit+self.hit,ref.encode(),
+                    subprocess.CalledProcessError(1,'fixture'),subprocess.TimeoutExpired('fixture',45)):
+            with mock.patch.object(r,'execute',side_effect=[bad]), self.assertRaises((ValueError,subprocess.SubprocessError)):
+                r.image_cached('fixture',ref)
+        with mock.patch.object(r,'execute') as execute:
+            for bad in ('localhost/mpx:latest',ref+"' extra",ref+'\n'):
+                with self.assertRaises(ValueError):
+                    r.image_cached('fixture',bad)
+            execute.assert_not_called()
+
+    def test_cri_must_supply_the_pinned_repo_digest(self):
+        ref = self.pin['image']
+        bad = [b'',b'[]',b'{}',b'{"status":null}',self.cri+self.cri,
+               b'{"status":{},'+self.cri[1:],subprocess.CalledProcessError(1,'fixture')]
+        for digests in (None,ref,[ref,False],{ref:True},[],[ref.split('@')[1]],
+                        [ref.replace('mpx','other')],[ref+'0'],[ref[:-1]+'e']):
+            bad.append(json.dumps(dict(status=dict(id=ref,repoTags=[ref],repoDigests=digests))).encode())
+        for reply in bad:
+            with mock.patch.object(r,'execute',side_effect=[self.hit,reply]), \
+                    self.assertRaises((ValueError,subprocess.SubprocessError)):
+                r.image_cached('fixture',ref)
+
+    def rollout(self, flags, replies, *, current=None, expected=None, drift=None, reject=False,
+                version='101', race=None):
+        # Run the real parser, admission, image decisions and rollout sequencing
+        # against an in-memory deployment and a scripted private transport.
+        self.events = []
+        self.versions = []
+        env = dict(MPX_TRANSPORT='/fixture', MPX_HEAD='revision', MPX_SIGNERS='/policy')
+        if expected is not None:
+            env['MPX_EXPECTED_IMAGE'] = expected
+        items = [self.policy, self.deploy]
+        live = {}
+        if current is not None:
+            live['deployment'] = deepcopy(self.deploy)
+            live['deployment']['spec']['template']['spec']['containers'][0]['image'] = current
+            if version is not None:
+                live['deployment']['metadata']['resourceVersion'] = version
+        replies = iter(replies)
+
+        def record(event):
+            self.events.append(event)
+
+        def execute(tool, *args, data=b'', **kwargs):
+            if tool == 'git':
+                record('archive')
+                return b'archive'
+            self.assertEqual((tool, args[0]), ('/fixture', 'run'))
+            cmd = args[1]
+            if cmd.startswith('sudo -n '):
+                record('inspect' if 'inspecti' in cmd else 'lookup')
+                reply = next(replies)
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
+            if cmd.startswith('/bin/sh -s'):
+                record('import')
+                if 'deployment' in live:
+                    live['deployment']['metadata']['resourceVersion'] = '102'
+                if drift:
+                    live['deployment']['spec']['template']['spec']['containers'][0]['image'] = drift
+                return b''
+            self.assertTrue(cmd.startswith('kubectl -n mpx '))
+            if 'rollout status' in cmd:
+                record('rollout')
+                return b''
+            if data:
+                obj = json.loads(data)
+                kind = obj['kind'].lower()
+                dry = '--dry-run=server' in cmd
+                if kind == 'deployment' and expected is not None:
+                    supplied = obj['metadata'].get('resourceVersion')
+                    self.versions.append(supplied)
+                    if race == ('dry' if dry else 'apply'):
+                        live[kind]['metadata']['resourceVersion'] = '999'
+                    if supplied is not None and supplied != live[kind]['metadata']['resourceVersion']:
+                        raise subprocess.CalledProcessError(1,'conflict')
+                    if not dry:
+                        obj['metadata']['resourceVersion'] = '103'
+                else:
+                    self.assertNotIn('resourceVersion',obj['metadata'])
+                if dry:
+                    record('dry '+kind)
+                    if reject and kind == 'deployment':
+                        raise ValueError('Admission denied')
+                else:
+                    record(kind)
+                    live[kind] = obj
+            else:
+                obj = deepcopy(live.get(cmd.split()[4]))
+                if obj and '--show-managed-fields' in cmd:
+                    obj['metadata']['managedFields'] = [dict(manager=r.MANAGER, operation='Apply',
+                                                              fieldsV1={'f:spec': {}})]
+            return json.dumps(obj).encode()
+
+        with (mock.patch.object(r.sys,'argv',['reconcile',*flags]),
+              mock.patch.object(r.os,'environ',env), mock.patch.object(r.os,'access',return_value=True),
+              mock.patch.object(r,'verify_git',return_value=self.pin), mock.patch.object(r,'render',return_value=items),
+              mock.patch.object(r,'preflight',side_effect=lambda request:record('preflight')),
+              mock.patch.object(r,'execute',side_effect=execute),
+              mock.patch.object(r,'verify_running',side_effect=lambda *args:record('running')),
+              mock.patch.object(r,'verify_resident',side_effect=lambda *args:record('health')),
+              mock.patch.object(r.time,'sleep',side_effect=[None,StopIteration]),
+              mock.patch('builtins.print')):
+            r.run()
+
+    def test_ensure_watch_recovers_a_miss_then_reuses_the_image(self):
+        previous = 'localhost/mpx@sha256:'+'a'*64
+        admission = ['preflight','dry networkpolicy','dry deployment']
+        rollout = ['networkpolicy','deployment','rollout','running','health']
+        with self.assertRaises(StopIteration):
+            self.rollout(['--apply','--ensure-image','--watch'], [b'complete\n',self.cri,self.hit,self.cri],
+                         current=previous,expected=previous)
+        self.assertEqual(self.events, admission+['lookup','archive','import','inspect']+admission+rollout+
+                         admission+['lookup','inspect']+rollout)
+        self.assertEqual(self.versions,['101','102','102','103','103'])
+        self.assertNotIn('resourceVersion',self.deploy['metadata'])
+        self.rollout(['--apply','--promote'],[self.cri])
+        self.assertEqual(self.events, admission+['archive','import','inspect']+admission+rollout)
+        self.rollout(['--apply'],[])
+        self.assertEqual(self.events, admission+rollout)
+
+    def test_ensure_requires_admission_and_verified_cache_or_import(self):
+        flags = ['--apply','--ensure-image']
+        denied = subprocess.CalledProcessError(1,'fixture')
+        for replies, reject, imported in [([],True,False),([denied],False,False),
+                                          ([self.hit,denied],False,False),([self.hit,b'{}'],False,False),
+                                          ([b'complete\n',b'{}'],False,True)]:
+            with self.assertRaises((ValueError,subprocess.SubprocessError)):
+                self.rollout(flags,replies,reject=reject)
+            self.assertEqual('import' in self.events,imported)
+            self.assertNotIn('networkpolicy',self.events)
+            if reject:
+                self.assertNotIn('lookup',self.events)
+        for invalid in (['--ensure-image'],['--watch','--ensure-image'],['--apply','--watch','--promote']):
+            with self.assertRaises(ValueError):
+                self.rollout(invalid,[])
+        with mock.patch.object(r.sys,'stderr'), self.assertRaises(SystemExit):
+            self.rollout(flags+['--promote'],[])
+
+    def test_guard_rejects_missing_invalid_or_divergent_deployment_before_import_and_after(self):
+        previous = 'localhost/mpx@sha256:'+'a'*64
+        other = 'localhost/mpx@sha256:'+'b'*64
+        for expected, current in [(previous,None),(previous,other),(previous,'localhost/mpx:latest'),
+                                  ('',self.pin['image']),('bad',self.pin['image'])]:
+            with self.assertRaises(ValueError):
+                self.rollout(['--apply','--ensure-image'],[],current=current,expected=expected)
+            self.assertNotIn('lookup',self.events)
+            self.assertNotIn('networkpolicy',self.events)
+        for mode in ('--promote','--ensure-image'):
+            replies = [self.cri] if mode == '--promote' else [b'complete\n',self.cri]
+            with self.assertRaisesRegex(ValueError,'guarded channel'):
+                self.rollout(['--apply',mode],replies,current=previous,expected=previous,drift=other)
+            self.assertEqual(self.events.count('preflight'),2)
+            self.assertNotIn('networkpolicy',self.events)
+
+    def test_guard_requires_a_live_resource_version(self):
+        ref = self.pin['image']
+        for version in (None,'','0',' ','1\n',False,101):
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError,'resourceVersion'):
+                self.rollout(['--apply','--ensure-image'],[],current=ref,expected=ref,version=version)
+            self.assertNotIn('lookup',self.events)
+            self.assertNotIn('networkpolicy',self.events)
+
+    def test_guard_conflicts_during_admission_or_apply_without_unconditional_retry(self):
+        previous = 'localhost/mpx@sha256:'+'a'*64
+        chart = deepcopy(self.deploy)
+        for current in (previous,self.pin['image']):
+            for phase in ('dry','apply'):
+                with self.subTest(phase=phase,current=current), self.assertRaises(subprocess.CalledProcessError):
+                    self.rollout(['--apply','--ensure-image'],[self.hit,self.cri],current=current,
+                                 expected=previous,race=phase)
+                self.assertEqual(self.versions,['101'] if phase == 'dry' else ['101','101'])
+                self.assertNotIn('deployment',self.events)
+                self.assertNotIn('rollout',self.events)
+                self.assertNotIn('import',self.events)
+                self.assertEqual(self.deploy,chart)
+
+    def test_guard_requires_the_named_workload_and_one_mpx_container(self):
+        self.assertEqual(r.deployment_image(self.deploy),self.pin['image'])
+        with self.assertRaises(ValueError):
+            r.deployment_image(dict(self.deploy,metadata=dict(self.deploy['metadata'],name='other')))
+        spec = self.deploy['spec']['template']['spec']
+        for containers in ([],[{}],[dict(name='sidecar',image=self.pin['image'])],spec['containers']*2):
+            with mock.patch.dict(spec,containers=containers), self.assertRaises(ValueError):
+                r.deployment_image(self.deploy)
 
     def test_reject_unsigned_or_substituted_content(self):
         with mock.patch.object(r,'execute',return_value=b'changed'):

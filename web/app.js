@@ -3,12 +3,27 @@ import {createInsights,renderInsights} from './insights.js';
 import {listeningHistory} from './history.js';
 import {continuous,queuePlan} from './gapless.js';
 import {savedItems,savedVersions,localAudio,localCover,audioUrl,save,rename,offlineControls,playbackCache,openPlaylistCopy} from './local.js';
-import {sleeve,dropSleeve,resetSleeves,labels,restored,saveLabels,shelfHint,primeShelf} from './visual.js';
+import {sleeve,dropSleeve,resetSleeves,suspendSleeves,labels,restored,saveLabels,shelfHint,primeShelf} from './visual.js';
 import {organize} from './organize.js';
 import {lists} from './lists.js';
 import {explore} from './explore.js';
 const $=id=>document.getElementById(id);
 const audio=$('audio'), id=crypto.randomUUID();
+// The library and its offline store stay on the same origin. Only the playback
+// room is selected per window. A new window starts in the shared room.
+const roomKey='mpx.playback.session.v1';
+const roomSlot=(()=>{
+  try{
+    const value=sessionStorage.getItem(roomKey);
+    return /^[1-8]$/.test(value)?Number(value):0;
+  }catch{return 0;}
+})();
+let rejoinReason='';
+function sessionReply(result,slot){
+  return result?.session===slot&&Number.isSafeInteger(result.rev)&&result.rev>=0&&
+    typeof result.session_rev==='string'&&/^[a-f0-9]{32}[.][0-9]+$/.test(result.session_rev)&&
+    result.session_rev.split('.')[1]===String(result.rev);
+}
 const el=(tag,content,cls)=>{const node=document.createElement(tag);if(content!=null)node.textContent=content;if(cls)node.className=cls;return node;};
 const button=(label,fn)=>{const b=el('button',label,'action');b.onclick=fn;return b;};
 const time=value=>Number.isFinite(value)?Math.floor(value/60)+':'+String(Math.floor(value%60)).padStart(2,'0'):'–:––';
@@ -39,11 +54,11 @@ let state={rev:-1,queue:[]},recoverLibrary=false,isLocal=false,busy=false,timer,
 let appliedRev=-1,loadedOccurrence,pendingPause=null,pendingEnd=null,preparing=null;
 const preparations=new Map();
 const sameTurn=(a,b)=>a.owner===b.owner&&a.occurrence===b.occurrence&&a.track===b.track;
-const ownsTurn=()=>!isLocal&&state.owner===id&&state.playing&&!pendingPause;
+const ownsTurn=()=>!rejoinReason&&!isLocal&&state.owner===id&&state.playing&&!pendingPause;
 const loadedTurn=()=>current?.id===state.track&&loadedOccurrence===state.occurrence;
 const awaitingStart=()=>ownsTurn()&&(!loadedTurn()||!!preparing||!!pendingEnd);
-const remote=()=>state.owner&&state.owner!==id&&!isLocal;
-const ownsSource=()=>!isLocal&&state.owner===id&&loadedTurn();
+const remote=()=>!rejoinReason&&state.owner&&state.owner!==id&&!isLocal;
+const ownsSource=()=>!rejoinReason&&!isLocal&&state.owner===id&&loadedTurn();
 const checkpoint=()=>state.position_ms??0;
 const cursorFields=()=>({track:state.track,occurrence:state.occurrence});
 let lastReport=-Infinity,alignment=null,alignedSource='',scrub=null,scrubTimer;
@@ -313,7 +328,36 @@ function connected(value) {
   $('connection').classList.toggle('online',value);
   $('connection').querySelector('b').textContent=value?($('connection').dataset.library||'Connected'):'Offline';
 }
+function requireRejoin(reason){
+  if(rejoinReason)return;
+  rejoinReason=reason;
+  const status=$('sessionStatus');
+  if(status)status.textContent=reason;
+  // Invalidate every outstanding read, preparation and audio start for the
+  // expired lease. Saved playback has its own clock and needs no server.
+  if(!isLocal){
+    ++loading;
+    outputLease=pendingEnd=pendingPause=null;
+    cancelPreparation();
+    cancelScrub();
+    stopOutput('interrupted');
+    releaseNative();
+    updateControls();
+  }
+  notify(reason);
+}
 async function call(op,data={},signal) {
+  const scoped=roomSlot&&(op==='state'||op==='control');
+  if(scoped){
+    if(rejoinReason)throw Error(rejoinReason);
+    data={...data,session:roomSlot};
+    if(data.client===null)delete data.client;
+    if(op==='control'){
+      if(data.rev!==state.rev||!sessionReply(state,roomSlot))throw Error('Rejoin this session in Playback.');
+      delete data.rev;
+      data.session_rev=state.session_rev;
+    }
+  }
   const response=await fetch('/api',{method:'POST',body:JSON.stringify({op,...data}),signal});
   if(response.status===503) throw Error('Server unavailable');
   const message=await response.json();
@@ -321,6 +365,20 @@ async function call(op,data={},signal) {
     const error=Error(message.error==='changed'?'Playback changed on another device. Try again.':'Request unavailable');
     error.code=message.error;
     throw error;
+  }
+  if(scoped){
+    const reply=message.result;
+    if(!sessionReply(reply,roomSlot)){
+      // A pre-session server can ignore the slot and return its shared queue.
+      // Never adopt its revision or send a departure against that queue.
+      if(op==='state'&&Number.isSafeInteger(reply?.rev)&&Array.isArray(reply.queue)&&
+         !('session' in reply)&&!('session_rev' in reply))
+        requireRejoin('Numbered sessions unavailable. Choose Shared queue in Playback.');
+      throw Error(rejoinReason||'Session unavailable.');
+    }
+    if(state.session_rev&&state.session_rev.split('.')[0]!==reply.session_rev.split('.')[0])
+      requireRejoin('Server restarted. Rejoin in Playback.');
+    if(rejoinReason)throw Error(rejoinReason);
   }
   return message.result;
 }
@@ -1160,6 +1218,7 @@ function settle(){
   else if(pendingEnd&&ownsTurn()&&sameTurn(pendingEnd,state))void adjacent(1,true);
 }
 async function apply(nextState,stamp,force=false,explicitPlay=false){
+  if(rejoinReason)return;
   if(stamp.number<=reconcileAfter||nextState.rev<state.rev||
      (nextState.rev===state.rev&&(nextState.position_seq??0)<(state.position_seq??0)))return;
   if(remaining(stamp)<=0){checkOutput();return;}
@@ -1279,7 +1338,7 @@ async function command(action,params={}) {
   const stamp=requestTime();
   let result;
   try{
-    if(action==='pause'&&state.playing){
+    if((action==='pause'||action==='leave')&&state.playing){
       const ms=sampleMs();
       if(ms!==null&&ms>checkpoint())params={...params,...cursorFields(),position_ms:ms};
     }
@@ -1554,6 +1613,84 @@ $('device').onclick=()=>{
       else void command('take',cursorFields());
       $('panel').close();
     }));
+  }
+  if($('connection').dataset.library!=='Local library'&&(!isLocal||roomSlot)){
+    const selection=el('select'), label=el('label','Listening session ');
+    selection.id='listeningSession';
+    for(let i=0;i<=8;i++){
+      const option=el('option',i?'Session '+i:'Shared queue');
+      option.value=String(i);
+      selection.append(option);
+    }
+    selection.value=String(roomSlot);
+    label.append(selection);
+    if(isLocal)body.append(el('p','Joining a session stops this offline copy.'));
+    const message=el('p',rejoinReason||
+      'Choose the same session on another player to share a queue. Numbered queues clear when the server restarts.');
+    message.id='sessionStatus';
+    message.setAttribute('role','status');
+    const join=button('Join session',async()=>{
+      const slot=Number(selection.value);
+      if(!Number.isInteger(slot)||slot<0||slot>8)return;
+      if(slot===roomSlot&&!rejoinReason&&online)return;
+      if(changing){
+        message.textContent='Playback is changing. Try again when it settles.';
+        return;
+      }
+      const panel=$('panel');
+      const current=()=>panel.open&&selection.isConnected&&selection.value===String(slot);
+      join.disabled=selection.disabled=true;
+      const pending=new AbortController();
+      const cancel=()=>pending.abort();
+      panel.addEventListener('close',cancel,{once:true});
+      const deadline=setTimeout(cancel,8000);
+      try{
+        // Negotiate by reading only. An older server can ignore the slot
+        // on state requests, but must never receive a normal control rev.
+        if(slot){
+          const res=await fetch('/api',{method:'POST',signal:pending.signal,body:JSON.stringify({op:'state',session:slot})});
+          const data=await res.json();
+          if(!data.ok||!sessionReply(data.result,slot))throw Error();
+        }
+        if(!current()||pending.signal.aborted)throw Error();
+        // A reload gets a new controller identity. Release even a paused
+        // lease so a quick return cannot send Play to the departed window.
+        if(!rejoinReason){
+          // A control may have committed even if its reply was lost. Stop
+          // local commands during the read. When a newer turn is observed,
+          // reconcile before allowing the user to retry the switch.
+          if(changing)throw Error();
+          const stamp=requestTime();
+          let fresh;
+          changing=true;
+          try{fresh=await call('state',{client:id},pending.signal);}
+          catch(error){
+            // This read may be the first evidence of a rollback. Only an
+            // explicit return to Shared can proceed without a scoped reply.
+            if(slot||!rejoinReason)throw error;
+          }
+          finally{changing=false;}
+          if(!current()||pending.signal.aborted)throw Error();
+          if(fresh&&(fresh.rev!==state.rev||!sameTurn(fresh,state))){
+            void apply(fresh,stamp).catch(()=>{});
+            throw Error();
+          }
+          if(fresh?.owner===id&&!(await command('leave',cursorFields())))throw Error();
+        }
+        if(!current()||pending.signal.aborted)throw Error();
+        if(slot)sessionStorage.setItem(roomKey,String(slot));
+        else sessionStorage.removeItem(roomKey);
+        suspendSleeves();
+        location.reload();
+      }catch{
+        message.textContent='Could not join. Check the server version and connection, then try again.';
+        join.disabled=selection.disabled=false;
+      }finally{
+        clearTimeout(deadline);
+        panel.removeEventListener('close',cancel);
+      }
+    });
+    body.append(label,join,message);
   }
   body.append(button('Open a second controller',()=>{window.open('/?controller','_blank','noopener');$('panel').close();}));
 };

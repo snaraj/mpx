@@ -1,4 +1,9 @@
-"""Operator-run private development reconciliation. Only signed local Git objects."""
+"""Operator-run private development reconciliation. Only signed local Git objects.
+
+Set MPX_EXPECTED_IMAGE to the previous full pinned reference for a guarded
+channel update. Both admissions accept that reference or an already applied
+target. Leave it unset for ordinary reconciliation and initial installation.
+"""
 import argparse
 from contextlib import contextmanager
 from copy import deepcopy
@@ -15,6 +20,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = 'deploy/library.json'
+IMAGE_REF = r'localhost/mpx@sha256:[a-f0-9]{64}'
 NAME = 'library-mpx'
 MANAGER = 'mpx-development'
 OPERATOR_LOCK = f'/tmp/mpx-library-operator-{os.getuid()}.lock'
@@ -36,14 +42,16 @@ def git(*args):
     return execute('git', '--no-replace-objects', *args).decode().strip()
 
 
-def read_pin(raw):
-    def unique(pairs):
-        require(len(pairs) == len(dict(pairs)), 'Duplicate deployment pin field')
-        return dict(pairs)
+def unique(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs), 'Duplicate JSON field')
+    return obj
 
+
+def read_pin(raw):
     pin = json.loads(raw, object_pairs_hook=unique)
     require(isinstance(pin, dict) and set(pin) == {'source', 'image', 'manifest', 'archive'}, 'Missing deployment pin')
-    for key, pattern in [('source', '[a-f0-9]{40}'), ('image', 'localhost/mpx@sha256:[a-f0-9]{64}'),
+    for key, pattern in [('source', '[a-f0-9]{40}'), ('image', IMAGE_REF),
                          ('manifest', '[a-f0-9]{64}'), ('archive', '[a-f0-9]{64}')]:
         require(isinstance(pin[key], str) and re.fullmatch(pattern, pin[key]), 'Invalid '+key)
     return pin
@@ -241,13 +249,46 @@ def single_writer():
         os.close(fd)
 
 
-def reconcile(items, request, apply):
+def deployment_image(item):
+    require(isinstance(item, dict), 'Guarded deployment is missing')
+    meta = item.get('metadata')
+    require(item.get('kind') == 'Deployment' and isinstance(meta, dict) and
+            meta.get('name') == NAME and meta.get('namespace') == 'mpx',
+            'Unexpected guarded deployment')
+    containers = item
+    for key in ('spec', 'template', 'spec', 'containers'):
+        containers = containers.get(key) if isinstance(containers, dict) else None
+    require(isinstance(containers, list) and len(containers) == 1 and
+            isinstance(containers[0], dict) and containers[0].get('name') == 'mpx',
+            'Expected one MPX container')
+    image = containers[0].get('image')
+    require(isinstance(image, str) and re.fullmatch(IMAGE_REF, image), 'Invalid deployment image')
+    return image
+
+
+def admission(items, request, expected_image=None):
+    # A guarded channel transition may resume a rollout that already wrote
+    # the desired digest, but must never adopt a missing or divergent base.
+    if expected_image is not None:
+        require(isinstance(expected_image, str) and re.fullmatch(IMAGE_REF, expected_image),
+                'Invalid expected image')
     preflight(request)
     plan = []
     for item in items:
         kind = item['kind']
         target = 'get '+kind.lower()+' '+NAME
         old = request(target+' --ignore-not-found --show-managed-fields')
+        if kind == 'Deployment' and expected_image is not None:
+            require(deployment_image(old) in (expected_image, deployment_image(item)),
+                    'Deployment image differs from the guarded channel')
+            # Bind both server dry-run and apply to the very read that passed
+            # the image guard. A concurrent write must conflict, even on a
+            # retry already at the desired digest. Never mutate the chart.
+            version = old['metadata'].get('resourceVersion')
+            require(isinstance(version, str) and version.strip('0') and version.isprintable()
+                    and not any(c.isspace() for c in version), 'Invalid deployment resourceVersion')
+            item = deepcopy(item)
+            item['metadata']['resourceVersion'] = version
         if old:
             owner(old)
             if kind == 'NetworkPolicy':
@@ -256,19 +297,56 @@ def reconcile(items, request, apply):
         verify(item, request(cmd+' --dry-run=server', item))
         plan.append((target, cmd, item))
     print('Admission passed for the policy and deployment', flush=True)
+    return plan
+
+
+def reconcile(items, request, apply, *, transport=None, pin=None, force_import=False, expected_image=None):
+    plan = admission(items, request, expected_image)
     if not apply:
         return
+    if pin is not None and (force_import or not image_cached(transport, pin['image'])):
+        promote(transport, pin)
+        # Import can take minutes. Recheck placement, ownership and admission
+        # before writing. A verified cache hit uses the original plan once.
+        plan = admission(items, request, expected_image)
     for target, cmd, item in plan:
         verify(item, request(cmd, item))
         verify(item, request(target))
         print(item['kind'], 'converged', flush=True)
 
 
+def verify_image(transport, ref):
+    # Query just this image. A CRI error, tag, ID or substring is never
+    # evidence of a cache miss or permission to import an archive.
+    require(re.fullmatch(IMAGE_REF, ref), 'Invalid image')
+    raw = execute(transport, 'run', f"sudo -n crictl inspecti '{ref}'")
+    reply = json.loads(raw, object_pairs_hook=unique)
+    status = reply.get('status') if isinstance(reply, dict) else None
+    digests = status.get('repoDigests') if isinstance(status, dict) else None
+    require(isinstance(digests, list) and ref in digests and
+            all(isinstance(d, str) and re.fullmatch(r'[^@\s]+@sha256:[a-f0-9]{64}', d) for d in digests),
+            'Unable to verify pinned CRI image')
+
+
+def image_cached(transport, ref):
+    require(re.fullmatch(IMAGE_REF, ref), 'Invalid image')
+    # Only a successful, exact-name containerd lookup can authorize import.
+    # Emit an explicit miss remotely so empty/truncated transport output fails.
+    command = f"""sudo -n ctr -n k8s.io images ls --quiet 'name=="{ref}"' && echo complete"""
+    result = execute(transport, 'run', command)
+    if result == b'complete\n':
+        return False
+    require(result == (ref+'\ncomplete\n').encode(), 'Unknown node image state')
+    verify_image(transport, ref)
+    return True
+
+
 def promote(transport, pin):
-    # Only lowercase hex inputs validated above reach the remote shell.
+    # The signed pin supplies only hex values and the exact MPX digest ref.
+    require(re.fullmatch(IMAGE_REF, pin['image']), 'Invalid image')
     source = pin['source']
     checksum = hashlib.sha256(execute('git', '--no-replace-objects', 'archive', '--format=tar', source)).hexdigest()
-    command = """
+    command = r"""
 set -eu
 cd "$HOME/.local/share/mpx/builds"
 for stage in "$1".????????; do
@@ -278,7 +356,7 @@ for stage in "$1".????????; do
     test -f source.tar && test ! -L source.tar &&
     test -f image.tar && test ! -L image.tar &&
     test -f smoke.ok && test ! -L smoke.ok &&
-    printf '%s\\n' "$1" "$2" "$3" "$4" | cmp -s - smoke.ok &&
+    printf '%s\n' "$1" "$2" "$3" "$4" | cmp -s - smoke.ok &&
     echo "$2  source.tar" | sha256sum --check --status &&
     echo "$3  image.tar" | sha256sum --check --status
   ) || continue
@@ -287,7 +365,8 @@ for stage in "$1".????????; do
   digest=${ref#*@}
   tag="localhost/mpx:$1"
   present() {
-    sudo -n ctr -n "$1" images ls | awk -v tag="$2" -v d="$digest" '$1==tag && $3==d {found=1}END{exit !found}'
+    rows=$(sudo -n ctr -n "$1" images ls "name==\"$2\"") || exit 1
+    printf '%s\n' "$rows" | awk -v tag="$2" -v d="$digest" '$1==tag && $3==d {found=1}END{exit !found}'
   }
   present mpx-dev "$ref" || exit 1
   sudo -n ctr -n k8s.io images import --digests --local image.tar >/dev/null 2>&1
@@ -296,13 +375,13 @@ for stage in "$1".????????; do
     sudo -n ctr -n k8s.io images tag "$tag" "$ref"
   fi
   present k8s.io "$ref" || exit 1
-  sudo -n crictl inspecti "$ref" | jq -e --arg ref "$ref" '.status.repoDigests | index($ref) != null' >/dev/null
-  exit $?
+  exit 0
 done
 exit 1
 """
-    execute(transport, 'run', f"/bin/sh -s -- {source} {checksum} {pin['archive']} {pin['image']}",
+    execute(transport, 'run', f"/bin/sh -s -- {source} {checksum} {pin['archive']} '{pin['image']}'",
             data=command.encode(), timeout=150)
+    verify_image(transport, pin['image'])
     print('Pinned ARM64 image verified in the node image store', flush=True)
 
 
@@ -323,9 +402,13 @@ def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--apply', action='store_true', help='apply after admission checks')
     parser.add_argument('--watch', action='store_true', help='repeat until stopped or first failure')
-    parser.add_argument('--promote', action='store_true', help='import verified local image before rollout')
+    images = parser.add_mutually_exclusive_group()
+    images.add_argument('--promote', action='store_true', help='import verified local image before rollout')
+    images.add_argument('--ensure-image', action='store_true',
+                        help='verify the pinned image and import only on a confirmed miss (requires --apply)')
     args = parser.parse_args()
     require(not args.promote or (args.apply and not args.watch), 'Use --promote with one rollout')
+    require(not args.ensure_image or args.apply, 'Use --ensure-image with --apply')
     require(not args.watch or args.apply, 'Watch requires --apply')
     transport = os.environ['MPX_TRANSPORT']
     require(Path(transport).is_absolute() and os.access(transport, os.X_OK), 'Private transport required')
@@ -333,15 +416,14 @@ def run():
     def request(cmd, obj=None):
         body = json.dumps(obj).encode() if obj else b''
         raw = execute(transport, 'run', 'kubectl -n mpx '+cmd+' -o json', data=body)
-        return json.loads(raw) if raw.strip() else None
+        return json.loads(raw, object_pairs_hook=unique) if raw.strip() else None
 
     while True:
         pin = verify_git(os.environ['MPX_HEAD'], os.environ['MPX_SIGNERS'])
         items = render(pin)
-        if args.promote:
-            reconcile(items, request, False)
-            promote(transport, pin)
-        reconcile(items, request, args.apply)
+        reconcile(items, request, args.apply, transport=transport,
+                  pin=pin if args.promote or args.ensure_image else None, force_import=args.promote,
+                  expected_image=os.environ.get('MPX_EXPECTED_IMAGE'))
         if args.apply:
             execute(transport, 'run', 'kubectl -n mpx rollout status deployment/'+NAME+' --timeout=180s',
                     timeout=200)

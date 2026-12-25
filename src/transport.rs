@@ -95,7 +95,11 @@ impl Frame {
 pub fn reply(engine: &Engine, line: &[u8]) -> Frame {
     let run = || -> Result<Frame> {
         let req = json::parse(std::str::from_utf8(line).map_err(|_| "invalid")?)?;
-        match crate::catalog::string(&req, "op")? {
+        let op = crate::catalog::string(&req, "op")?;
+        if !matches!(op, "state" | "control") {
+            crate::room::session_slot(&req, op)?;
+        }
+        match op {
             CAPABILITY => Ok(success(VERSION.into()).into()),
             READ => Frame::audio(&req, engine.audio(&req)?),
             _ => Ok(success(engine.request(&req)?).into()),

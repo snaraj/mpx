@@ -1,32 +1,63 @@
 # Private preview delivery
 
-The preview is a testable subset of MPX. Attaching files to a release, verifying the player, and proving a live deployment are separate steps. Never include the operator's installed app, development ZIP, catalog, staging archive, private settings, diagnostic logs or personal media in the release.
+The preview is a testable subset of MPX. Attaching files to a release, verifying the player, and proving a live deployment are separate steps. Never include the operator's installed app, development ZIP, catalog, staging directory, source tar, private settings, diagnostic logs or personal media in the release.
 
 ## Build on a trusted Mac
 
-Use a clean, locally reviewed revision and the prerequisites in [CI](ci.md). Configure the private delivery environment there. Set `MPX_HEAD` to the full signed source revision and `MPX_BASE` to its reviewed base. Run the following in the repository root.
+For each approved release merge, include a fresh **Apple Silicon Mac ZIP** built from the exact signed source. Keep the configured app installed separately. Use a clean Apple Silicon checkout and the prerequisites in [CI](ci.md). Configure the private delivery environment there. Set `MPX_HEAD` to the full signed source revision, `MPX_BASE` to its reviewed base and `ALPHA_NUMBER` to the next unused number for this version. Run the following in the repository root.
 
 ```sh
 unset MPX_NATIVE_INDEX MPX_NATIVE_TRANSPORT MPX_NATIVE_NOTES MPX_NATIVE_IMPORT
-make candidate ALPHA_NUMBER=1
+make candidate ALPHA_NUMBER="$ALPHA_NUMBER"
 ```
 
 The workflow runs the source, chart, graphical, restore and isolated ARM64 checks before packaging. It uses the local operator connection. No hosted runner, registry upload, remote trigger or deployment is required. The script reads a fresh Git archive and creates a separate Mac app with its own bundle identifier. The application version matches the server protocol. The tag adds a SemVer prerelease suffix. Increase the number for every published preview of that version.
 
-The output directory is `.local/v<VERSION>-alpha.<NUMBER>-<FIRST_12_COMMIT_DIGITS>`. Existing candidates are never overwritten. Save the printed SHA256SUMS digest independently as EXPECTED. Verify again on the same Mac architecture with the same revision checked out.
+The output directory is `.local/v<VERSION>-alpha.<NUMBER>-<FIRST_12_COMMIT_DIGITS>`. Existing candidates are never overwritten. Set `CANDIDATE` to that directory. Save the printed SHA256SUMS digest independently as `EXPECTED`. Verify again on the same Mac architecture with the same revision checked out.
 
 ```sh
 python3 -IB tools/distribute.py "$MPX_HEAD" --number "$ALPHA_NUMBER" --verify "$CANDIDATE" --expected "$EXPECTED"
 (cd "$CANDIDATE" && shasum -a 256 -c SHA256SUMS)
 ```
 
-The release contains a local Mac build, a standalone HTML player, two Helm packages, a revision manifest and checksums. The verifier checks archive paths, app contents and identity, the local signature, portable bytes against source and both charts against the reviewed manifests. It does not execute a downloaded binary. A matching checksum file alone cannot authenticate a download. Keep an independently verified digest and compare the source tree with the approved PR before publication. The Mac signature is ad hoc. There is no notarization or developer identity attestation.
+## Optional Linux image and illustrated guide
+
+The default build keeps six files. For an authorized eight-file release, run the same delivery checks and use this packaging command **instead of** creating the six-file candidate. Set `EXTRAS` to a dedicated real directory with exactly two regular, unlinked files. Include the leading `v` in the tag, for example `v0.3.0-alpha.5`.
+
+```sh
+python3 -IB tools/distribute.py "$MPX_HEAD" --number "$ALPHA_NUMBER" --extras "$EXTRAS"
+```
+
+- `MPX-<TAG>-linux-arm64.tar` is the unchanged, previously verified OCI archive (up to 40 MiB). The **Linux ARM64 server and CLI** are in the image. The packager checks the complete tar SHA-256 against `archive` in the reviewed revision's `deploy/library.json`. Release notes identify the pin's image source separately. This does not rebuild the image or establish deployment.
+- `MPX-<TAG>-guide.zip` is the **illustrated guide**. Unzip locally and open `index.html` or the Markdown guide. Keep all files at the ZIP root with simple ASCII names. Include UTF-8 `.html` or `.md` documents (up to 1 MiB each), static `.png` screenshots (up to 16 MiB each) and optionally one `walkthrough.webm`. Use stored or deflated entries without comments, extra fields or links to external content. Limit the ZIP to 128 files and 96 MiB both compressed and expanded. Review text, screenshots and the entire recording for private content. The WebM check covers the EBML signature only.
+
+Pass `--extras` only when building. Verification and notes detect the pair automatically and reject incomplete sets. Keep all other staging materials private.
+
+## Choose a download
+
+- **Mac** — `MPX-<TAG>-macOS-arm64.zip` contains a separate [local app](macos.md#start-without-private-configuration) for macOS 13+ on Apple Silicon. Unzip into its own folder, open MPX.app and choose your music folder. It has an ad hoc signature and no notarization or developer identity attestation. macOS may block it.
+- **Browser** — open `MPX-<TAG>-portable.html` in a browser that runs JavaScript from local files. Choose your own files. File previews may be static. Codec, folder and [offline storage support](portable.md) vary.
+- **Operators** — `mpx-<CHART_VERSION>.tgz` packages the service chart. `mpx-storage-<STORAGE_CHART_VERSION>.tgz` packages optional storage claims. Supply the image and private configuration separately.
+- **Verification** — `release.json` identifies the source, version, build and platform. Compare `shasum -a 256 SHA256SUMS` against an independently trusted digest before checking all five or seven listed files. The verifier checks archive paths, app identity, architecture, local signature, portable bytes and both charts against source without executing the downloaded binary.
+
+## Prepare the merge notes
+
+Keep the signed source checked out. Once the merge object is available locally, set `MERGE_SHA` to its full commit ID and `NOTES` to a new file such as `.local/alpha-5.md` outside the candidate. Run the following before preparing the release.
+
+```sh
+python3 -IB tools/distribute.py "$MPX_HEAD" --number "$ALPHA_NUMBER" \
+  --verify "$CANDIDATE" --expected "$EXPECTED" --notes "$NOTES" --merge "$MERGE_SHA"
+```
+
+This repeats verification and requires a two-parent merge with the signed source as its second parent and the exact same tree. It creates the notes exclusively. The first heading supplies the title. Operators can prepend a reviewed summary in a separate publication draft. Preserve the generated download table, checksum and commit IDs. Keep the notes outside the candidate. These local commands do not create tags, publish, install the app or tell you which version is running.
+
+For local nightly candidates use `python3 -IB tools/distribute.py "$MPX_HEAD" --channel nightly --number "$N"` and include the same channel on verification. The tag is `v<VERSION>-nightly.<N>`. Alpha remains the default. The neutral app has a separate build sequence per application version. Its first build component spans 100–199 for nightly and 200–299 for alpha. The remaining components encode the last four digits of the number in pairs. For example, alpha.5 uses `200.0.5`. Only the disposable archive copy of the plist changes. Verify older candidates with the verifier at their original source revision.
 
 ## Publish and verify
 
-Use only the private repository and an owner-authorized prerelease. Check there is no previous tag with this name. Target the approved merge whose Git tree matches the signed head. Record the exact source revision, merge commit, checks and platform limitations. Include only the six verified files. Download the attached files again into a fresh private directory and repeat verification. Do not reuse a published tag or overwrite assets.
+Use only the private repository and an owner-authorized prerelease. Check there is no previous tag with this name. Target the approved merge whose Git tree matches the signed head. Record the exact source revision, merge commit, checks and platform limitations. Include exactly the six or eight verified files. Download the attached files again into a fresh private directory and repeat verification. Do not reuse a published tag or overwrite assets.
 
-Keep optional [Android](android.md) builds separate until built, signed and tested on a device. The [ARM64 service](container.md) remains in private staging. A chart does not include a container image or generate storage credentials.
+Keep optional [Android](android.md) builds separate until built, signed and tested on a device. The [ARM64 service](container.md) is a separate download only in the eight-file release. A chart does not include a container image or generate storage credentials.
 
 ## Alpha acceptance
 

@@ -56,7 +56,7 @@ async function queuePlayback(browser,fixture){
     // with the first scheduled source. The bridge counts bytes before the
     // response reaches the reader, so wait for both sides of the transfer.
     const url=origin+'/audio/'+b.id+'/'+b.sha256+'/'+b.size;
-    const [last,selected]=await Promise.all([
+    const [,selected]=await Promise.all([
       page.waitForResponse(r=>r.url()===url&&r.status()===206&&
         r.headers()['content-range']?.endsWith('-'+(b.size-1)+'/'+b.size)),
       (async()=>{
@@ -69,7 +69,19 @@ async function queuePlayback(browser,fixture){
         return selected;
       })()
     ]);
-    await last.finished();
+    // A fulfilled response can lack Chromium's requestfinished event.
+    // Wait for the page to receive the full byte count before pressing
+    // Next. Playback and the second reads assertion check cache reuse.
+    try{
+      await page.waitForFunction(({url,size})=>performance.getEntriesByName(url,'resource')
+        .reduce((sum,entry)=>sum+entry.decodedBodySize,0)===size,{url,size:b.size});
+    }catch(error){
+      if(error.name!=='TimeoutError')throw error;
+      const sizes=await page.evaluate(url=>performance.getEntriesByName(url,'resource')
+        .map(entry=>entry.decodedBodySize),url);
+      throw Error('Warm-up delivered '+sizes.reduce((sum,n)=>sum+n,0)+' of '+b.size+
+        ' bytes across '+sizes.length+' responses',{cause:error});
+    }
     const skipped=await command(page,'next','#next');
     assert.deepEqual(skipped.queue,[b.id,a.id,b.id]);
     assert.equal(skipped.occurrence,selected.occurrence+1);
@@ -490,6 +502,7 @@ async function run(){
   const browser=await chromium.launch({headless:true,chromiumSandbox:true,env:childEnv(),
     args:['--mute-audio','--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND']});
   try{
+    console.log('Starting indexed queue playback with offline graph');
     await queuePlayback(browser,fixture);
     await mediaControls(browser,fixture);
     await editedJoin(browser,fixture);

@@ -1,5 +1,9 @@
 # MPX 0.3.0
 
+[Five-minute start and illustrated guide](docs/guide.html) · [Updates](docs/updates.md) · [Session CLI](docs/continuity.md#agent-cli) · [Project brief](docs/project.md)
+
+For screenshots and the silent walkthrough, unpack the matching guide ZIP and open index.html. The source template references captures generated at release time.
+
 MPX is a private music player for collections you own. Pick a sleeve, compare editions, follow the credits, build a playlist or take a verified copy offline. The same Rust program indexes a local folder and serves a private hosted library.
 
 The [private preview workflow](docs/release.md) lists the required evidence for a complete alpha. The neutral Mac build prompts for a music folder the first time it opens. It stores its catalog separately. Operator-configured copies still open their existing source.
