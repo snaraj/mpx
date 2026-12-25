@@ -18,7 +18,7 @@ const roomSlot=(()=>{
     return /^[1-8]$/.test(value)?Number(value):0;
   }catch{return 0;}
 })();
-let generationChanged=false;
+let rejoinReason='';
 function sessionReply(result,slot){
   return result?.session===slot&&Number.isSafeInteger(result.rev)&&result.rev>=0&&
     typeof result.session_rev==='string'&&/^[a-f0-9]{32}[.][0-9]+$/.test(result.session_rev)&&
@@ -54,11 +54,11 @@ let state={rev:-1,queue:[]},recoverLibrary=false,isLocal=false,busy=false,timer,
 let appliedRev=-1,loadedOccurrence,pendingPause=null,pendingEnd=null,preparing=null;
 const preparations=new Map();
 const sameTurn=(a,b)=>a.owner===b.owner&&a.occurrence===b.occurrence&&a.track===b.track;
-const ownsTurn=()=>!isLocal&&state.owner===id&&state.playing&&!pendingPause;
+const ownsTurn=()=>!rejoinReason&&!isLocal&&state.owner===id&&state.playing&&!pendingPause;
 const loadedTurn=()=>current?.id===state.track&&loadedOccurrence===state.occurrence;
 const awaitingStart=()=>ownsTurn()&&(!loadedTurn()||!!preparing||!!pendingEnd);
-const remote=()=>state.owner&&state.owner!==id&&!isLocal;
-const ownsSource=()=>!isLocal&&state.owner===id&&loadedTurn();
+const remote=()=>!rejoinReason&&state.owner&&state.owner!==id&&!isLocal;
+const ownsSource=()=>!rejoinReason&&!isLocal&&state.owner===id&&loadedTurn();
 const checkpoint=()=>state.position_ms??0;
 const cursorFields=()=>({track:state.track,occurrence:state.occurrence});
 let lastReport=-Infinity,alignment=null,alignedSource='',scrub=null,scrubTimer;
@@ -328,13 +328,30 @@ function connected(value) {
   $('connection').classList.toggle('online',value);
   $('connection').querySelector('b').textContent=value?($('connection').dataset.library||'Connected'):'Offline';
 }
+function requireRejoin(reason){
+  if(rejoinReason)return;
+  rejoinReason=reason;
+  // Invalidate every outstanding read, preparation and audio start for the
+  // expired lease. Saved playback has its own clock and needs no server.
+  if(!isLocal){
+    ++loading;
+    outputLease=pendingEnd=pendingPause=null;
+    cancelPreparation();
+    cancelScrub();
+    stopOutput('interrupted');
+    releaseNative();
+    updateControls();
+  }
+  notify(reason);
+}
 async function call(op,data={},signal) {
   const scoped=roomSlot&&(op==='state'||op==='control');
   if(scoped){
+    if(rejoinReason)throw Error(rejoinReason);
     data={...data,session:roomSlot};
     if(data.client===null)delete data.client;
     if(op==='control'){
-      if(generationChanged||data.rev!==state.rev||!sessionReply(state,roomSlot))throw Error('Rejoin this session in Playback.');
+      if(data.rev!==state.rev||!sessionReply(state,roomSlot))throw Error('Rejoin this session in Playback.');
       delete data.rev;
       data.session_rev=state.session_rev;
     }
@@ -348,11 +365,18 @@ async function call(op,data={},signal) {
     throw error;
   }
   if(scoped){
-    if(!sessionReply(message.result,roomSlot))throw Error('Session unavailable.');
-    if(state.session_rev&&state.session_rev.split('.')[0]!==message.result.session_rev.split('.')[0]){
-      generationChanged=true;
-      throw Error('Session ended. Rejoin in Playback.');
+    const reply=message.result;
+    if(!sessionReply(reply,roomSlot)){
+      // A pre-session server can ignore the slot and return its shared queue.
+      // Never adopt its revision or send a departure against that queue.
+      if(op==='state'&&Number.isSafeInteger(reply?.rev)&&Array.isArray(reply.queue)&&
+         !('session' in reply)&&!('session_rev' in reply))
+        requireRejoin('Numbered sessions unavailable. Choose Shared queue in Playback.');
+      throw Error(rejoinReason||'Session unavailable.');
     }
+    if(state.session_rev&&state.session_rev.split('.')[0]!==reply.session_rev.split('.')[0])
+      requireRejoin('Server restarted. Rejoin in Playback.');
+    if(rejoinReason)throw Error(rejoinReason);
   }
   return message.result;
 }
@@ -1192,6 +1216,7 @@ function settle(){
   else if(pendingEnd&&ownsTurn()&&sameTurn(pendingEnd,state))void adjacent(1,true);
 }
 async function apply(nextState,stamp,force=false,explicitPlay=false){
+  if(rejoinReason)return;
   if(stamp.number<=reconcileAfter||nextState.rev<state.rev||
      (nextState.rev===state.rev&&(nextState.position_seq??0)<(state.position_seq??0)))return;
   if(remaining(stamp)<=0){checkOutput();return;}
@@ -1587,7 +1612,7 @@ $('device').onclick=()=>{
       $('panel').close();
     }));
   }
-  if($('connection').dataset.library!=='Local library'&&!isLocal){
+  if($('connection').dataset.library!=='Local library'&&(!isLocal||roomSlot)){
     const selection=el('select'), label=el('label','Listening session ');
     selection.id='listeningSession';
     for(let i=0;i<=8;i++){
@@ -1597,13 +1622,14 @@ $('device').onclick=()=>{
     }
     selection.value=String(roomSlot);
     label.append(selection);
-    const message=el('p',generationChanged?'Server restarted. Rejoin to start a new session.':
+    if(isLocal)body.append(el('p','Joining a session stops this offline copy.'));
+    const message=el('p',rejoinReason||
       'Choose the same session on another player to share a queue. Numbered queues clear when the server restarts.');
     message.setAttribute('role','status');
     const join=button('Join session',async()=>{
       const slot=Number(selection.value);
       if(!Number.isInteger(slot)||slot<0||slot>8)return;
-      if(slot===roomSlot&&!generationChanged&&online)return;
+      if(slot===roomSlot&&!rejoinReason&&online)return;
       if(changing){
         message.textContent='Playback is changing. Try again when it settles.';
         return;
@@ -1626,7 +1652,7 @@ $('device').onclick=()=>{
         if(!current()||pending.signal.aborted)throw Error();
         // A reload gets a new controller identity. Release even a paused
         // lease so a quick return cannot send Play to the departed window.
-        if(!generationChanged){
+        if(!rejoinReason){
           // A control may have committed even if its reply was lost. Stop
           // local commands during the read. When a newer turn is observed,
           // reconcile before allowing the user to retry the switch.
@@ -1635,13 +1661,18 @@ $('device').onclick=()=>{
           let fresh;
           changing=true;
           try{fresh=await call('state',{client:id},pending.signal);}
+          catch(error){
+            // This read may be the first evidence of a rollback. Only an
+            // explicit return to Shared can proceed without a scoped reply.
+            if(slot||!rejoinReason)throw error;
+          }
           finally{changing=false;}
           if(!current()||pending.signal.aborted)throw Error();
-          if(fresh.rev!==state.rev||!sameTurn(fresh,state)){
+          if(fresh&&(fresh.rev!==state.rev||!sameTurn(fresh,state))){
             void apply(fresh,stamp).catch(()=>{});
             throw Error();
           }
-          if(fresh.owner===id&&!(await command('leave',cursorFields())))throw Error();
+          if(fresh?.owner===id&&!(await command('leave',cursorFields())))throw Error();
         }
         if(!current()||pending.signal.aborted)throw Error();
         if(slot)sessionStorage.setItem(roomKey,String(slot));
