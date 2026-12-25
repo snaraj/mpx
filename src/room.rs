@@ -9,6 +9,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_QUEUE: usize = 500;
@@ -246,7 +247,7 @@ impl Store {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Room {
     rev: u64,
     track: Option<String>,
@@ -434,9 +435,6 @@ impl Room {
         available: impl Fn(&str) -> bool,
     ) -> Result<()> {
         let field = |key| req.get(key).ok_or("invalid");
-        if integer(field("rev")?) != Some(self.rev) {
-            return Err("changed");
-        }
         let action = field("action")?.as_str().ok_or("invalid")?;
         if action == "take"
             && (req.get("track").is_some() || req.get("occurrence").is_some())
@@ -639,15 +637,104 @@ pub fn request(dir: &Path, req: &Value, available: impl Fn(&str) -> bool) -> Res
     })
 }
 
+// The proxy's workers share a process. Pin the directory so inode reuse
+// cannot attach a replacement library to a previous library's queue.
+const MAX_SLOTS: u64 = 8;
+const MAX_SESSIONS: usize = 32;
+static SESSIONS: Mutex<Vec<Session>> = Mutex::new(Vec::new());
+
+struct Session {
+    _dir: File,
+    library: String,
+    slot: u64,
+    generation: String,
+    room: Room,
+}
+
+impl Session {
+    fn revision(&self) -> String {
+        format!("{}.{}", self.generation, self.room.rev)
+    }
+
+    fn apply(
+        &mut self,
+        req: &Value,
+        command: Option<&str>,
+        now: f64,
+        available: impl Fn(&str) -> bool,
+    ) -> Result<Value> {
+        // Keep lease expiry even when the pending edit loses its revision.
+        let poller = req
+            .get("client")
+            .and_then(Value::as_str)
+            .filter(|_| command.is_none());
+        self.room.lease(poller, now)?;
+        if let Some(client) = command {
+            if req.get("session_rev").and_then(Value::as_str) != Some(self.revision().as_str()) {
+                return Err("changed");
+            }
+            let mut next = self.room.clone();
+            next.control(req, client, now, available)?;
+            self.room = next;
+        }
+        let mut reply = self.room.value(false);
+        if let Value::Object(fields) = &mut reply {
+            fields.insert("session".into(), self.slot.into());
+            fields.insert("session_rev".into(), self.revision().into());
+        }
+        Ok(reply)
+    }
+}
+
+pub(crate) fn session_slot(req: &Value, op: &str) -> Result<Option<u64>> {
+    if ["session_id", "sessionId", "sessionRev"]
+        .iter()
+        .any(|key| req.get(key).is_some())
+    {
+        return Err("invalid");
+    }
+    let revision = req.get("session_rev");
+    let Some(slot) = req.get("session") else {
+        return if revision.is_none() {
+            Ok(None)
+        } else {
+            Err("invalid")
+        };
+    };
+    // A legacy server ignores extra fields. Omit its required control
+    // revision so even a reconnect to an older server cannot edit room.json.
+    if req.get("rev").is_some() {
+        return Err("invalid");
+    }
+    match op {
+        "state" if revision.is_none() => {
+            if let Some(client) = req.get("client") {
+                id(client)?;
+            }
+        }
+        "control"
+            if revision
+                .and_then(Value::as_str)
+                .is_some_and(|s| (1..=53).contains(&s.len())) => {}
+        _ => return Err("invalid"),
+    }
+    slot.as_u64()
+        .filter(|s| (1..=MAX_SLOTS).contains(s))
+        .map(Some)
+        .ok_or("invalid")
+}
+
 fn transact(
     dir: &Path,
     req: &Value,
     available: impl Fn(&str) -> bool,
     clock: impl FnOnce() -> Result<f64>,
 ) -> Result<Value> {
-    let command = match req.get("op").and_then(Value::as_str) {
-        Some("state") => None,
-        Some("control") if req.get("action").is_some() => {
+    let op = req.get("op").and_then(Value::as_str).ok_or("invalid")?;
+    let slot = session_slot(req, op)?;
+    let command = match op {
+        "state" => None,
+        "control" if req.get("action").is_some() => {
             Some(id(req.get("client").ok_or("invalid")?)?)
         }
         _ => return Err("invalid"),
@@ -660,6 +747,33 @@ fn transact(
         _ => return Err("changed"),
     }
     let saved = Store::load(&store.dir)?;
+    if let Some(slot) = slot {
+        let library = crate::storage::identity(&store.dir.metadata().map_err(|_| IO)?);
+        // Lock order is always room.lock then SESSIONS. No session files.
+        let mut sessions = SESSIONS.lock().map_err(|_| IO)?;
+        let now = clock()?;
+        let session = match sessions
+            .iter_mut()
+            .find(|s| s.library == library && s.slot == slot)
+        {
+            Some(session) => session,
+            None if command.is_some() => return Err("changed"),
+            None => {
+                if sessions.len() >= MAX_SESSIONS {
+                    return Err("busy");
+                }
+                sessions.push(Session {
+                    _dir: store.dir.try_clone().map_err(|_| IO)?,
+                    library,
+                    slot,
+                    generation: crate::storage::nonce()?,
+                    room: Room::default(),
+                });
+                sessions.last_mut().ok_or(IO)?
+            }
+        };
+        return session.apply(req, command, now, available);
+    }
     let new = saved.is_none();
     let mut room = saved.unwrap_or_default();
     // Read the clock under lock: a waiting process must not appear to predate
@@ -674,6 +788,9 @@ fn transact(
         store.save(&room, DATA, new)?;
     }
     if let Some(client) = command {
+        if integer(req.get("rev").ok_or("invalid")?) != Some(room.rev) {
+            return Err("changed");
+        }
         room.control(req, client, now, available)?;
         store.save(&room, DATA, new)?;
     }
@@ -750,6 +867,140 @@ mod tests {
 
     fn queue(items: &[&str]) -> Value {
         Value::Array(items.iter().copied().map(Value::from).collect())
+    }
+
+    fn scoped(slot: u64, state: Option<&Value>, mut req: Value) -> Value {
+        if let Value::Object(fields) = &mut req {
+            fields.insert("session".into(), slot.into());
+            if let Some(state) = state {
+                fields.remove("rev");
+                fields.insert(
+                    "session_rev".into(),
+                    state.get("session_rev").unwrap().clone(),
+                );
+            }
+        }
+        req
+    }
+
+    fn poll(slot: u64) -> Value {
+        scoped(slot, None, object([("op", "state".into())]))
+    }
+
+    #[test]
+    fn independent_session_queues_leases_and_paused_takeover() {
+        let dir = Fixture::new();
+        let default = dir
+            .run(
+                1.,
+                command(0, "legacy", "enqueue", [("track", "saved".into())]),
+            )
+            .unwrap();
+        let disk = fs::read(dir.0.join("room.json")).unwrap();
+        let begin = |slot, owner, items: &[&str]| {
+            let state = dir.run(1., poll(slot)).unwrap();
+            assert_eq!(state.get("session"), Some(&slot.into()));
+            dir.run(
+                1.,
+                scoped(
+                    slot,
+                    Some(&state),
+                    command(0, owner, "sequence", [("tracks", queue(items))]),
+                ),
+            )
+            .unwrap()
+        };
+        let a = begin(1, "one", &["t", "u", "u"]);
+        let b = begin(2, "two", &["t", "v"]);
+        let pause = command(
+            0,
+            "one",
+            "pause",
+            [
+                ("track", "t".into()),
+                ("occurrence", 1u64.into()),
+                ("position_ms", 4200u64.into()),
+            ],
+        );
+        assert_eq!(
+            dir.run(2., scoped(2, Some(&a), pause.clone())),
+            Err("changed")
+        );
+        let paused = dir.run(2., scoped(1, Some(&a), pause.clone())).unwrap();
+        assert_eq!(dir.run(2., scoped(1, Some(&a), pause)), Err("changed"));
+        let take = command(
+            0,
+            "three",
+            "take",
+            [("track", "t".into()), ("occurrence", 1u64.into())],
+        );
+        let moved = dir.run(3., scoped(1, Some(&paused), take.clone())).unwrap();
+        assert_eq!(moved.get("owner"), Some(&"three".into()));
+        assert_eq!(moved.get("position_ms"), Some(&4200u64.into()));
+        assert_eq!(moved.get("playing"), Some(&false.into()));
+        assert_eq!(moved.get("queue"), Some(&queue(&["u", "u"])));
+        assert_eq!(dir.run(3., poll(2)).unwrap(), b);
+        let live = dir.run(10., scoped(2, Some(&b), take)).unwrap();
+        assert_eq!(live.get("playing"), Some(&true.into()));
+        assert_eq!(live.get("queue"), Some(&queue(&["v"])));
+        assert!(live.get("position_ms").is_none());
+        let expired = dir.run(18., poll(1)).unwrap();
+        assert_eq!(expired.get("owner"), Some(&Value::Null));
+        assert_eq!(expired.get("position_ms"), Some(&4200u64.into()));
+        assert_eq!(dir.run(18., poll(2)).unwrap(), live);
+        assert_eq!(dir.state(18., "legacy"), default);
+        assert_eq!(fs::read(dir.0.join("room.json")).unwrap(), disk);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn scoped_wire_validation_and_library_boundaries() {
+        let dir = Fixture::new();
+        let media = Fixture::new();
+        let state = dir.0.canonicalize().unwrap();
+        crate::scan(&state, &media.0.canonicalize().unwrap(), false).unwrap();
+        let engine = crate::Engine::open(&state).unwrap();
+        let wire =
+            |req: Value| json::parse(&crate::reply(&engine, req.stringify().as_bytes())).unwrap();
+        let invalid = object([("ok", false.into()), ("error", "invalid".into())]);
+        for slot in [
+            Value::Null,
+            true.into(),
+            0u64.into(),
+            9u64.into(),
+            "1".into(),
+            "../x".into(),
+            Value::Num("1.5".into()),
+        ] {
+            assert_eq!(
+                wire(object([("op", "state".into()), ("session", slot)])),
+                invalid
+            );
+        }
+        for op in ["search", "audio_capabilities", "read_binary", "playlists"] {
+            assert_eq!(
+                wire(object([("op", op.into()), ("session", 1u64.into())])),
+                invalid
+            );
+        }
+        for key in ["sessionId", "session_id", "sessionRev", "session_rev"] {
+            assert_eq!(
+                wire(object([("op", "state".into()), (key, "1".into())])),
+                invalid
+            );
+        }
+        let first = wire(poll(8)).get("result").unwrap().clone();
+        let clear = command(0, "one", "clear", []);
+        assert_eq!(wire(scoped(8, None, clear.clone())), invalid);
+        let request = scoped(8, Some(&first), clear);
+        assert!(request.get("rev").is_none());
+        let other = Fixture::new();
+        assert_eq!(other.run(1., request.clone()), Err("changed"));
+        other.run(1., poll(8)).unwrap();
+        assert_eq!(other.run(1., request.clone()), Err("changed"));
+        assert_eq!(wire(request.clone()).get("ok"), Some(&true.into()));
+        assert_eq!(wire(request).get("error"), Some(&"changed".into()));
+        assert_eq!(dir.state(2., "legacy").get("rev"), Some(&0u64.into()));
     }
 
     #[test]
@@ -1234,8 +1485,19 @@ mod tests {
     #[test]
     fn simultaneous_controls_have_only_one_winner() {
         let dir = Fixture::new();
+        let initial = dir.run(1., poll(1)).unwrap();
+        let add = |track: &str| command(0, "x", "enqueue", [("track", track.into())]);
+        race(&dir, add("a"));
+        race(&dir, scoped(1, Some(&initial), add("b")));
+        assert_eq!(dir.state(5., "x").get("queue"), Some(&queue(&["a"])));
+        assert_eq!(
+            dir.run(5., poll(1)).unwrap().get("queue"),
+            Some(&queue(&["b"]))
+        );
+    }
+
+    fn race(dir: &Fixture, req: Value) {
         let barrier = std::sync::Barrier::new(8);
-        let req = command(0, "x", "enqueue", [("track", "a".into())]);
         std::thread::scope(|scope| {
             let handles: Vec<_> = (0..8)
                 .map(|_| {
@@ -1254,6 +1516,5 @@ mod tests {
             }
             assert_eq!(wins, 1);
         });
-        assert_eq!(dir.state(5., "x").get("queue"), Some(&queue(&["a"])));
     }
 }

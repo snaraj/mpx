@@ -37,6 +37,18 @@ async function run(engine){
     assert.equal(await p.getAttribute('#list','aria-pressed'),'true');
     await p.click('#grid');
     assert.equal(await p.getAttribute('#grid','aria-pressed'),'true');
+    await p.click('#device');
+    await p.selectOption('#listeningSession','2');
+    await Promise.all([p.waitForEvent('domcontentloaded'),p.getByRole('button',{name:'Join session'}).click()]);
+    await p.waitForSelector('.tile');
+    await p.waitForSelector('#connection.online');
+    await p.click('#list');
+    await p.locator('#tracks button[aria-label^="Queue "]').first().click();
+    await p.waitForFunction(()=>document.getElementById('queueCount').textContent==='1');
+    for(const session of [2,0,3]){
+      const reply=await bridge.call(session?{op:'state',session}:{op:'state'});
+      assert.equal(reply.result.queue.length,session===2?1:0);
+    }
     assert.deepEqual(errors,[]);
     console.log(engine.name()+' single-row collection controls and narrow-screen sort passed');
   }finally{bridge.close();await browser.close();}

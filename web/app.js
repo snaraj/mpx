@@ -9,6 +9,21 @@ import {lists} from './lists.js';
 import {explore} from './explore.js';
 const $=id=>document.getElementById(id);
 const audio=$('audio'), id=crypto.randomUUID();
+// The library and its offline store stay on the same origin. Only the playback
+// room is selected per window. A new window starts in the shared room.
+const roomKey='mpx.playback.session.v1';
+const roomSlot=(()=>{
+  try{
+    const value=sessionStorage.getItem(roomKey);
+    return /^[1-8]$/.test(value)?Number(value):0;
+  }catch{return 0;}
+})();
+let generationChanged=false;
+function sessionReply(result,slot){
+  return result?.session===slot&&Number.isSafeInteger(result.rev)&&result.rev>=0&&
+    typeof result.session_rev==='string'&&/^[a-f0-9]{32}[.][0-9]+$/.test(result.session_rev)&&
+    result.session_rev.split('.')[1]===String(result.rev);
+}
 const el=(tag,content,cls)=>{const node=document.createElement(tag);if(content!=null)node.textContent=content;if(cls)node.className=cls;return node;};
 const button=(label,fn)=>{const b=el('button',label,'action');b.onclick=fn;return b;};
 const time=value=>Number.isFinite(value)?Math.floor(value/60)+':'+String(Math.floor(value%60)).padStart(2,'0'):'–:––';
@@ -314,6 +329,16 @@ function connected(value) {
   $('connection').querySelector('b').textContent=value?($('connection').dataset.library||'Connected'):'Offline';
 }
 async function call(op,data={},signal) {
+  const scoped=roomSlot&&(op==='state'||op==='control');
+  if(scoped){
+    data={...data,session:roomSlot};
+    if(data.client===null)delete data.client;
+    if(op==='control'){
+      if(generationChanged||data.rev!==state.rev||!sessionReply(state,roomSlot))throw Error('Rejoin this session in Playback.');
+      delete data.rev;
+      data.session_rev=state.session_rev;
+    }
+  }
   const response=await fetch('/api',{method:'POST',body:JSON.stringify({op,...data}),signal});
   if(response.status===503) throw Error('Server unavailable');
   const message=await response.json();
@@ -321,6 +346,13 @@ async function call(op,data={},signal) {
     const error=Error(message.error==='changed'?'Playback changed on another device. Try again.':'Request unavailable');
     error.code=message.error;
     throw error;
+  }
+  if(scoped){
+    if(!sessionReply(message.result,roomSlot))throw Error('Session unavailable.');
+    if(state.session_rev&&state.session_rev.split('.')[0]!==message.result.session_rev.split('.')[0]){
+      generationChanged=true;
+      throw Error('Session ended. Rejoin in Playback.');
+    }
   }
   return message.result;
 }
@@ -1554,6 +1586,43 @@ $('device').onclick=()=>{
       else void command('take',cursorFields());
       $('panel').close();
     }));
+  }
+  if($('connection').dataset.library!=='Local library'&&!isLocal){
+    const selection=el('select'), label=el('label','Listening session ');
+    selection.id='listeningSession';
+    for(let i=0;i<=8;i++){
+      const option=el('option',i?'Session '+i:'Shared queue');
+      option.value=String(i);
+      selection.append(option);
+    }
+    selection.value=String(roomSlot);
+    label.append(selection);
+    const message=el('p',generationChanged?'Server restarted. Rejoin to start a new session.':
+      'Choose the same session on another player to share a queue. Numbered queues clear when the server restarts.');
+    message.setAttribute('role','status');
+    const join=button('Join session',async()=>{
+      const slot=Number(selection.value);
+      if(!Number.isInteger(slot)||slot<0||slot>8)return;
+      if(slot===roomSlot&&!generationChanged&&online)return;
+      join.disabled=selection.disabled=true;
+      try{
+        // Negotiate by reading only. An older server can ignore the slot
+        // on state requests, but must never receive a normal control rev.
+        if(slot){
+          const res=await fetch('/api',{method:'POST',body:JSON.stringify({op:'state',session:slot})});
+          const data=await res.json();
+          if(!data.ok||!sessionReply(data.result,slot))throw Error();
+        }
+        if(!generationChanged&&ownsTurn()&&!(await command('pause')))throw Error();
+        if(slot)sessionStorage.setItem(roomKey,String(slot));
+        else sessionStorage.removeItem(roomKey);
+        location.reload();
+      }catch{
+        message.textContent='Could not join. Check the server version and connection, then try again.';
+        join.disabled=selection.disabled=false;
+      }
+    });
+    body.append(label,join,message);
   }
   body.append(button('Open a second controller',()=>{window.open('/?controller','_blank','noopener');$('panel').close();}));
 };

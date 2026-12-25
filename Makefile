@@ -45,3 +45,12 @@ candidate:
 	@test -n "$(ALPHA_NUMBER)" && test -n "$(MPX_HEAD)" || { echo 'Set ALPHA_NUMBER and MPX_HEAD'; exit 1; }
 	$(MAKE) delivery
 	python3 -IB tools/distribute.py "$(MPX_HEAD)" --number "$(ALPHA_NUMBER)"
+
+# Run only from the locally trusted reviewed topic, after main has merged it.
+.PHONY: merge-candidate update-server update-mac
+merge-candidate:
+	python3 -IB tools/updates.py package --tag "$$MPX_TAG" --revision "$$MPX_HEAD" --merge "$$MPX_MERGE"
+update-server:
+	python3 -IB tools/updates.py server --tag "$$MPX_TAG" --revision "$$MPX_HEAD" --merge "$$MPX_MERGE" --previous "$$MPX_PREVIOUS"
+update-mac:
+	python3 -IB tools/updates.py mac --tag "$$MPX_TAG" --revision "$$MPX_HEAD" --merge "$$MPX_MERGE" --prefix "$$MPX_MAC_PREFIX"
