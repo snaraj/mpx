@@ -230,9 +230,12 @@ function delayed({ctx,own,gain,control,modulate},head,kind){
 }
 
 // A session-only comparison trim is always attenuation, after dynamics.
-function trim(_,head,db){
+function checkedTrim(db){
   if(!Number.isFinite(db)||db>0||db< -24)throw Error('Invalid comparison trim.');
-  head.gain.value=amplitude(db);
+  return db;
+}
+function trim(_,head,db){
+  head.gain.value=amplitude(checkedTrim(db));
   return head;
 }
 
@@ -471,28 +474,66 @@ export function rack(ctx,target,p,onFailure=()=>{}){
   return {input,update,close};
 }
 
-// Compare the same short input twice, with fresh state in separate offline
-// graphs. No playback destination, catalog identifiers, files or network I/O.
+// A constant gain commutes with both linear K-weighting stages. Use the
+// effective profile plan so inactive filters, headroom and trim agree with
+// the player. Unknown or signal-dependent stages always require rendering.
+function levelOffset(profile,rate){
+  if(!profile.enabled)return 0;
+  const stages=program(profile,rate);
+  let db=0;
+  for(const [build,data,values] of stages||[]){
+    if(!data)continue;
+    if(build===tone&&!data.length)db+=20*Math.log10(values[0]);
+    else if(build===trim)db+=checkedTrim(data);
+    else return null;
+  }
+  return db;
+}
+
+// Compare the same short input twice. No playback destination, catalog
+// identifiers, files or network I/O.
 export async function compareLevels(channels,rate,a,b,valid=()=>true){
   const frames=Math.round(3*rate);
   if(!Number.isInteger(rate)||rate<8000||rate>192000||
      channels.length!==2||channels.some(x=>!(x instanceof Float32Array)||x.length!==frames))
     throw Error('Unsupported measurement format.');
+  let dry;
   async function render(profile){
     if(!valid())throw Error('Measurement cancelled.');
-    if(!profile.enabled)return weightedLevel(channels,rate);
-    const ctx=new OfflineAudioContext(2,frames,rate);
+    const db=levelOffset(profile,rate);
+    if(db!==null)return (dry??=weightedLevel(channels,rate))+db;
+    // WebKit can lose a render quantum even on a plain buffer source.
+    // Record a dry stereo pair from the same source alongside the wet pair.
+    // If the input shifted, never offer a correction from that passage.
+    const ctx=new OfflineAudioContext(4,frames,rate);
     if(ctx.sampleRate!==rate)throw Error('Unsupported analysis rate.');
     const input=ctx.createBufferSource(),samples=ctx.createBuffer(2,frames,rate);
     for(let i=0;i<2;i++)samples.getChannelData(i).set(channels[i]);
     input.buffer=samples;
-    const graph=rack(ctx,ctx.destination,profile);
+    const wet=ctx.createChannelSplitter(2),reference=ctx.createChannelSplitter(2);
+    const output=ctx.createChannelMerger(4);
+    const graph=rack(ctx,wet,profile);
     try{
+      for(let i=0;i<2;i++){
+        wet.connect(output,i,i);
+        reference.connect(output,i,i+2);
+      }
+      output.connect(ctx.destination);
+      input.connect(reference);
       input.connect(graph.input);
       input.start();
       const out=await ctx.startRendering();
+      if(!valid())throw Error('Measurement cancelled.');
+      for(let i=0;i<2;i++){
+        const plane=out.getChannelData(i+2);
+        for(let j=0;j<frames;j++)if(plane[j]!==channels[i][j])
+          throw Error('The audio engine skipped samples. Measure again.');
+      }
       return weightedLevel([out.getChannelData(0),out.getChannelData(1)],rate);
-    }finally{input.disconnect();graph.close();}
+    }finally{
+      input.disconnect();graph.close();
+      wet.disconnect();reference.disconnect();output.disconnect();
+    }
   }
   const A=await render(a),B=await render(b);
   if(!valid())throw Error('Measurement cancelled.');
