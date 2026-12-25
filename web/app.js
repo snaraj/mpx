@@ -87,10 +87,9 @@ function confirmOutput(next,stamp){
 }
 const transfers=offlineControls({
   button,el,panel,notify,selected:()=>selected,offline:()=>view==='saved',
-  album:()=>libraryComplete&&selected?albumTracks(selected,false):null,
-  busy:value=>{
+  busy:(value,progress)=>{
     busy=value;
-    if(busy)$('download').disabled=true;
+    if(busy)downloadButton(progress,true);
     else updateControls();
   },
   detail:async(item,signal)=>{
@@ -343,13 +342,38 @@ function trackRow(track,list=false,copy=null) {
   }
   return row;
 }
+function downloadButton(label,disabled,checked=false){
+  const control=$('download');
+  control.disabled=disabled;
+  control.title=label;
+  attr(control,'label',label);
+  icon(control,checked?'check':'save');
+}
+// Match the source version even when the device copy has a local title edit.
+let indexedCopies,copiesByTrack;
+function copyStatus(t){
+  if(!t)return '';
+  if(indexedCopies!==saved){
+    copiesByTrack=new Map();
+    for(const row of saved){
+      const key=row.sourceId||row.id;
+      if(!copiesByTrack.has(key))copiesByTrack.set(key,[]);
+      copiesByTrack.get(key).push(row);
+    }
+    indexedCopies=saved;
+  }
+  const versions=copiesByTrack.get(t.id);
+  if(!versions)return '';
+  return versions.some(s=>t.sha256===''?sameVersion(t,s):s.sha256===t.sha256)?'saved':'outdated';
+}
 function updateControls(){
   transfers.update();
   const active=followsCopy()&&(isLocal?current?.id:state.track)===selected?.id&&isLocal===(view==='saved');
   const playing=remote()?state.playing:!stopped()||awaitingStart()||!!copyRequest?.resuming;
   const play=active&&playing;
   icon($('play'),play?'pause':'play');
-  $('play').querySelector('span').textContent=play?'Pause':'Play';
+  $('play').title=play?'Pause':'Play';
+  attr($('play'),'label',$('play').title);
   icon($('toggle'),playing?'pause':'play');
   attr($('toggle'),'label',playing?'Pause':'Play');
   $('device').classList.toggle('remote',Boolean(remote()));
@@ -361,13 +385,11 @@ function updateControls(){
   const offline=view==='saved';
   $('addlist').hidden=offline;
   $('playlists').title=offline?'Offline playlists':'Playlists';
-  const versions=saved.filter(s=>(s.sourceId||s.id)===selected?.id);
-  const has=offline||versions.some(s=>selected.sha256===''?sameVersion(selected,s):s.sha256===selected.sha256);
-  const outdated=versions.length&&!has;
-  if(!busy) {
-    $('download').disabled=!!has&&!offline;
-    icon($('download'),has?'check':'save');
-    $('download').querySelector('span').textContent=offline?'Edit copy':outdated?'Save new version':has?'Saved':'Save offline';
+  if(!busy){
+    const status=copyStatus(selected);
+    const label=offline?'Edit copy':status==='saved'?'Song saved · Offline options':
+      status==='outdated'?'Save new version':'Save offline';
+    downloadButton(label,!selected,offline||status==='saved');
   }
   $('toggle').dataset.output=output.active?'continuous':'native';
 }
@@ -396,9 +418,11 @@ function select(t,copy=null) {
   updateControls();
   if(!t)return;
   $('album').textContent=copy?copy.list.name:t.album;
+  $('album').title=[t.album,t.edition].filter(Boolean).join(' · ');
   $('artist').textContent=copy?t.artist:t.album_artist;
-  $('edition').textContent=copy?'Offline playlist · '+(copy.index+1)+' of '+copy.rows.length:
-    [t.edition||'Album',t.year].filter(Boolean).join('  /  ');
+  $('year').textContent=t.year?.trim()||'';
+  $('edition').hidden=!copy;
+  $('edition').textContent=copy?'Offline playlist · '+(copy.index+1)+' of '+copy.rows.length:'';
   cover($('hero'),t);
   const tracks=copy?copy.rows:albumTracks(t,view==='saved');
   const index=tracks.length>smallCatalog?tracks.findIndex(row=>row.id===t.id):0;
@@ -1289,7 +1313,34 @@ function edit(t) {
 $('download').onclick=()=>{
   if(!selected||busy)return;
   if(view==='saved')return edit(selected);
-  void transfers.batch([selected]);
+  // Pin both choices to the displayed recording even if playback advances.
+  const song=selected,tracks=libraryComplete?albumTracks(song,false):[];
+  const status=copyStatus(song),stored=tracks.filter(t=>copyStatus(t)==='saved').length;
+  const body=panel('Save offline');
+  function choice(id,label,description,items,disabled){
+    const action=button(label,()=>{
+      $('panel').close();
+      void transfers.batch(items);
+    });
+    action.id=id;
+    action.disabled=disabled;
+    const note=el('small',description);
+    note.id=id+'-detail';
+    attr(action,'label',label);
+    attr(action,'describedby',note.id);
+    action.append(note);
+    body.append(action);
+    return action;
+  }
+  const one=choice('saveSong','Save selected song',[song.title,song.artist,
+    status==='saved'?'Already saved':status==='outdated'?'Save new version':''].filter(Boolean).join(' · '),
+    [song],status==='saved');
+  const albumStatus=!tracks.length?'Collection not fully loaded':stored===tracks.length?
+    'Already saved':stored+' of '+count(tracks.length,'song')+' saved';
+  const all=choice('saveAlbum','Save album',[song.album,song.edition,albumStatus].filter(Boolean).join(' · '),
+    tracks,!tracks.length||stored===tracks.length);
+  if(!one.disabled)one.focus();
+  else if(!all.disabled)all.focus();
 };
 $('info').onclick=()=>details.recording(selected,view==='saved');
 $('device').onclick=()=>{

@@ -375,7 +375,13 @@ async function browserChecks(demo){
     await p.click('#grid');
     await query('light between',2);
     await p.locator('.tile').nth(1).click();
-    assert.match(await p.innerText('#edition'),/Night Edition.*2025.*WFT-001R/i);
+    assert.match(await p.getAttribute('#album','title'),/Night Edition.*WFT-001R/i);
+    assert.equal(await p.innerText('#artist'),'Iona Lume');
+    assert.equal(await p.innerText('#year'),'2025');
+    assert.equal((await p.innerText('#description')).split('2025').length,2);
+    assert.equal(await p.locator('#description .kicker').count(),0);
+    const artist=await p.locator('#artist').boundingBox(),year=await p.locator('#year').boundingBox();
+    assert.ok(year.x>=artist.x+artist.width-1&&year.y>=artist.y-1&&year.y+year.height<=artist.y+artist.height+1);
     assert.match(await p.innerText('#format'),/24 BIT.*96 kHz/i);
     await p.click('#info');
     assert.match(await p.innerText('#body'),/Weft Editions/);
@@ -385,8 +391,10 @@ async function browserChecks(demo){
     await query('WFT-001 ',2);
     await query('',6);
     console.log('Folder, six covers, eight tracks, metadata, editions, both views and search passed');
+    assert.ok(await p.locator('#play[aria-label="Play"][title="Play"]').isVisible());
     await p.click('#play');
     await p.waitForFunction(playback);
+    await p.waitForSelector('#play[aria-label="Pause"][title="Pause"]');
     assert.ok(await p.evaluate(()=>document.querySelector('audio').src.startsWith('blob:')));
     await p.click('#toggle');
     assert.ok(await p.evaluate(()=>document.querySelector('audio').paused));
@@ -484,6 +492,9 @@ async function browserChecks(demo){
     assert.match(await p.innerText('#tracks'),/<em>Title/);
     assert.equal(await p.locator('#tracks em').count(),0);
     assert.equal(await p.innerText('#artist'),'Artist');
+    assert.ok(await p.locator('#year').isHidden());
+    assert.equal(await p.innerText('#credit'),'Artist');
+    assert.ok(!(await p.getAttribute('#album','title')).includes('Night Edition'));
     // Device-local reload and mobile controls, still on the single offline file.
     // Capture the handlers without changing real system playback or permissions.
     await p.addInitScript(captureMediaSession);

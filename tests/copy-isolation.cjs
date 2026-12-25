@@ -233,7 +233,8 @@ async function run(){
     phase='save';
     await visit(a,false,async(page,reader)=>{
       await page.locator('#download').click();
-      await page.locator('#download:disabled').filter({hasText:'Saved'}).waitFor();
+      await page.click('#saveSong');
+      await page.waitForSelector('#download:enabled[aria-label^="Song saved"]');
       check(reader.readBytes===t.size);
       original=await page.evaluate(localCopy,t);
       check(original?.hash===t.sha256&&original.title===t.title);

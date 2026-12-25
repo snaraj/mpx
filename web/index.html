@@ -53,12 +53,14 @@
 <section id="featured" hidden>
 <div class="sleeve"><div class="vinyl"></div><div class="art" id="hero"></div></div>
 <div id="description">
-<div class="kicker" id="edition"></div>
+<!-- library-only -->
+<div class="kicker" id="edition" hidden></div>
+<!-- /library-only -->
 <h1 id="album"></h1>
-<button id="artist" title="About the artist"></button>
+<div id="credit"><button id="artist" title="About the artist"></button><span id="year"></span></div>
 <div class="actions">
-<button id="play"><svg><use href="#i-play"/></svg><span>Play</span></button>
-<button id="download"><svg><use href="#i-save"/></svg><span>Save offline</span></button>
+<button id="play" aria-label="Play" title="Play"><svg aria-hidden="true"><use href="#i-play"/></svg></button>
+<button id="download" aria-label="Save offline" title="Save offline" aria-haspopup="dialog" aria-controls="panel"><svg aria-hidden="true"><use href="#i-save"/></svg></button>
 <!-- library-only -->
 <button id="addlist" title="Add to playlist" aria-label="Add to playlist"><svg><use href="#i-add"/></svg></button>
 <!-- /library-only -->

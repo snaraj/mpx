@@ -158,7 +158,8 @@ async function explicitCopy(browser,fixture){
   await withPlayer(browser,bridge,async page=>{
     await noCopies(page);
     await page.click('#download');
-    await page.locator('#download:disabled').filter({hasText:'Saved'}).waitFor();
+    await page.click('#saveSong');
+    await page.waitForSelector('#download:enabled[aria-label^="Song saved"]');
     assert.deepEqual(await page.evaluate(async()=>{
       const {savedItems}=await import('/local.js');
       return (await savedItems()).map(t=>t.sourceId);

@@ -51,9 +51,9 @@ async function visual(browser) {
   });
   function albums(generation) {
     return ['North','South',generation===1?'East':'West'].map((album,i)=>{
-      const cover=hashes[i===2 && generation===2 ? 3 : i], artist='Artist '+(i+1);
+      const cover=hashes[i===2 && generation===2 ? 3 : i], artist=i?'Artist '+(i+1):'Long artist '.repeat(12).trim();
       return {catalog_generation:sha256('catalog '+generation),seq:i+1,id:id(i+1),release:id(i+11),
-        version:sha256('version '+cover),cover,album,artist,album_artist:artist,year:'2001',edition:'',
+        version:sha256('version '+cover),cover,album,artist,album_artist:artist,year:i===1?'':'2001',edition:'',
         title:'Track '+(i+1),disc_no:1,track_no:1,mime:'audio/flac',audio:{duration:1},sha256:''};
     });
   }
@@ -144,7 +144,22 @@ async function visual(browser) {
       })));
       assert.deepEqual(pixels,rows.map(row=>[...art.get(row.cover).rgb,255]),mode+' gallery pixels');
       await select(rows[2]);
-      if (mode==='cold') await page.waitForFunction(persisted,{name:database,count:rows.length});
+      if (mode==='cold'){
+        await page.waitForFunction(persisted,{name:database,count:rows.length});
+        await page.setViewportSize({width:320,height:800});
+        await select(rows[0]);
+        assert.equal(await page.innerText('#artist'),rows[0].artist);
+        assert.equal(await page.innerText('#year'),'2001');
+        assert.ok(await page.evaluate(()=>{
+          const artist=document.getElementById('artist'),year=document.getElementById('year');
+          const a=artist.getBoundingClientRect(),y=year.getBoundingClientRect();
+          return artist.scrollWidth>artist.clientWidth&&getComputedStyle(artist).textOverflow==='ellipsis'&&
+            y.width>0&&y.left>=a.right-1&&y.right<=innerWidth&&y.top>=a.top-1&&y.bottom<=a.bottom+1;
+        }));
+        await select(rows[1]);
+        assert.ok(await page.locator('#year').isHidden());
+        assert.equal(await page.innerText('#credit'),rows[1].artist);
+      }
       if (mode==='denied') assert.ok(await page.evaluate(()=>window.visualDenied));
       if (mode==='warm'||mode==='sparse') {
         assert.deepEqual(small,[],'Warm gallery fetched thumbnails');

@@ -806,15 +806,9 @@ export async function rename(item,title){
 
 // One foreground transfer per window. Each track commits independently, so
 // re-running an interrupted selection skips completed (including edited) copies.
-export function offlineControls({button,el,panel,notify,selected,offline,album,detail,busy,refresh}){
+export function offlineControls({button,el,panel,notify,selected,offline,detail,busy,refresh}){
   const get=id=>document.getElementById(id);
   let active,revision=0;
-  const saveAlbum=button('Save album',()=>{
-    const tracks=album();
-    if(!tracks)return notify('Finish loading the collection before saving an album.');
-    void batch(tracks);
-  });
-  saveAlbum.id='saveAlbum';
   const removeCopy=button('Remove copy',()=>{
     const item=selected();
     if(!offline()||!item||active)return;
@@ -833,7 +827,7 @@ export function offlineControls({button,el,panel,notify,selected,offline,album,d
     body.append(note,confirm,button('Keep copy',()=>get('panel').close()));
   });
   removeCopy.id='removeOffline';
-  get('download').after(saveAlbum,removeCopy);
+  get('download').after(removeCopy);
 
   // Keep cancellation reachable even when navigation hides the album.
   const row=el('div',null,'actions'),status=el('span'),cancel=button('Cancel download',()=>{
@@ -850,9 +844,8 @@ export function offlineControls({button,el,panel,notify,selected,offline,album,d
   get('featured').before(row,unfinished);
 
   function update(){
-    saveAlbum.hidden=offline();
     removeCopy.hidden=!offline();
-    saveAlbum.disabled=removeCopy.disabled=!!active;
+    removeCopy.disabled=!!active;
   }
   async function list(){
     const tick=++revision;
@@ -892,7 +885,10 @@ export function offlineControls({button,el,panel,notify,selected,offline,album,d
     const keys=new Map();
     const job=active=new AbortController();
     let done=0,added=0,message;
-    busy(true);
+    const progress=text=>{
+      status.textContent=text;
+      busy(true,text);
+    };
     update();
     ++revision;
     unfinished.hidden=true;
@@ -902,12 +898,12 @@ export function offlineControls({button,el,panel,notify,selected,offline,album,d
       for(const item of unique.values()){
         check(job.signal);
         const label='Download '+(done+1)+' of '+unique.size;
-        status.textContent=label+' · Preparing…';
+        progress(label+' · Preparing…');
         const record=await detail(item,job.signal);
         check(job.signal);
         try{
           await save(record,percent=>{
-            status.textContent=label+' · '+(percent===99?'Verifying…':percent+'%');
+            progress(label+' · '+(percent===99?'Verifying…':percent+'%'));
           },job.signal);
           added++;
         }catch(e){

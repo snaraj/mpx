@@ -141,7 +141,12 @@ async function exercise(items){
       return wrapped(url,opts);
     };
     await wait(()=>get('tracks').children.length===2,'app album');
+    ok(!get('description').querySelector('#saveAlbum'),'duplicate save action');
     get('download').click();
+    ok(get('panel').open&&!get('saveSong').disabled&&!get('saveAlbum').disabled,'save scopes');
+    get('saveSong').click();
+    ok(!get('panel').open&&get('download').disabled&&get('download').ariaLabel.startsWith('Download 1 of 1')
+      &&get('download').title===get('download').ariaLabel,'download progress');
     await notice('Download cancelled');
     await count(0);
     await wait(()=>!get('incompleteDownloads').hidden,'pending controls');
@@ -153,9 +158,14 @@ async function exercise(items){
     await notice('Saved and verified');
     ok(starts[0]===524288,'resume button restarted');
     await count(1);
+    get('download').click();
+    ok(get('saveSong').disabled&&!get('saveAlbum').disabled,'remaining album available');
     get('saveAlbum').click();
     await notice('2 tracks offline · 1 newly saved');
     await count(2);
+    get('download').click();
+    ok(get('saveSong').disabled&&get('saveAlbum').disabled,'saved album status');
+    get('panel').close();
     get('saved').click();
     await wait(()=>!get('removeOffline').hidden&&get('tracks').children.length===2,'saved view');
     get('removeOffline').click();
@@ -163,7 +173,7 @@ async function exercise(items){
     await notice('Removed from this device');
     await count(1);
     get('library').click();
-    await wait(()=>!get('saveAlbum').hidden&&get('tracks').children.length===2,'collection');
+    await wait(()=>get('removeOffline').hidden&&get('tracks').children.length===2,'collection');
   }finally{window.fetch=original;}
 }
 
@@ -249,6 +259,7 @@ async function disconnected(page,[a,b]){
   assert.deepEqual(await page.locator('.ml-row strong').allTextContents(),[b.title,b.title,a.title]);
   await action('show').click();
   await page.waitForSelector('#album:text-is("Updated")');
+  assert.ok(await page.locator('#edition').isVisible());
   assert.deepEqual(await page.locator('#tracks .track').evaluateAll(rows=>rows.map(r=>r.dataset.track)),
     [b,b,a].map(t=>t.id+':'+t.sha256));
   await page.click('#play');
