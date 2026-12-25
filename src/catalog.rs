@@ -452,7 +452,7 @@ impl Row {
 }
 
 // Each entry spans every row containing this folded term, across all fields.
-// Spans can include false positives. The existing matcher remains authoritative.
+// Spans can contain false positives. The existing matcher remains authoritative.
 // Bound the accelerator independently of the number of rows and keep the scan
 // available for extreme vocabularies and for edits that introduce new terms.
 struct Span {
