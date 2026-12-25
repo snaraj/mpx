@@ -52,6 +52,8 @@ async function recordingFolio(p, folder){
         {kind:'album',title:'Album marker',text:'Album text',source:'Print',url:'javascript:void(0)'}],
       tags:{...reply.result.tags,DESCRIPTION:['Description marker'],EXTRA:['One','Two']}}};
     if(req.op==='artist')return {ok:true,result:{...reply.result,bio:'Biography marker',
+      credits:['Songwriter — One','Producer — One','Vocalist — Voice','Writer — Other',
+        'Composer — Score','Lyricist — Words','Raw credit'],
       notes:[{kind:'artist',title:'Portrait marker',text:'Artist text',source:'Archive',url:source}]}};
     return reply;
   };
@@ -96,6 +98,10 @@ async function recordingFolio(p, folder){
     const artist=panel.locator('[data-explore=artist]');
     await artist.getByText('Portrait marker',{exact:true}).waitFor();
     await artist.getByText('Biography marker',{exact:true}).waitFor();
+    for(const [field,value] of Object.entries({songwriter:'One',producer:'One',vocalist:'Voice',
+      writer:'Other',composers:'Score',lyricist:'Words',credits:'Raw credit'})){
+      assert.equal(await artist.locator('.artist-facts dd[data-field="'+field+'"]').textContent(),value);
+    }
     await artist.locator('.folio-copy button').click();
     const fallback=artist.getByRole('textbox',{name:'Source URL to copy'});
     await fallback.waitFor();
@@ -132,12 +138,18 @@ async function savedFolio(p){
     dialog.showModal();
     const first={id:'one',album:'Release',album_artist:'Group',artist:'Group',title:'First',year:'2001',
       release:'r1',track_no:1,disc_no:1,cover:'b'.repeat(64),tags:{COMMENT:['Local comment'],
-        artist_bio:['Local biography'],label:['Imprint'],composer:['Credit'],genre:['Style']}};
+        artist_bio:['Local biography'],label:['Imprint'],composer:['Credit'],genre:['Style'],
+        song_writer:['One','Two',' One '],PRODUCERS:['<b>Team</b> & Co'],producer:[' '],
+        vocals:['Voice'],lyricist:['Words'],writer:['Other']}};
     const second={...first,id:'two',title:'Second',disc_no:2,cover:null};
     const edition={...second,id:'three',release:'r2',edition:'Expanded',year:'2004'};
-    const unrelated={...second,id:'four',album_artist:'Other',artist:'Other',release:'r3'};
+    const unrelated={...second,id:'four',album_artist:'Other',artist:'Other',release:'r3',
+      tags:{songwriter:['Unrelated'],producer:['Unrelated']}};
     const rows=[edition,unrelated,second,first];
     const choices=[],calls=[];
+    const credits=()=>Object.fromEntries(Array.from(body.querySelectorAll('.artist-facts dd'),
+      node=>[node.dataset.field,node.textContent]).filter(([field])=>
+      ['songwriter','producer','vocalist','composers','lyricist','writer','credits'].includes(field)));
     let resolve,signal;
     const api=explore({el,button:(label,fn)=>{const b=el('button',label);b.onclick=fn;return b;},
       panel:()=>{body.replaceChildren();return body;},select:t=>choices.push(t.id),items:()=>rows,
@@ -153,7 +165,7 @@ async function savedFolio(p){
       resolve({...first,notes:[{kind:'track',title:'Late',text:'Stale marker'}]});
       await stale;
       const tags=body.querySelector('.folio-reading').textContent;
-      const initial={aborted:signal.aborted,noStale:!body.textContent.includes('Stale marker'),
+      const initial={recordingCredits:credits(),aborted:signal.aborted,noStale:!body.textContent.includes('Stale marker'),
         facts:['Local comment','Local biography','Imprint','Credit','Style'].every(s=>tags.includes(s)),
         tracks:Array.from(body.querySelectorAll('.folio-track'),n=>n.dataset.track),
         editions:body.querySelectorAll('.folio-rail .folio-connections button').length,
@@ -172,12 +184,16 @@ async function savedFolio(p){
       const ambiguous=body.querySelectorAll('.folio-related').length;
       await api.artist(first,true);
       const savedBio=body.querySelector('.artist-bio').textContent;
+      const savedCredits=credits();
       await api.recording(null,true);
       const empty=!!body.querySelector('[role=status]')&&!body.querySelector('.folio-hero');
-      return {...initial,chronology,matching:matching.length,chosen,choices,ambiguous,savedBio,empty,calls};
+      return {...initial,chronology,matching:matching.length,chosen,choices,ambiguous,savedBio,savedCredits,empty,calls};
     }finally{dialog.close();dialog.remove();}
   });
-  assert.deepEqual(result,{aborted:true,noStale:true,facts:true,tracks:['one','two'],editions:1,offline:true,
+  const expected={songwriter:'One · Two',producer:'<b>Team</b> & Co',vocalist:'Voice',
+    composers:'Credit',lyricist:'Words',writer:'Other'};
+  assert.deepEqual(result,{recordingCredits:expected,savedCredits:expected,
+    aborted:true,noStale:true,facts:true,tracks:['one','two'],editions:1,offline:true,
     chronology:true,matching:1,chosen:'two',choices:['two','one'],ambiguous:0,savedBio:'Local biography',empty:true,calls:['detail']});
 }
 

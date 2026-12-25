@@ -552,6 +552,19 @@ async function browserChecks(demo){
     assert.ok(await p.locator('#year').isHidden());
     assert.equal(await p.innerText('#credit'),'Artist');
     assert.ok(!(await p.getAttribute('#album','title')).includes('Night Edition'));
+    // Metadata-only ID3v2.3. The short tag fits a single synchsafe size byte.
+    const frame=(key,value)=>Buffer.concat([Buffer.from(key),Buffer.from([0,0,0,value.length+1,0,0,0]),Buffer.from(value)]);
+    const frames=Buffer.concat([frame('TXXX','Song Writer\0A'),frame('TXXX','PRODUCER\0A'),
+      frame('TXXX','Vocals\0B'),frame('TCOM','C'),frame('TEXT','D'),frame('TXXX','Writer\0E')]);
+    assert(frames.length<128);
+    const header=Buffer.from([73,68,51,3,0,0,0,0,0,frames.length]);
+    await p.reload();
+    await choose('#openFiles',[{name:'Credits.mp3',mimeType:'audio/mpeg',buffer:Buffer.concat([header,frames])}]);
+    await p.click('#info');
+    assert.deepEqual(await p.locator('#body dl dt').evaluateAll(nodes=>Object.fromEntries(
+      nodes.map(node=>[node.textContent,node.nextElementSibling.textContent]))),
+      {File:'Credits.mp3',Songwriter:'A',Producer:'A',Vocalist:'B',Composer:'C',Lyricist:'D',Writer:'E'});
+    await p.keyboard.press('Escape');
     // Device-local reload and mobile controls, still on the single offline file.
     const ready=()=>p.waitForFunction(()=>!document.querySelector('#openFiles').disabled);
     const saved=()=>p.waitForFunction(()=>document.querySelector('#localState').textContent==='Saved in this browser');

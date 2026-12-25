@@ -107,7 +107,7 @@ function id3(t,v){
   const sync=n=>((n>>>24)<<21)|(((n>>>16)&127)<<14)|(((n>>>8)&127)<<7)|(n&127);
   const end=Math.min(v.byteLength,10+sync(v.getUint32(6)));
   const names={TIT2:'title',TPE1:'artist',TPE2:'albumartist',TALB:'album',TYER:'date',
-    TDRC:'date',TRCK:'tracknumber',TPOS:'discnumber',TCON:'genre',TCOM:'composer',TBPM:'bpm'};
+    TDRC:'date',TRCK:'tracknumber',TPOS:'discnumber',TCON:'genre',TCOM:'composer',TEXT:'lyricist',TBPM:'bpm'};
   for(let p=10;p+10<=end;){
     const key=text(v,p,4),raw=v.getUint32(p+4),n=version===4?sync(raw):raw;
     const flagged=v.getUint8(p+9);
@@ -129,7 +129,7 @@ function id3(t,v){
 }
 function wave(t,v){
   const names={INAM:'title',IART:'artist',IPRD:'album',ICRD:'date',IPRT:'tracknumber',
-    ITRK:'tracknumber',IGNR:'genre',ICMT:'comment'};
+    ITRK:'tracknumber',IGNR:'genre',ICMT:'comment',IMUS:'composer',IWRI:'writer'};
   let byteRate=0;
   for(let p=12;p+8<=v.byteLength;){
     const key=text(v,p,4),n=v.getUint32(p+4,true);
@@ -629,12 +629,26 @@ function panel(title){
   if(!$('panel').open)$('panel').showModal();
   return body;
 }
+const creditLabels=new Map([['vocals','Vocalist']]);
+for(const role of ['Songwriter','Producer','Vocalist','Composer','Lyricist','Writer']){
+  creditLabels.set(role.toLowerCase(),role);
+  creditLabels.set(role.toLowerCase()+'s',role);
+}
 $('info').onclick=()=>{
   const t=selected,body=panel('Recording details');
   body.append(el('p',t.title),el('p',join([format(t),t.channels&&t.channels+' ch',t.duration&&time(t.duration)])));
   const fields=el('dl');
   fields.append(el('dt','File'),el('dd',t.file.name));
-  for(const [key,values] of Object.entries(t.tags))fields.append(el('dt',key),el('dd',join(values)));
+  const rows=new Map();
+  for(const [key,values] of Object.entries(t.tags)){
+    const label=creditLabels.get(key);
+    if(!label)rows.set(key,values);
+    else{
+      if(!rows.has(label))rows.set(label,new Set());
+      for(const value of values)rows.get(label).add(value);
+    }
+  }
+  for(const [label,values] of rows)fields.append(el('dt',label),el('dd',join([...values])));
   body.append(fields);
 };
 function showQueue(){

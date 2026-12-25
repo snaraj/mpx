@@ -286,6 +286,8 @@ class ServerTests(TestCase):
 
     def test_artist_aggregates_present_copies_and_only_explicit_metadata(self):
         tags = dict(genre=['Rock', 'Ambient'], publisher=['Example'], composer=['One'],
+                    songwriter=['One', 'Two'], song_writers=[' Two '], producers=['Two'],
+                    vocals=['Voice'], writer=['Other'], lyricist=['Words'],
                     artist_bio=['  Fixture biography  '], comment=['Unrelated comment'],
                     artist_url=['https://example.invalid/group', 'file:///private', 'javascript:bad',
                                 'https://user:pass@example.invalid', 'https://[', 'https://bad host/'])
@@ -296,7 +298,9 @@ class ServerTests(TestCase):
                             (json.dumps(dict(genre=['Rock'], label=['Example'], producer=['Two'])), self.b['id']))
         self.assertEqual(self.call('artist', name='Band'), dict(
             name='Band', tracks=2, releases=2, years=['1999', '2003'], genres=['Ambient', 'Rock'],
-            labels=['Example'], credits=['Composer — One', 'Producer — Two'], bio='Fixture biography',
+            labels=['Example'], credits=['Composer — One', 'Lyricist — Words', 'Producer — Two',
+                                        'Songwriter — One', 'Songwriter — Two', 'Vocalist — Voice',
+                                        'Writer — Other'], bio='Fixture biography',
             links=['https://example.invalid/group']))
         self.assertEqual(self.call('artist', name='Guest')['bio'], '')
         with self.db:
@@ -306,6 +310,7 @@ class ServerTests(TestCase):
             self.db.execute('UPDATE copies SET present=0 WHERE id=?', (self.a['id'],))
         result = self.call('artist', name='Band')
         self.assertEqual((result['tracks'], result['years'], result['links']), (1, ['1999'], []))
+        self.assertEqual(result['credits'], ['Producer — Two'])
         self.assertEqual(self.call('artist', name="Band' OR 1=1 --")['tracks'], 0)
         for name in ([], True, None, ' ', 'A\0B', 'x' * 1025):
             with self.assertRaises(ValueError):

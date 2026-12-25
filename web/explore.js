@@ -28,6 +28,39 @@ function tags(tracks, pattern) {
   return clean(values);
 }
 
+// Detail and saved copies carry tag arrays. Artist replies use the original
+// "Role — Name" strings, including on controllers predating role-specific rows.
+const roles = ['Songwriter','Producer','Vocalist','Composer','Lyricist','Writer',
+  'Performer','Conductor','Arranger','Engineer','Remixer'];
+const roleTags = new Map(roles.flatMap(role => {
+  const name = role.toLowerCase();
+  return [[name, role], [name + 's', role]];
+}));
+roleTags.set('vocals', 'Vocalist');
+
+function creditFields(tracks, info) {
+  const names = new Map(roles.map(role => [role, new Set()]));
+  const other = [];
+  for (const {tags} of tracks) {
+    for (const [field, values] of Object.entries(tags || {})) {
+      const role = roleTags.get(field.toLowerCase().replace(/[\s_.:-]/g, ''));
+      if (role) for (const value of clean([values])) names.get(role).add(value);
+    }
+  }
+  for (const name of clean([info.composers || []])) names.get('Composer').add(name);
+  for (const credit of clean([info.credits || [], tags(tracks, /^credits$/)])) {
+    const at = credit.indexOf(' — ');
+    const role = at > 0 && names.get(credit.slice(0, at));
+    const composer = credit.match(/^composer\s*(?:[—–:-])\s*(.+)$/i);
+    if (role) role.add(credit.slice(at + 3).trim());
+    else if (composer) names.get('Composer').add(composer[1]);
+    else other.push(credit);
+  }
+  const rows = Array.from(names, ([label, values]) => [label === 'Composer' ? 'Composers' : label, [...values]]);
+  rows.push(['Credits', other]);
+  return rows;
+}
+
 // Group only the current release and its connections. Titles alone never
 // identify an edition, a performer, or a recording to select.
 function connections(t, rows) {
@@ -654,13 +687,6 @@ export function explore({panel, el, button, call, audio, select, items, current,
     }
     const years = clean([info.years || [], tracks.map(yearOf), tags(tracks, /^(date|year|originaldate)$/)])
       .map(year => year.match(/^\d{4}(?=$|[-/.])/)?.[0]).filter(Boolean).sort();
-    const composers = tags(tracks, /^(composer|composers)$/);
-    const credits = [];
-    for (const credit of clean([info.credits || [], tags(tracks, /^credits$/)])) {
-      const match = credit.match(/^composer\s*(?:[—–:-])\s*(.+)$/i);
-      if (match) composers.push(match[1]);
-      else credits.push(credit);
-    }
     if (recording) {
       const [t] = tracks;
       field('Artist', [t.artist]);
@@ -682,13 +708,7 @@ export function explore({panel, el, button, call, audio, select, items, current,
     field('Style', tags(tracks, /^(style|subgenre)$/));
     field('Mood', tags(tracks, /^mood$/));
     field('Labels', [info.labels || [], tags(tracks, /^(recordlabel|label|publisher|organization)$/)]);
-    field('Composers', [composers, info.composers || []]);
-    if (recording || !info.credits) {
-      for (const role of ['Performer','Conductor','Lyricist','Writer','Arranger','Producer','Engineer','Remixer']) {
-        field(role, tags(tracks, new RegExp('^' + role.toLowerCase() + 's?$')));
-      }
-    }
-    field('Credits', credits);
+    for (const [label, values] of creditFields(tracks, info)) field(label, values);
     if (recording) field('Copyright', tags(tracks, /^(copyright|phonographiccopyright)$/));
     field('References', [info.links || []]);
     return fields;
