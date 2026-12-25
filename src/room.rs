@@ -55,9 +55,17 @@ extern "C" {
     fn flock(fd: c_int, operation: c_int) -> c_int;
     fn openat(dir: c_int, file: *const c_char, flags: c_int, ...) -> c_int;
     fn renameat(dir: c_int, from: *const c_char, dest: c_int, to: *const c_char) -> c_int;
-    #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "musl"))]
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "musl",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long;
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64", target_env = "musl")))]
+    #[cfg(not(all(
+        target_os = "linux",
+        target_env = "musl",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
     #[cfg_attr(target_os = "linux", link_name = "renameat2")]
     #[cfg_attr(target_os = "macos", link_name = "renameatx_np")]
     fn rename_exclusive(
@@ -80,11 +88,18 @@ fn install(dir: &File, from: &CStr, to: &CStr) -> Result<()> {
     let fd = dir.as_raw_fd();
     // SAFETY: both NUL-terminated basenames and the pinned directory are
     // borrowed for the entire call. Neither descriptor ownership nor lifetime changes.
-    #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "musl"))]
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "musl",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     let rc = unsafe {
-        // The bundled musl lacks the renameat2 symbol. AArch64 uses the
-        // generic Linux syscall number. Do not fall back to replacement.
-        const SYS_RENAMEAT2: std::ffi::c_long = 276;
+        // Rust's bundled musl does not expose renameat2. Keep atomic
+        // no-replace semantics using each supported 64-bit Linux ABI.
+        #[cfg(target_arch = "aarch64")]
+        const SYS_RENAMEAT2: std::ffi::c_long = 276; // Linux generic syscall table
+        #[cfg(target_arch = "x86_64")]
+        const SYS_RENAMEAT2: std::ffi::c_long = 316; // x86 syscall_64.tbl
         syscall(
             SYS_RENAMEAT2,
             i64::from(fd),
@@ -94,7 +109,11 @@ fn install(dir: &File, from: &CStr, to: &CStr) -> Result<()> {
             i64::from(EXCLUSIVE),
         )
     };
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64", target_env = "musl")))]
+    #[cfg(not(all(
+        target_os = "linux",
+        target_env = "musl",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
     let rc = unsafe { rename_exclusive(fd, from.as_ptr(), fd, to.as_ptr(), EXCLUSIVE) };
     if rc != 0 {
         return Err(

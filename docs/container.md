@@ -21,3 +21,29 @@ Use a fresh staging directory with the exact Git archive and authenticated check
 | `/app/mpx serve` | Run a standalone session over standard input/output. |
 
 Stage media through the separately authorized [transfer workflow](transfer.md). Keep the library mount read-only. Tests on a disposable task check confinement, normal shutdown, missing-state handling and agreement between direct and proxied searches. See [cluster operation](cluster.md) and the [workload decision](threat-model.md).
+
+## Offline cross-check on a developer machine
+
+With a trusted Rust toolchain and both musl target libraries already installed, compile the standalone program and unit harness from the reviewed checkout. Use a new private output directory.
+
+```sh
+umask 077
+mkdir .local/cross-check
+for cpu in aarch64 x86_64
+do
+  rustc --edition=2021 --target "$cpu-unknown-linux-musl" -C linker=rust-lld \
+    -C opt-level=3 -C panic=abort -C target-feature=+crt-static -C strip=symbols \
+    src/main.rs -o ".local/cross-check/mpx-$cpu"
+  rustc --edition=2021 --test --target "$cpu-unknown-linux-musl" -C linker=rust-lld \
+    -C opt-level=2 -C target-feature=+crt-static -C strip=symbols \
+    src/main.rs -o ".local/cross-check/tests-$cpu"
+done
+```
+
+Run each harness on the matching Linux architecture with `--test-threads=2`. A compatible emulator can provide a second architecture. For a service test, place only the program at `/mpx` in a disposable root filesystem. Use the read-only, unprivileged, no-network configuration and empty temporary filesystems from the container smoke test. Start `/mpx start`, then execute these commands in that same container using the container runtime. The image has no shell.
+
+1. Check `/mpx health` and `/mpx check`.
+2. Pass the output of `/mpx session 1 state` to `/mpx proxy`. Repeat with session 8 and return to session 1. Verify each reply names the requested session and the first revision stays unchanged.
+3. Compare the same empty-catalog search through `proxy` and `serve`. Run `/mpx scan`, then `/mpx health` again.
+
+Keep test binaries out of the image. These cross-checks exercise Linux runtime behavior. Deployment still requires the reviewed ARM64 builder, image verification, storage checks and live admission.
