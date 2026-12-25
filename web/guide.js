@@ -30,13 +30,14 @@ function content({title,on,off}){
 export function settingsHelp(sheet,open){
   const notes=document.createElement('div');
   sheet.append(notes);
-  let current,showTimer,leaveTimer,guide,armed=false;
+  let current,showTimer,leaveTimer,guide,armed=false,keyboard=false;
   const boxes=new Map();
   function hide(){
     clearTimeout(showTimer);
     clearTimeout(leaveTimer);
     if(current)boxes.get(current).hidden=true;
     current=null;
+    keyboard=false;
   }
   function index(){
     hide();
@@ -54,15 +55,21 @@ export function settingsHelp(sheet,open){
       for(const item of items)item.setAttribute('aria-describedby',box.id);
     }
   }
-  function show(target,delay){
-    clearTimeout(leaveTimer);
-    if(current===target)return;
-    hide();
+  function show(target,focus=false){
     if(!target||!armed||guide?.open)return;
-    current=target;
+    clearTimeout(leaveTimer);
+    clearTimeout(showTimer);
+    if(current===target)return;
+    // Keep the previous tip visible during transit over a neighboring
+    // control. Only replace it when the pointer settles on that control.
+    keyboard=focus;
     showTimer=setTimeout(()=>{
       if(!sheet.open||!target.isConnected||!target.getClientRects().length)return hide();
+      if(current)boxes.get(current).hidden=true;
+      current=target;
       const tip=boxes.get(target),r=target.getBoundingClientRect();
+      const bounds=sheet.getBoundingClientRect();
+      if(r.bottom<=bounds.top||r.top>=bounds.bottom||r.left>=bounds.right||r.right<=bounds.left)return hide();
       tip.hidden=false;
       // Fixed positioning escapes the scrolling 31-band strip and sticky footer.
       const gap=8,w=tip.offsetWidth,h=tip.offsetHeight;
@@ -71,31 +78,42 @@ export function settingsHelp(sheet,open){
       const y=r.bottom+gap+h<=height-gap||r.top<height-r.bottom?r.bottom+gap:r.top-h-gap;
       tip.style.left=Math.max(gap,Math.min(width-w-gap,x))+'px';
       tip.style.top=Math.max(gap,Math.min(height-h-gap,y))+'px';
-    },delay);
+    },focus?80:350);
   }
-  function hover(e){
-    if(e.pointerType==='touch'||e.buttons)return;
-    if(notes.contains(e.target)){clearTimeout(leaveTimer);return;}
-    const target=e.target.closest('[data-explained]');
-    if(target)show(target,350);
-    else if(!leaveTimer||!current||boxes.get(current).hidden)hide();
-  }
-  sheet.addEventListener('pointerover',hover);
-  sheet.addEventListener('pointerout',e=>{
-    if(e.pointerType==='touch'||!current)return;
-    if(current.contains(e.relatedTarget)||notes.contains(e.relatedTarget))return;
-    if(boxes.get(current).hidden)hide();
-    else{
+  sheet.addEventListener('pointerover',e=>{
+    if(e.pointerType==='touch'||e.buttons||keyboard)return;
+    if(notes.contains(e.target)){
       clearTimeout(leaveTimer);
-      leaveTimer=setTimeout(hide,180);
-    }
+      clearTimeout(showTimer);
+    }else show(e.target.closest('[data-explained]'));
+  });
+  sheet.addEventListener('pointermove',e=>{
+    if(!keyboard||e.pointerType==='touch'||e.buttons||notes.contains(e.target))return;
+    keyboard=false;
+    const target=e.target.closest('[data-explained]');
+    if(target)show(target);
+    else hide();
+  });
+  sheet.addEventListener('pointerout',e=>{
+    if(e.pointerType==='touch'||keyboard)return;
+    clearTimeout(showTimer);
+    if(!current||current.contains(e.relatedTarget)||notes.contains(e.relatedTarget))return;
+    clearTimeout(leaveTimer);
+    leaveTimer=setTimeout(hide,220);
   });
   sheet.addEventListener('focusin',e=>{
-    if(e.target.matches(':focus-visible'))show(e.target.closest('[data-explained]'),80);
+    if(e.target.matches(':focus-visible'))show(e.target.closest('[data-explained]'),true);
   });
   sheet.addEventListener('focusout',hide);
   sheet.addEventListener('pointerdown',hide,true);
-  sheet.addEventListener('scroll',e=>{if(!notes.contains(e.target))hide();},true);
+  sheet.addEventListener('scroll',e=>{
+    if(notes.contains(e.target)||!current&&!keyboard)return;
+    // Tab may scroll the dialog or band strip after focusin. Re-anchor
+    // once that scroll settles, using the newly visible focus target.
+    const focus=keyboard&&document.activeElement?.closest('[data-explained]');
+    hide();
+    if(focus&&sheet.contains(focus))show(focus,true);
+  },true);
   sheet.addEventListener('keydown',e=>{
     if(e.key==='Escape'&&current&&!boxes.get(current).hidden){
       e.preventDefault();
@@ -132,7 +150,7 @@ export function settingsHelp(sheet,open){
     document.body.append(dialog);
     dialog.showModal();
   };
-  return {index,activate(){armed=true;},hide,close(){armed=false;hide();guide?.close();}};
+  return {index,activate(){armed=true;},resize(){if(current)hide();},close(){armed=false;hide();guide?.close();}};
 }
 
 export const sectionsHelp={

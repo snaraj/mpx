@@ -52,6 +52,32 @@ async function layout(page,label){
   assert.deepEqual(overflow,[],'Horizontal overflow at '+label+': '+overflow.join(', '));
 }
 
+async function touchGuide(browser){
+  const ctx=await browser.newContext({serviceWorkers:'block',hasTouch:true,isMobile:true,
+    viewport:{width:360,height:720}});
+  try{
+    const bridge=fixtureBridge(fixtures());
+    await attach(ctx,bridge);
+    await ctx.addInitScript(guardOutput);
+    const page=await ctx.newPage();
+    page.setDefaultTimeout(5000);
+    await page.goto(origin);
+    await page.tap('#settings');
+    const initial=await page.evaluate(()=>localStorage.getItem('mpx.sound.v1'));
+    for(const tab of tabs){
+      await page.locator('#soundTabs button').filter({hasText:tab}).tap();
+      await page.tap('#soundHelp');
+      const guide=page.locator('#soundGuide');
+      assert.equal(await guide.locator('h3').first().innerText().then(t=>t.toLowerCase()),tab.toLowerCase());
+      assert.ok(await guide.evaluate(n=>n.scrollWidth<=n.clientWidth));
+      await guide.locator('button').tap();
+    }
+    assert.equal(await page.evaluate(()=>localStorage.getItem('mpx.sound.v1')),initial);
+    assert.deepEqual(bridge.controls,[]);
+    assert.ok(bridge.reads.every(n=>n===0));
+  }finally{await ctx.close();}
+}
+
 async function run(browser){
   const bridge=fixtureBridge(fixtures());
   const [first,second]=bridge.rows;
@@ -133,8 +159,9 @@ async function run(browser){
       await coverage();
       await power.hover();
       await expectTip(/Processing[\s\S]*On[\s\S]*Off/);
-      await tip.hover();
-      await delay(220);
+      const box=await tip.boundingBox();
+      await page.mouse.move(box.x+box.width/2,box.y+14,{steps:10});
+      await delay(400);
       assert.equal(await tip.count(),1,'Tip disappeared under pointer');
       await page.keyboard.press('Escape');
       assert.ok(await sheet.isVisible()&&!await tip.count(),'Escape should dismiss only the tip');
@@ -161,6 +188,12 @@ async function run(browser){
       await coverage();
       assert.equal(await sheet.locator('[data-band]').count(),31);
       await sheet.getByRole('button',{name:'10 groups'}).click();
+      await page.setViewportSize({width:320,height:500});
+      await sheet.evaluate(d=>d.scrollTop=0);
+      await page.keyboard.press('Tab');
+      await band.focus();
+      await expectTip(/800–1250 Hz group/);
+      await page.keyboard.press('Escape');
       await page.setViewportSize({width:320,height:700});
       await power.hover();
       await expectTip(/Processing/);
@@ -231,6 +264,11 @@ async function run(browser){
     const saved=await stored(page,'named preset',s=>s.presets.some(p=>p.name===name));
     const profile=saved.presets.find(p=>p.name===name).profile;
     assert.deepEqual(profile,filtered.B,'Saved preset lost the filter or EQ');
+    await sheet.locator('#soundHelp').click();
+    const guide=page.locator('#soundGuide');
+    assert.ok((await guide.innerText()).includes(name));
+    assert.equal(await guide.locator('svg').count(),0);
+    await guide.locator('button').click();
     await tab('Equalizer').click();
     await namedOption();
     await sheet.locator('#soundReset').click();
@@ -552,4 +590,4 @@ async function compareProfiles(browser){
   }finally{await context.close();}
 }
 
-module.exports={run:async browser=>{await compareProfiles(browser);await run(browser);await processedJoin(browser);await mediaContinuity(browser,false);await mediaContinuity(browser,true);}};
+module.exports={run:async browser=>{await compareProfiles(browser);await run(browser);await touchGuide(browser);await processedJoin(browser);await mediaContinuity(browser,false);await mediaContinuity(browser,true);}};

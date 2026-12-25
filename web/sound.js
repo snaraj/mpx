@@ -1,4 +1,4 @@
-import {explain,settingsHelp,sectionsHelp,tuningHelp,bandHelp} from './sound-help.js';
+import {explain,settingsHelp,sectionsHelp,tuningHelp,bandHelp} from './guide.js';
 import {rack,response,compareLevels} from './dsp.js';
 import {flat,frequencies,profiles,validate} from './profiles.js';
 
@@ -799,6 +799,6 @@ export function listening(audio,report=()=>{}){
     if(writeTimer)persist();
     entry.focus({preventScroll:true});
   };
-  addEventListener('resize',()=>{if(sheet.open){guide.hide();paint();}});
+  addEventListener('resize',()=>{if(sheet.open){guide.resize();paint();}});
   return {route,media,lease,pause,volume:gate};
 }
