@@ -161,6 +161,7 @@ export const sectionsHelp={
   Effects:'Blend in a moving second voice with chorus or add a delayed repeat with echo.',
   Presets:'Keep a favorite sound on this device, copy a profile or review settings from another player.',
   Compare:'Compare A and B at similar levels so the louder profile has less of an advantage.',
+  History:'Choose whether to keep a private record of playback in this profile. Pause recording to view your results or export them.',
   Devices:'Choose whether the system and connected devices can display track details and control playback.'
 };
 

@@ -6,7 +6,7 @@ const {setTimeout:delay}=require('node:timers/promises');
 const {attach,origin}=require('../tools/client.cjs');
 const {fixtures,fixtureBridge}=require('./gapless.cjs');
 
-const tabs=['Equalizer','Filters','Stereo','Dynamics','Effects','Presets','Compare','Devices'];
+const tabs=['Equalizer','Filters','Stereo','Dynamics','Effects','Presets','Compare','Devices','History'];
 const name='A&<svg onload="__x=1">';
 
 function guardOutput(){
@@ -136,7 +136,7 @@ async function run(browser){
     async function coverage(){
       const missing=await sheet.evaluate(dialog=>{
         const errors=[];
-        for(const item of dialog.querySelectorAll('button,select,input,textarea,canvas,.snd-info,.snd-legend span')){
+        for(const item of dialog.querySelectorAll('button,select,input,textarea,a[href],canvas,.snd-info,.snd-legend span')){
           const text=document.getElementById(item.getAttribute('aria-describedby'));
           if(!text||text.getAttribute('role')!=='tooltip'||!text.querySelector('strong')||
             (text.querySelector('p')?.textContent.length||0)<20||
@@ -221,6 +221,98 @@ async function run(browser){
     await disabledFlat();
     await layout(page,'desktop');
     await help();
+    await tab('History').click();
+    const keep=sheet.locator('#historyKeep'),pause=sheet.locator('#historyPause');
+    assert.match(await sheet.locator('#soundBody').innerText(),/all libraries opened at this address/);
+    assert.equal(await keep.isChecked(),false);
+    assert.equal(await pause.isDisabled(),true);
+    await keep.check();
+    await sheet.locator('#historyPause:enabled').waitFor();
+    assert.equal(await sheet.locator('#historyExport').isDisabled(),true);
+    await pause.check();
+    await sheet.locator('#historyExport:enabled').waitFor();
+    await close();
+    await page.reload();
+    await open();
+    await tab('History').click();
+    assert.ok(await pause.isChecked(),'Private session survives restart');
+    await sheet.locator('#historyExport').click();
+    assert.equal(await sheet.locator('textarea').count(),0,'Confirmation must precede export');
+    await sheet.getByRole('button',{name:'Confirm export'}).click();
+    await sheet.getByText('No saved intervals.').waitFor();
+    // Independent stored rows for the display, including local midnight,
+    // repeated plays of the same track and a title that looks like markup.
+    await coverage();
+    await sheet.locator('#historyStats').click();
+    await sheet.getByText('No recorded listening time to show.').waitFor();
+    await page.evaluate(name=>new Promise((resolve,reject)=>{
+      const open=indexedDB.open('mpx-history',1);
+      open.onerror=()=>reject(open.error);
+      open.onsuccess=()=>{
+        const db=open.result,tx=db.transaction('intervals','readwrite');
+        tx.oncomplete=()=>{db.close();resolve();};
+        tx.onabort=()=>reject(tx.error);
+        for(const [index,reason] of ['ended','skipped'].entries()){
+          const start=Date.UTC(2025,0,31,22,59,30)+index*60000;
+          const row={play:'played-'+index,interval:1,track:'one',title:name,
+            album:'Release',artist:'Performer',genres:['Example'],release:'a',end_reason:reason,
+            start_utc:new Date(start).toISOString(),end_utc:new Date(start+60000).toISOString(),
+            listened_ms:60000,utc_offset_minutes:60};
+          tx.objectStore('intervals').put(row,[row.start_utc,row.play,row.interval]);
+        }
+      };
+    }),name);
+    await sheet.locator('#historyStats').click();
+    await sheet.locator('.insights-totals').waitFor();
+    const totals=await sheet.locator('.insights-totals dd').allTextContents();
+    assert.deepEqual(totals,['2m','2','1','1','1']);
+    assert.equal(await sheet.locator('.insights-entry strong').first().textContent(),name);
+    assert.equal(await sheet.locator('svg').count(),0);
+    for(const [title,value] of [['Albums','Release'],['Artists','Performer'],['Genres','Example']]){
+      await sheet.getByRole('button',{name:title,exact:true}).click();
+      assert.equal(await sheet.locator('.insights-list strong').first().textContent(),value);
+    }
+    await sheet.getByRole('button',{name:'Calendar',exact:true}).click();
+    await coverage();
+    assert.equal(await sheet.locator('.insights-months strong').textContent(),'February 2025');
+    await sheet.getByRole('button',{name:'Earlier',exact:true}).click();
+    assert.equal(await sheet.locator('.insights-months strong').textContent(),'January 2025');
+    await page.setViewportSize({width:320,height:700});
+    await layout(page,'History calendar');
+    await page.setViewportSize({width:1280,height:800});
+    await sheet.locator('#historyExport').click();
+    await sheet.getByRole('button',{name:'Confirm export'}).click();
+    const savedRows=JSON.parse(await sheet.locator('textarea').inputValue()).intervals;
+    assert.equal(savedRows.reduce((n,row)=>n+row.listened_ms,0),120000);
+    await coverage();
+    await sheet.locator('#historyClear').click();
+    assert.match(await sheet.locator('#soundBody').innerText(),/Permanently erase history for all libraries opened at this address/);
+    await sheet.getByRole('button',{name:'Cancel',exact:true}).click();
+    assert.ok(await pause.isChecked());
+    await sheet.locator('#historyClear').click();
+    // Simulate a crossed preference change before the storage event arrives.
+    const pref='mpx.history.v1';
+    const prior=await page.evaluate(key=>{
+      const previous=localStorage.getItem(key);
+      localStorage.setItem(key,'off:'+crypto.randomUUID());
+      return previous;
+    },pref);
+    await sheet.getByRole('button',{name:'Confirm clear'}).click();
+    const warning=sheet.getByText(/Deletion is unconfirmed/);
+    await warning.waitFor();
+    await page.evaluate(([key,value])=>{
+      localStorage.setItem(key,value);
+      window.dispatchEvent(new StorageEvent('storage',{key}));
+    },[pref,prior]);
+    assert.ok(await warning.isVisible(),'Deletion warning lost on preference refresh');
+    await sheet.locator('#historyClear').click();
+    await sheet.getByRole('button',{name:'Confirm clear'}).click();
+    await warning.waitFor({state:'hidden'});
+    await sheet.locator('#historyKeep:enabled:not(:checked)').waitFor();
+    await sheet.locator('#historyStats').click();
+    await sheet.getByText('No recorded listening time to show.').waitFor();
+    await isolated();
+    await tab('Equalizer').click();
     await power.press('Space');
     assert.ok(await power.isChecked());
     await band.press('ArrowUp');

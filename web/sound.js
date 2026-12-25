@@ -116,7 +116,7 @@ async function measureInput(line,a,b,valid){
   return compareLevels(channels,rate,a,b,valid);
 }
 
-export function listening(audio,report=()=>{}){
+export function listening(audio,report=()=>{},journal=null,insights=null){
   const entry=document.getElementById('settings');
   const storage=profiles(),data=storage.read(),current=()=>data[data.slot];
   let active,legacy,unavailable=false,storageWarning=false;
@@ -679,7 +679,129 @@ export function listening(audio,report=()=>{}){
       hint('Let this player share track details and controls with the operating system, including compatible headsets and car displays. Others may see what you play.'),
       hint('Use the system audio output selector to connect a speaker or car. Available actions depend on the device and browser. Set up before driving.'));
   }
+  function historySettings(){
+    deviceObserver=new AbortController();
+    const {signal}=deviceObserver;
+    function check(label,action,id){
+      const wrapper=node('label',null,'snd-check'),input=identified(node('input'),id);
+      input.type='checkbox';
+      input.onchange=()=>journal.change(action(input.checked));
+      wrapper.append(input,label);
+      if(id==='historyKeep')explain(wrapper,label,
+        'Save track details and listening times for all libraries opened at this address in this profile.',
+        'Stop recording new intervals. Saved history stays until you clear it.');
+      else explain(wrapper,'Private session',
+        'Pause recording in this profile, including other open windows. The pause survives a restart.',
+        'Resume recording when Keep listening history is on.');
+      body.append(wrapper);
+      return input;
+    }
+    body.append(row(node('strong','Private listening history')),
+      hint('This player profile keeps one history for all libraries opened at this address. Anyone using the profile can view or export track details and listening times. Nothing syncs.'));
+    const keep=check('Keep listening history',on=>on?'on':'off','historyKeep');
+    const pause=check('Private session · pause until resumed',on=>on?'paused':'on','historyPause');
+    const message=hint(''),warning=hint(''),tools=node('div');
+    warning.setAttribute('role','alert');
+    warning.hidden=true;
+    message.setAttribute('role','status');
+    const out=button('Export JSON',()=>confirm(false),'historyExport');
+    const clear=button('Clear history',()=>confirm(true),'historyClear');
+    const stats=button('View insights',analyze,'historyStats');
+    explain(stats,'Listening insights','Pause recording, then explore time spent with tracks, artists, releases and genres. All calculations stay in this player.');
+    explain(out,'Export JSON','Pause recording to review and save a copy of your private history in pages of up to 250 intervals.');
+    explain(clear,'Clear history','Ask to erase history for all libraries opened at this address in this profile. Recording stops after you confirm.');
+    let url,revision=0;
+    function dismiss(){
+      ++revision;
+      if(url)URL.revokeObjectURL(url);
+      url=null;
+      tools.replaceChildren();
+      if(!signal.aborted&&tools.isConnected)guide.index();
+    }
+    signal.addEventListener('abort',dismiss,{once:true});
+    async function analyze(){
+      dismiss();
+      const ticket=revision;
+      const valid=()=>ticket===revision&&!signal.aborted;
+      tools.append(hint('Reading saved history…'));
+      try{
+        const result=await journal.summarize(insights.createInsights,valid);
+        if(!valid())return;
+        tools.replaceChildren();
+        const root=node('div');
+        tools.append(root);
+        insights.renderInsights(root,result,explain);
+        tools.append(explain(button('Close insights',dismiss),'Close insights','Hide these results without changing your stored history.'));
+        guide.index();
+      }catch{
+        if(valid())tools.replaceChildren(hint('Cannot display insights. Check local storage and try again.'));
+      }
+    }
+    async function show(after){
+      dismiss();
+      const ticket=revision;
+      try{
+        const page=await journal.exportPage(after);
+        if(ticket!==revision||signal.aborted)return;
+        if(!page.count){tools.append(hint('No saved intervals.'));return;}
+        const text=node('textarea');
+        text.setAttribute('aria-label','History JSON');
+        text.readOnly=true;
+        text.spellcheck=false;
+        text.value=page.text;
+        explain(text,'History JSON','This read-only page contains private track names, dates and listening activity.');
+        const actions=row(explain(button('Select JSON',()=>{text.focus();text.select();}),'Select JSON','Select all private records on this page so you can copy them.'));
+        if(location.protocol!=='mpx:'){
+          const link=node('a','Save page');
+          url=URL.createObjectURL(new Blob([page.text],{type:'application/json'}));
+          link.href=url;link.download='mpx-history-'+page.page+'.json';
+          actions.append(explain(link,'Save page','Download this page of listening history as a private JSON file.'));
+        }
+        if(page.next)actions.append(explain(button('Next page',()=>show(page.next)),'Next page','Replace the visible records with the next page. Save this page first if you need it.'));
+        actions.append(explain(button('Close export',dismiss),'Close export','Hide your records and discard this temporary download link.'));
+        tools.append(hint('Page '+page.page+' · '+page.count+' intervals'+(page.next?' · More available':' · Last page')),text,actions);
+        guide.index();
+      }catch{if(ticket===revision)tools.append(hint('Cannot read history. Check local storage and try again.'));}
+    }
+    function confirm(remove){
+      dismiss();
+      tools.append(hint(remove?'Permanently erase history for all libraries opened at this address in this profile and turn recording off? This cannot be undone.':
+        'Reveal saved track details and times for all libraries opened at this address in this profile? Save each page separately, up to 250 intervals per page.'),
+        row(explain(button('Cancel',dismiss),'Cancel','Return to History without clearing or revealing any saved records.'),
+          explain(button(remove?'Confirm clear':'Confirm export',()=>{
+            if(!remove)return void show();
+            dismiss();
+            warning.hidden=true;
+            journal.change('clear').then(cleared=>{
+              if(signal.aborted||cleared)return;
+              warning.textContent='Deletion is unconfirmed. Check storage and review the current history before confirming again.';
+              warning.hidden=false;
+            });
+          }),remove?'Confirm clear':'Confirm export',remove?
+            'Erase history for all libraries opened at this address in this profile. Exported files stay on disk.':
+            'Display the first page of private records so you can save or copy them.')));
+      guide.index();
+    }
+    body.append(message,warning,row(stats,out,clear),tools);
+    journal.watch(()=>{
+      dismiss();
+      const {on,paused,error,changing}=journal.state;
+      // Retain the user's selected state while the disabled controls
+      // wait for the committed generation. No grant exists while pending.
+      if(!changing){
+        keep.checked=on||paused;
+        pause.checked=paused;
+      }
+      keep.disabled=clear.disabled=changing;
+      pause.disabled=changing||error||!keep.checked;
+      stats.disabled=out.disabled=changing||on||error;
+      message.textContent=changing?'Updating…':error?'Recording stopped. Check storage and turn off Keep listening history to retry access without recording.':
+        on?'Recording on this device. Pause to view insights or export.':paused?'Private session. Recording paused across windows.':
+        'Recording off. Previously saved intervals stay here until cleared.';
+    },signal);
+  }
   const sections={Equalizer:eq,Filters:filters,Stereo:stereo,Dynamics:dynamics,Effects:effects,Presets:presets,Compare:compare,Devices:devices};
+  if(journal)sections.History=historySettings;
   function render(){
     deviceObserver?.abort();
     ++reading;suggestion=null;
@@ -800,5 +922,6 @@ export function listening(audio,report=()=>{}){
     entry.focus({preventScroll:true});
   };
   addEventListener('resize',()=>{if(sheet.open){guide.resize();paint();}});
-  return {route,media,lease,pause,volume:gate};
+  return {route,media,lease,pause,volume:gate,
+    mediaReady:()=>!legacy||legacy.connected&&legacy.ctx.state==='running'&&!blocked};
 }

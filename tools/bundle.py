@@ -187,6 +187,7 @@ def render():
     page = replace(page, r'<button id="artist".*?</button>', '<span id="artist"></span>')
     css = (UI / "style.css").read_text(encoding="utf-8").split("/* Library player */")[0] + EXTRA + MOBILE
     page = replace(page, r'<link rel="stylesheet" href="/sound.css">', "")
+    page = replace(page, r'<link rel="stylesheet" href="/insights.css">', "")
     css += (UI / "sound.css").read_text(encoding="utf-8")
     # Only the player sees continuous. Keep the decoder's other module bindings
     # private, even when the whole file runs as a single classic script.

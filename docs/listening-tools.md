@@ -4,6 +4,9 @@ Open **Settings** in the player that is producing sound. Start with a familiar
 recording at a low volume. Changes affect playback on this player. The source
 files, saved audio, tags and shared queue stay intact.
 
+In the library player, [private listening history](history.md) is a separate
+opt-in under **Settings → History**. It works with audio processing off.
+
 ## Explore a control
 
 Hover over a control or move to it with Tab to read its help. Switches describe
