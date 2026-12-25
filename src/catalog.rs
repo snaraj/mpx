@@ -306,15 +306,15 @@ fn read_frame(f: &mut impl Read, hash: Option<&mut crate::codec::Sha256>) -> Res
     }
     Ok(Frame { marker, bytes: b })
 }
-fn frame_at(file: &File, offset: u64) -> Result<Frame> {
-    struct Cursor<'a>(&'a File, u64);
-    impl Read for Cursor<'_> {
-        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-            let n = self.0.read_at(b, self.1)?;
-            self.1 += n as u64;
-            Ok(n)
-        }
+struct Cursor<'a>(&'a File, u64);
+impl Read for Cursor<'_> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read_at(b, self.1)?;
+        self.1 += n as u64;
+        Ok(n)
     }
+}
+fn frame_at(file: &File, offset: u64) -> Result<Frame> {
     read_frame(&mut Cursor(file, offset), None)
 }
 // Share repeated labels and search terms within one snapshot. Retain no
@@ -451,7 +451,71 @@ impl Row {
     }
 }
 
+// Each entry spans every row containing this folded term, across all fields.
+// Spans can contain false positives. The existing matcher remains authoritative.
+// Bound the accelerator independently of the number of rows and keep the scan
+// available for extreme vocabularies and for edits that introduce new terms.
+struct Span {
+    term: u32,
+    first: u32,
+    end: u32,
+}
+
+fn spans(rows: &[Row], vocabulary: &[Arc<str>]) -> Vec<Span> {
+    if rows.len() > u32::MAX as usize || vocabulary.len() > 2_000_000 {
+        return Vec::new();
+    }
+    let mut ranges: Vec<_> = (0..vocabulary.len() as u32)
+        .map(|term| Span {
+            term,
+            first: u32::MAX,
+            end: 0,
+        })
+        .collect();
+    for (pos, r) in rows.iter().enumerate() {
+        for token in &r.words {
+            let s = &mut ranges[*token as usize / SEARCH.len()];
+            s.first = s.first.min(pos as u32);
+            s.end = pos as u32 + 1;
+        }
+    }
+    ranges.sort_unstable_by(|a, b| vocabulary[a.term as usize].cmp(&vocabulary[b.term as usize]));
+    ranges
+}
+
+fn search_window(
+    ranges: &[Span],
+    vocab: &[Arc<str>],
+    terms: &[&str],
+    mut start: usize,
+    mut end: usize,
+) -> std::ops::Range<usize> {
+    if !ranges.is_empty() {
+        for &term in terms {
+            let i = ranges.partition_point(|s| vocab[s.term as usize].as_ref() < term);
+            let rest = &ranges[i..];
+            let n = rest.partition_point(|s| vocab[s.term as usize].starts_with(term));
+            if n == 0 {
+                return 0..0;
+            }
+            if n > 4096 {
+                continue;
+            }
+            let mut first = u32::MAX;
+            let mut last = 0;
+            for s in &rest[..n] {
+                first = first.min(s.first);
+                last = last.max(s.end);
+            }
+            start = start.max(first as usize);
+            end = end.min(last as usize);
+        }
+    }
+    start.min(end)..end
+}
+
 struct Index {
+    ranges: Vec<Span>,
     edits: Arc<Mutex<Cache>>,
     facets: std::sync::OnceLock<Result<crate::organize::Organizer>>,
     rows: Vec<Row>,
@@ -723,7 +787,10 @@ impl Index {
                 *snapshot.ids.get_mut(&r.id).ok_or(BAD)? = index;
             }
         }
+        drop(vocab.labels);
+        drop(vocab.terms);
         Ok(Self {
+            ranges: spans(&rows, &vocab.words),
             edits: Arc::default(),
             facets: std::sync::OnceLock::new(),
             file: snapshot.file,
@@ -740,9 +807,24 @@ impl Index {
     fn organizer(&self) -> Result<&crate::organize::Organizer> {
         self.facets
             .get_or_init(|| {
-                let mut facets = crate::organize::Organizer::new();
+                let mut facets = crate::organize::Organizer::for_snapshot(&self.generation);
+                // Reuse a single bounded read-ahead buffer for adjacent frames.
+                // Out-of-order seq values are legal. Never use the physical
+                // order instead of catalog order or share a seek cursor.
+                let mut stream = BufReader::with_capacity(128 * 1024, Cursor(&self.file, 0));
+                let mut next = 0;
                 for row in &self.rows {
-                    let value = self.raw(row)?;
+                    let frame = if row.offset == next || next == 0 {
+                        if next == 0 {
+                            stream.get_mut().1 = row.offset;
+                        }
+                        let frame = read_frame(&mut stream, None)?;
+                        next = row.offset + (frame.marker.len() + frame.bytes.len()) as u64;
+                        frame
+                    } else {
+                        frame_at(&self.file, row.offset)?
+                    };
+                    let value = parse(&frame.bytes)?;
                     facets.add(
                         &row.id,
                         value.get("data").ok_or(IO)?,
@@ -770,8 +852,31 @@ impl Index {
         })
     }
 
+    fn track_lyrics(&self, r: &Row, entry: &V, prefer_timed: bool) -> Result<V> {
+        extra::lyrics(entry.get("tags").ok_or(IO)?, prefer_timed, || {
+            let media = self.media()?;
+            media.snapshot(r.rel.as_ref(), &r.sig, |_| {
+                for ext in ["lrc", "LRC"] {
+                    let p = r.rel.with_extension(ext);
+                    let f = match media.access(&p) {
+                        Ok(f) => f,
+                        Err("missing") => continue,
+                        Err(e) => return Err(e),
+                    };
+                    let bytes = media.snapshot(&p, &stamp(&f)?, |f| small(f, 256 * 1024))?;
+                    if !bytes.is_empty() {
+                        return Ok(Some(bytes));
+                    }
+                }
+                Ok(None)
+            })
+        })
+    }
     fn detail(&self, row: &Row, pos: usize, edits: &Overlay) -> Result<V> {
-        let V::Object(mut entry) = self.raw(row)? else {
+        self.render_detail(row, pos, edits, self.raw(row)?)
+    }
+    fn render_detail(&self, row: &Row, pos: usize, edits: &Overlay, entry: V) -> Result<V> {
+        let V::Object(mut entry) = entry else {
             return Err(IO);
         };
         let mut data = entry.remove("data").ok_or(IO)?;
@@ -843,7 +948,19 @@ impl Index {
         let mut next = V::Null;
         let mut last = 0;
         let start = self.rows.partition_point(|r| r.seq <= after as usize);
-        for (pos, r) in self.rows.iter().enumerate().skip(start) {
+        let window = if edits.is_empty() && !words.is_empty() {
+            search_window(
+                &self.ranges,
+                &self.vocabulary,
+                &words,
+                start,
+                self.rows.len(),
+            )
+        } else {
+            start..self.rows.len()
+        };
+        for pos in window {
+            let r = &self.rows[pos];
             if filter.is_some_and(|f| f != r.release.as_ref()) {
                 continue;
             }
@@ -1574,6 +1691,45 @@ impl Engine {
     pub fn source(&self) -> Result<PathBuf> {
         Ok(self.index()?.media()?.path)
     }
+    // Pin both Arcs for the complete pass. Independent per-track requests
+    // could otherwise mix revisions if edits appear and disappear mid-scan.
+    pub(crate) fn visit_coverage(
+        &self,
+        mut visit: impl FnMut(&V, &V) -> Result<()>,
+    ) -> Result<usize> {
+        let index = self.index()?;
+        let edits = index.overlay(&self.dir)?;
+        index.media()?;
+        let mut paths = HashSet::new();
+        for (pos, row) in index.rows.iter().enumerate() {
+            if !paths.insert(row.rel.as_ref()) {
+                return Err(BAD);
+            }
+            let entry = index.raw(row)?;
+            let data = entry.get("data").ok_or(BAD)?;
+            let version = string(data, "version")?;
+            let digest = string(data, "sha256")?;
+            if version != sha256(format!("{}{}", row.id, row.sig).as_bytes())
+                || (!digest.is_empty() && !hex(digest, 64))
+            {
+                return Err(BAD);
+            }
+            // Observe a cached digest if present, without asking for audio.
+            if digest.is_empty() {
+                cached(&self.dir, version)?;
+            }
+            // A replacement must never hide a damaged source tag list.
+            extra::validate_coverage_tags(entry.get("tags").ok_or(IO)?)?;
+            let lyrics = index.track_lyrics(row, &entry, true)?;
+            let detail = index.render_detail(row, pos, &edits, entry)?;
+            visit(&detail, &lyrics)?;
+        }
+        index.media()?;
+        if stamp(&index.file)? != index.stamp || !Arc::ptr_eq(&index, &self.index()?) {
+            return Err(CHANGED);
+        }
+        Ok(index.rows.len())
+    }
     fn checksum(&self, idx: &Index, row: &Row, prepare: bool) -> Result<String> {
         let value = idx.raw(row)?.get("data").ok_or(IO)?.clone();
         let hash = string(&value, "sha256")?;
@@ -1738,25 +1894,7 @@ impl Engine {
                     }
                 }
                 let prefer_timed = req.get("prefer_timed").and_then(V::as_bool) == Some(true);
-                extra::lyrics(entry.get("tags").ok_or(IO)?, prefer_timed, || {
-                    let media = index.media()?;
-                    media.snapshot(r.rel.as_ref(), &r.sig, |_| {
-                        for ext in ["lrc", "LRC"] {
-                            let p = r.rel.with_extension(ext);
-                            let f = match media.access(&p) {
-                                Ok(f) => f,
-                                Err("missing") => continue,
-                                Err(e) => return Err(e),
-                            };
-                            let bytes =
-                                media.snapshot(&p, &stamp(&f)?, |f| small(f, 256 * 1024))?;
-                            if !bytes.is_empty() {
-                                return Ok(Some(bytes));
-                            }
-                        }
-                        Ok(None)
-                    })
-                })
+                index.track_lyrics(r, &entry, prefer_timed)
             }
             "cover" => {
                 let id = string(req, "hash")?;
@@ -1775,5 +1913,62 @@ impl Engine {
             "read" => Ok(self.audio_block(&index, req)?.legacy()),
             _ => Err(BAD),
         }
+    }
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+
+    #[test]
+    fn windows_preserve_all_potential_hits_even_with_interleaved_terms() {
+        let terms: Vec<Arc<str>> = ["arc", "arch", "aria", "été", "星"]
+            .iter()
+            .copied()
+            .map(Into::into)
+            .collect();
+        let ranges = vec![
+            Span {
+                term: 0,
+                first: 2,
+                end: 6,
+            },
+            Span {
+                term: 1,
+                first: 1,
+                end: 3,
+            },
+            Span {
+                term: 2,
+                first: 3,
+                end: 4,
+            },
+            Span {
+                term: 3,
+                first: 4,
+                end: 8,
+            },
+            Span {
+                term: 4,
+                first: 7,
+                end: 10,
+            },
+        ];
+        assert_eq!(search_window(&ranges, &terms, &["arc"], 0, 10), 1..6);
+        assert_eq!(search_window(&ranges, &terms, &["arc", "é"], 0, 10), 4..6);
+        assert_eq!(search_window(&ranges, &terms, &["arc"], 4, 10), 4..6);
+        assert_eq!(search_window(&ranges, &terms, &["星"], 0, 10), 7..10);
+        assert!(search_window(&ranges, &terms, &["arch", "星"], 0, 10).is_empty());
+        assert!(search_window(&ranges, &terms, &["absent"], 0, 10).is_empty());
+        assert!(search_window(&ranges, &terms, &["arc"], 8, 10).is_empty());
+        assert_eq!(search_window(&[], &terms, &["absent"], 1, 10), 1..10);
+        let common: Vec<Span> = (0..4097)
+            .map(|_| Span {
+                term: 1,
+                first: 3,
+                end: 5,
+            })
+            .collect();
+        assert_eq!(search_window(&common, &terms, &["a"], 1, 10), 1..10);
     }
 }
