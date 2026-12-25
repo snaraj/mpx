@@ -55,6 +55,19 @@ Each cell contains median and 95th-percentile milliseconds over 40 queries, retu
 
 A first query materialized every matching row ID. At 100,000 rows on the Mac, its common-query p95 was 24.79 ms. Driving the join from the FTS cursor reduced it to 2.30 ms. Prefix search cost continues to grow. This does not establish capacity for 100 million files.
 
+## First filter during playback
+
+Run the following from a trusted checkout with the existing eight-track integration fixture, a writable private `.local` directory and stable Rust. Keep this test separate from the metadata-only timing runs.
+
+```sh
+rustc --edition=2021 -O --test src/main.rs -o .local/filter-tests
+.local/filter-tests --exact scale_tests::cold_facet_with_audio --ignored --nocapture
+```
+
+The test scans a temporary copy of one FLAC and adds 99,999 synthetic catalog entries. Two threads share one engine. The first requests the genre counts while the second reads binary ranges and sends the bytes through the native decoder. A pass requires the first decoded PCM write to arrive during the request, the exact catalog count, matching source ranges and equality of PCM digests and sample counts against a separate decode of the original fixture. The reference uses the same decoder. The independent decoder checks above remain necessary.
+
+Record catalog open time separately. The first PCM interval starts just before the stream decoder runs on the open engine. This measures readiness for output. Device buffering, the UI, the OS mixer, network delays and the DAC are outside this test. The OS file cache may already be warm. Repeat with fresh processes and record misses as well as passes.
+
 ## Client timing
 
 One completed two-profile run against the Pi measured 327 ms from navigation to first sleeve DOM, 1,400 ms to decoded artwork, 654 ms from the automation's play action to media time progression, 1,135 ms for a remote pause and 1,817 ms for the first download. These include the harness and Wi-Fi path. No microphone or system audio was recorded. The pause delay is an open issue. Polling, background tabs and transferring full-resolution art compete on the same pipe.

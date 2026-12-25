@@ -4,6 +4,7 @@ use crate::codec::sha256;
 use crate::json::{self, object, Value};
 use crate::storage::{self, CHANGED, IO};
 use crate::Result;
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fs::File;
@@ -144,28 +145,45 @@ fn valid_id(s: &str) -> bool {
 }
 
 fn key(raw: &str) -> Result<String> {
-    if raw.len() > 256 || raw.chars().any(char::is_control) {
-        return Err(BAD);
-    }
-    let mut name = String::new();
-    let mut separator = false;
-    for c in raw.trim().chars().flat_map(char::to_lowercase) {
-        if c.is_alphanumeric() {
-            if separator && !name.is_empty() {
-                name.push('_');
-            }
-            name.push(c);
-            separator = false;
-        } else if matches!(c, '-' | '_' | '.' | ' ') {
-            separator = true;
-        } else {
+    normalized_key(raw).map(Cow::into_owned)
+}
+
+// Most source tags are already lowercase ASCII. Borrow these and fixed
+// aliases for the row, keeping Unicode case expansion on the general path.
+fn normalized_key(raw: &str) -> Result<Cow<'_, str>> {
+    let name = if raw.len() <= 64
+        && raw.split('_').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        }) {
+        Cow::Borrowed(raw)
+    } else {
+        if raw.len() > 256 || raw.chars().any(char::is_control) {
             return Err(BAD);
         }
-    }
-    if name.is_empty() || name.len() > 64 {
-        return Err(BAD);
-    }
-    let normal = match name.as_str() {
+        let mut name = String::with_capacity(raw.len().min(64));
+        let mut separator = false;
+        for c in raw.trim().chars().flat_map(char::to_lowercase) {
+            if c.is_alphanumeric() {
+                if separator && !name.is_empty() {
+                    name.push('_');
+                }
+                name.push(c);
+                separator = false;
+            } else if matches!(c, '-' | '_' | '.' | ' ') {
+                separator = true;
+            } else {
+                return Err(BAD);
+            }
+        }
+        if name.is_empty() || name.len() > 64 {
+            return Err(BAD);
+        }
+        Cow::Owned(name)
+    };
+    let normal = match name.as_ref() {
         "albumartist" => "album_artist",
         "albumartistsort" => "album_artist_sort",
         "recordlabel" | "record_label" => "label",
@@ -182,7 +200,7 @@ fn key(raw: &str) -> Result<String> {
         "initialkey" | "initial_key" => "key",
         _ => return Ok(name),
     };
-    Ok(normal.to_string())
+    Ok(Cow::Borrowed(normal))
 }
 
 fn metadata(k: &str) -> bool {
@@ -517,6 +535,63 @@ impl Inheritance {
     }
 }
 
+// Stage a row without modifying the dictionaries until all budgets pass.
+// A single value needs no heap allocation. Aliases append in source order
+// and share one incomplete marker even when a display fallback fills a gap.
+#[derive(Default)]
+enum RowLabels<'a> {
+    #[default]
+    Empty,
+    One(&'a str),
+    Many(Vec<&'a str>),
+}
+
+#[derive(Default)]
+struct RowField<'a> {
+    values: RowLabels<'a>,
+    incomplete: bool,
+}
+
+impl<'a> RowField<'a> {
+    fn labels(&self) -> &[&'a str] {
+        match &self.values {
+            RowLabels::Empty => &[],
+            RowLabels::One(value) => std::slice::from_ref(value),
+            RowLabels::Many(values) => values,
+        }
+    }
+
+    fn extend(&mut self, values: &'a Value) {
+        let Some(items) = values.as_array() else {
+            self.incomplete |= !matches!(values, Value::Null);
+            return;
+        };
+        for item in items {
+            let Some(s) = item.as_str().map(str::trim) else {
+                self.incomplete |= !matches!(item, Value::Null);
+                continue;
+            };
+            let labels = self.labels();
+            if s.is_empty() || labels.contains(&s) {
+                continue;
+            }
+            if labels.len() == MAX_VALUES {
+                self.incomplete = true;
+                break;
+            }
+            if !usable(s) {
+                self.incomplete = true;
+                continue;
+            }
+            match &mut self.values {
+                RowLabels::Empty => self.values = RowLabels::One(s),
+                RowLabels::One(first) => self.values = RowLabels::Many(vec![*first, s]),
+                RowLabels::Many(list) => list.push(s),
+            }
+        }
+    }
+}
+
 // Cache only the displayed buckets. Selection revision already binds the
 // snapshot, overlay, filter intent and exact row membership. The page cursor
 // and page size change IDs, never bucket counts. Four pages cost at most
@@ -564,9 +639,6 @@ impl Organizer {
     // A bounded hash chain ties previews to this catalog even in standalone
     // use without a library file. Component lengths prevent ambiguous joins.
     fn fingerprint(&mut self, value: &str) {
-        if self.snapshot_generation.is_some() {
-            return;
-        }
         self.fingerprint
             .extend_from_slice(&(value.len() as u32).to_le_bytes());
         self.fingerprint.extend_from_slice(value.as_bytes());
@@ -588,77 +660,62 @@ impl Organizer {
             Value::Null => None,
             _ => return Err(BAD),
         };
-        let mut fields: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-        let mut incomplete = BTreeSet::new();
+        let mut fields = BTreeMap::<Cow<'_, str>, RowField<'_>>::new();
         for (raw, values) in tags.into_iter().flatten() {
-            let Ok(k) = key(raw) else { continue };
+            let Ok(k) = normalized_key(raw) else { continue };
             if !metadata(&k) {
                 continue;
             }
-            let Some(items) = values.as_array() else {
-                if !matches!(values, Value::Null) {
-                    incomplete.insert(k);
-                }
-                continue;
-            };
-            let mut partial = false;
-            let list = fields.entry(k.clone()).or_default();
-            for item in items {
-                let Some(s) = item.as_str().map(str::trim) else {
-                    partial |= !matches!(item, Value::Null);
-                    continue;
-                };
-                if s.is_empty() || list.contains(&s) {
-                    continue;
-                }
-                if list.len() == MAX_VALUES {
-                    partial = true;
-                    break;
-                }
-                if usable(s) {
-                    list.push(s);
-                } else {
-                    partial = true;
+            use std::collections::btree_map::Entry;
+            match fields.entry(k) {
+                Entry::Occupied(mut entry) => entry.get_mut().extend(values),
+                Entry::Vacant(entry) => {
+                    let mut field = RowField::default();
+                    field.extend(values);
+                    if !field.labels().is_empty() || field.incomplete {
+                        entry.insert(field);
+                    }
                 }
             }
-            if partial {
-                incomplete.insert(k);
+            if fields.len() > MAX_COLUMNS {
+                return Err("range");
             }
         }
-        fields.retain(|_, list| !list.is_empty());
         for (obj, names) in [
             (data, PUBLIC),
             (data.get("audio").unwrap_or(&Value::Null), AUDIO),
         ] {
             for &name in names {
-                if fields.contains_key(name) {
-                    continue;
-                }
                 if let Some(Value::Str(s) | Value::Num(s)) = obj.get(name) {
                     let value = s.trim();
-                    if usable(value) && !(matches!(name, "disc_no" | "track_no") && value == "0") {
-                        fields.insert(name.to_string(), vec![value]);
-                    } else if !value.is_empty() && !usable(value) && metadata(name) {
-                        incomplete.insert(name.to_string());
+                    if value.is_empty() || (matches!(name, "disc_no" | "track_no") && value == "0")
+                    {
+                        continue;
+                    }
+                    let valid = usable(value);
+                    if !valid && !metadata(name) {
+                        continue;
+                    }
+                    let field = fields.entry(Cow::Borrowed(name)).or_default();
+                    if field.labels().is_empty() {
+                        if valid {
+                            field.values = RowLabels::One(value);
+                        } else {
+                            field.incomplete = true;
+                        }
                     }
                 }
             }
         }
-        // Even a field containing only excluded values needs a row marker.
-        for k in &incomplete {
-            fields.entry(k.clone()).or_default();
-        }
-        let count = fields.values().map(Vec::len).sum::<usize>();
-        let new_keys = fields
-            .keys()
-            .filter(|k| !self.fields.contains_key(*k))
-            .count();
-        // Bound high-cardinality fields separately from the compact postings.
-        // Budget for each label's allocation and dictionary entries as well.
+        // Look up each column once during preflight. Charge only new labels.
         let mut bytes = self.dictionary_bytes;
-        for (field, labels) in &fields {
-            let column = self.fields.get(field);
-            for &label in labels {
+        let mut count = 0;
+        let mut new_keys = 0;
+        for (name, field) in &fields {
+            let column = self.fields.get(name.as_ref());
+            new_keys += column.is_none() as usize;
+            count += field.labels().len();
+            for &label in field.labels() {
                 if !column.is_some_and(|col| col.labels.get(label).is_some()) {
                     bytes = bytes.checked_add(16 + label.len()).ok_or("range")?;
                 }
@@ -683,27 +740,33 @@ impl Organizer {
         let row = self.ids.intern(id);
         self.inheritance.push(inheritance);
         self.postings += count;
-        self.fingerprint(id);
-        self.fingerprint(data.get("version").and_then(Value::as_str).unwrap_or(""));
-        for (k, values) in fields {
-            self.fingerprint(&k);
-            let partial = incomplete.contains(&k);
-            if partial {
-                self.fingerprint("\0"); // never a usable value
-            }
-            for value in &values {
-                self.fingerprint(value);
+        if self.snapshot_generation.is_none() {
+            self.fingerprint(id);
+            self.fingerprint(data.get("version").and_then(Value::as_str).unwrap_or(""));
+            for (name, field) in &fields {
+                self.fingerprint(name);
+                if field.incomplete {
+                    self.fingerprint("\0"); // never a usable value
+                }
+                for value in field.labels() {
+                    self.fingerprint(value);
+                }
+                self.fingerprint("");
             }
             self.fingerprint("");
-            let col = self.fields.entry(k).or_default();
-            if partial {
+        }
+        for (name, field) in fields {
+            let col = match self.fields.get_mut(name.as_ref()) {
+                Some(column) => column,
+                None => self.fields.entry(name.into_owned()).or_default(),
+            };
+            if field.incomplete {
                 col.incomplete.push(row);
             }
-            for value in values {
+            for value in field.labels() {
                 col.push(row, value);
             }
         }
-        self.fingerprint("");
         Ok(())
     }
 
@@ -1595,6 +1658,155 @@ mod tests {
             ]),
         );
         command
+    }
+
+    #[test]
+    fn borrowed_keys_keep_normalization_and_byte_limits() {
+        for (raw, expected) in [
+            ("custom_4", "custom_4"),
+            ("albumartist", "album_artist"),
+            ("audio_sample_rate", "sample_rate"),
+            ("record_label", "label"),
+        ] {
+            assert!(matches!(normalized_key(raw), Ok(Cow::Borrowed(k)) if k == expected));
+        }
+        assert_eq!(key("_artist__name_").unwrap(), "artist_name");
+        assert_eq!(key("　Été._-Σ　").unwrap(), "été_σ");
+        assert_eq!(key(&"É".repeat(32)).unwrap(), "é".repeat(32));
+        assert_eq!(key(&"É".repeat(33)), Err(BAD));
+        assert_eq!(key(&"x".repeat(65)), Err(BAD));
+        assert_eq!(key(&format!("{}a", "_".repeat(255))).unwrap(), "a");
+        assert_eq!(key(&format!("{}a", "_".repeat(256))), Err(BAD));
+        for raw in ["", "_", "a/b", "title\t", "İ"] {
+            assert_eq!(key(raw), Err(BAD));
+        }
+    }
+
+    #[test]
+    fn column_limit_counts_partial_fields_but_not_blanks_or_aliases() {
+        let mut tags: BTreeMap<_, _> = (1..MAX_COLUMNS)
+            .map(|i| (format!("k{i}"), Value::Bool(false)))
+            .collect();
+        tags.insert("empty".into(), parse(r#"[" ",null]"#));
+        tags.insert(
+            "album_artist".into(),
+            Value::Array(
+                (0..MAX_VALUES)
+                    .map(|n| Value::from(n.to_string()))
+                    .collect(),
+            ),
+        );
+        tags.insert("albumartist".into(), parse(r#"["0"]"#));
+        let mut org = Organizer::new();
+        let data = parse("{}");
+        org.add("a", &data, &Value::Object(tags)).unwrap();
+        assert_eq!(org.fields.len(), MAX_COLUMNS);
+        assert_eq!(org.postings, MAX_VALUES);
+        assert!(org.fields["album_artist"].incomplete.is_empty());
+        let before = org.fingerprint.clone();
+        assert_eq!(
+            org.add("b", &parse(r#"{"title":"Additional"}"#), &Value::Null),
+            Err("range")
+        );
+        assert_eq!(org.ids.len(), 1);
+        assert_eq!(org.fingerprint, before);
+        org.add("b", &data, &parse(r#"{"albumartist":["B"]}"#))
+            .unwrap();
+        assert_eq!(org.fields.len(), MAX_COLUMNS);
+    }
+
+    #[test]
+    fn add_preserves_alias_order_fallbacks_and_fingerprint() {
+        let data = parse(
+            r#"{"version":"v","album":"Default","title":"Fallback",
+            "album_artist":"Ignored","disc_no":0,"audio":{"bits":24,"sample_rate":48000}}"#,
+        );
+        let tags = parse(
+            r#"{
+            "ALBUM ARTIST":[" Red ","red","Red",null],"album_artist":["Blue","Red"],
+            "albumartist":["Gold",42],"album":[" ",null],"title":false,
+            "Record-Label":["A"],"label":["B"," A "],"recordlabel":["C"],
+            "bit_depth":["16"],"audio_sample_rate":["ignored"],"lyrics":["ignore"],
+            "empty":[null," "],"partial":[false],"ΟΣ":["Σ"],"音--樂":["音色"]
+        }"#,
+        );
+        // The standalone hash chain uses normalized field order, but values
+        // follow the original key order, with exact duplicates removed.
+        let parts: &[&[&str]] = &[
+            &["a", "v"],
+            &["album", "Default", ""],
+            &["album_artist", "\0", "Red", "red", "Blue", "Gold", ""],
+            &["bits", "24", ""],
+            &["label", "A", "B", "C", ""],
+            &["partial", "\0", ""],
+            &["sample_rate", "48000", ""],
+            &["title", "\0", "Fallback", ""],
+            &["οσ", "Σ", ""],
+            &["音_樂", "音色", ""],
+            &[""],
+        ];
+        let mut expected = Vec::new();
+        for part in parts.iter().copied().flatten() {
+            expected.extend_from_slice(&(part.len() as u32).to_le_bytes());
+            expected.extend_from_slice(part.as_bytes());
+        }
+        for mut org in [Organizer::new(), Organizer::for_snapshot("generation")] {
+            org.add("a", &data, &tags).unwrap();
+            assert_eq!(org.fields.len(), 9);
+            assert_eq!(org.postings, 13);
+            assert_eq!(
+                org.fields["album_artist"].row(0).collect::<Vec<_>>(),
+                ["Red", "red", "Blue", "Gold"]
+            );
+            assert_eq!(
+                org.fields["label"].row(0).collect::<Vec<_>>(),
+                ["A", "B", "C"]
+            );
+            for field in ["album_artist", "partial", "title"] {
+                assert_eq!(org.fields[field].incomplete, [0]);
+            }
+            assert!(org.fields["album"].incomplete.is_empty());
+            if org.snapshot_generation.is_some() {
+                assert!(org.fingerprint.is_empty());
+            } else {
+                assert_eq!(org.fingerprint, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_rows_leave_budgets_columns_cache_and_fingerprint_untouched() {
+        let mut org = Organizer::new();
+        let data = parse(r#"{"title":"Existing"}"#);
+        org.add("a", &data, &Value::Null).unwrap();
+        let previous = org.fingerprint.clone();
+        org.cache.lock().unwrap().stamp = "original".into();
+        let tags = parse(r#"{"Genre":["Jazz",false],"genre":["Jazz"]}"#);
+        let charge = 16 + "Jazz".len();
+        for (postings, bytes) in [
+            (MAX_POSTINGS - 1, MAX_DICTIONARY - charge),
+            (MAX_POSTINGS - 2, MAX_DICTIONARY - charge + 1),
+        ] {
+            org.postings = postings;
+            org.dictionary_bytes = bytes;
+            assert_eq!(org.add("b", &data, &tags), Err("range"));
+            assert_eq!((org.postings, org.dictionary_bytes), (postings, bytes));
+            assert_eq!(
+                (org.ids.len(), org.inheritance.len(), org.fields.len()),
+                (1, 1, 1)
+            );
+            assert_eq!(org.fields["title"].len(), 1);
+            assert_eq!(org.fingerprint, previous);
+            assert_eq!(org.cache.lock().unwrap().stamp, "original");
+        }
+        org.dictionary_bytes = MAX_DICTIONARY - charge;
+        org.add("b", &data, &tags).unwrap();
+        assert_eq!(
+            (org.postings, org.dictionary_bytes),
+            (MAX_POSTINGS, MAX_DICTIONARY)
+        );
+        assert_eq!(org.fields["genre"].incomplete, [1]);
+        assert!(org.cache.lock().unwrap().stamp.is_empty());
     }
 
     #[test]

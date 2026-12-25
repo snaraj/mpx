@@ -87,20 +87,67 @@ impl Sha256 {
     }
 }
 
-fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
+const K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
 
+#[inline]
+fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if std::arch::is_aarch64_feature_detected!("sha2") {
+        // SAFETY: the platform guarantees the SHA2 instruction set on this path.
+        return unsafe { compress_arm(state, block) };
+    }
+    compress_portable(state, block);
+}
+
+// Use the same block bytes, state, round constants and final additions on
+// every platform. Only the block transform can use the CPU instructions.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "sha2")]
+unsafe fn compress_arm(state: &mut [u32; 8], block: &[u8; 64]) {
+    use std::arch::aarch64::*;
+
+    // SAFETY: each load below reads exactly four u32s or sixteen bytes.
+    // State is two adjacent groups, block and K are split into exact groups.
+    // NEON permits unaligned loads and stores.
+    let initial_abcd = unsafe { vld1q_u32(state.as_ptr()) };
+    let initial_efgh = unsafe { vld1q_u32(state[4..].as_ptr()) };
+    let mut abcd = initial_abcd;
+    let mut efgh = initial_efgh;
+    let mut words = [vdupq_n_u32(0); 4];
+    for (slot, bytes) in words.iter_mut().zip(block.chunks_exact(16)) {
+        let bytes = unsafe { vld1q_u8(bytes.as_ptr()) };
+        *slot = vreinterpretq_u32_u8(vrev32q_u8(bytes));
+    }
+
+    for (group, constants) in K.chunks_exact(4).enumerate() {
+        let i = group % 4;
+        let wk = vaddq_u32(words[i], unsafe { vld1q_u32(constants.as_ptr()) });
+        if group < 12 {
+            let next = vsha256su0q_u32(words[i], words[(i + 1) % 4]);
+            words[i] = vsha256su1q_u32(next, words[(i + 2) % 4], words[(i + 3) % 4]);
+        }
+        let old = abcd;
+        abcd = vsha256hq_u32(old, efgh, wk);
+        efgh = vsha256h2q_u32(efgh, old, wk);
+    }
+
+    // SAFETY: state contains exactly eight words, split into two groups.
+    unsafe {
+        vst1q_u32(state.as_mut_ptr(), vaddq_u32(initial_abcd, abcd));
+        vst1q_u32(state[4..].as_mut_ptr(), vaddq_u32(initial_efgh, efgh));
+    }
+}
+
+fn compress_portable(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
     for (word, b) in w.iter_mut().zip(block.chunks_exact(4)) {
         *word = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
@@ -214,6 +261,22 @@ pub fn unbase64(s: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_matches_portable_for_consecutive_blocks() {
+        let mut expected = Sha256::new().state;
+        let mut actual = expected;
+        for n in 0..1024u32 {
+            let mut block = [0u8; 64];
+            for (i, chunk) in block.chunks_exact_mut(4).enumerate() {
+                let word = n.wrapping_mul(0x10203041).rotate_left(i as u32) ^ i as u32;
+                chunk.copy_from_slice(&word.to_be_bytes());
+            }
+            compress_portable(&mut expected, &block);
+            compress(&mut actual, &block);
+            assert_eq!(actual, expected, "block {n}");
+        }
+    }
 
     #[test]
     fn sha256_known_answers() {
