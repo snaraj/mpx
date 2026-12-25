@@ -3,6 +3,7 @@
 import argparse
 import os
 import runpy
+import shlex
 from pathlib import Path
 import shutil
 import stat
@@ -20,7 +21,7 @@ PUBLIC = {
     "docs": ("history.md", "scale.md", "media-controls.md", "listening-tools.md", "android.md", "release.md", "alpha.md", "recovery.md", "offline.md", "gapless.md", "continuity.md", "continuous.md", "device.md", "flux.md", "playback-validation.md", "gallery.md",
              "architecture.md", "organizing.md", "portable.md", "storage.md", "ci.md", "listening-research.md",
              "macos.md", "ownership.md", "transfer.md", "verification.md", "cluster.md", "container.md", "threat-model.md"),
-    "src": ("version.rs", "continuous.rs", "output.rs", "transport.rs",
+    "src": ("version.rs", "continuous.rs", "output.rs", "transport.rs", "intake_transfer.rs",
              "audio_tests.rs", "catalog.rs", "catalog_tests.rs", "codec.rs", "desktop.rs", "extra.rs", "flac.rs", "json.rs", "mac.rs", "main.rs", "organize.rs", "playlists.rs", "probe.rs", "room.rs", "runtime.rs", "scale_tests.rs", "storage.rs"),
     "src/mac": ("intake.rs", "tags.rs", "publish.rs", "choose.rs", "assets.rs", "bridge.rs", "native.rs", "objc.rs", "tasks.rs"),
     "src/probe": ("aac.rs", "aiff.rs", "ape.rs", "asf.rs", "flac.rs", "mp3.rs", "mp4.rs", "ogg.rs", "tests.rs", "wave.rs"),
@@ -96,6 +97,12 @@ def native(work, env, test=False):
     if test:
         subprocess.run([out, "--quiet"], cwd=work, env=env, check=True)
         if sys.platform == "darwin":
+            # The default asset tests must retain the unconfigured build.
+            # Bind only the isolated launcher test to this temporary path.
+            subprocess.run([compiler, "--edition=2021", "-Dwarnings", "--test",
+                            "src/main.rs", "-o", work / "native-import-tests"],
+                           cwd=work, check=True, env={**build_env,
+                           "MPX_NATIVE_IMPORT": str(work / "mpx-fixture-launcher")})
             # Keep subprocesses out of parallel tests that depend on pipe EOF.
             syntax = subprocess.run(
                 [out, "--ignored", "--exact", "mac::assets::tests::embedded_player_javascript_parses"],
@@ -131,6 +138,29 @@ def native(work, env, test=False):
     return out
 
 
+def check_hosted_import(work, env, tests, player):
+    # The test binary is bound only to this throwaway launcher. The real
+    # CLI sender and protocol receiver run over pipes with no network job.
+    dest = work / "incoming"
+    dest.mkdir(mode=0o700)
+    launcher = work / "mpx-fixture-launcher"
+    args = shlex.join([str(work / "fixture.lock"), "/usr/bin/true", "--",
+                       sys.executable, "-IB", str(work / "tools/transfer.py"), "receive", str(dest)])
+    with launcher.open("x", encoding="utf-8") as script:
+        script.write('#!/bin/sh\nset -eu\n[ "$MPX_IMPORT_PARENT" = "$PPID" ]\n'
+                     f'exec {shlex.quote(str(player))} intake-transfer "$1" {args}\n')
+    launcher.chmod(0o700)
+    result = subprocess.run(
+        [tests, "--ignored", "--exact", "mac::intake::tests::hosted_copy_through_fixture_launcher"],
+        cwd=work, env={**env, "TMPDIR": str(work)}, check=True, timeout=30,
+        stdout=subprocess.PIPE, text=True)
+    print(result.stdout, end="")
+    copies = list((dest / "MPX Imports").glob("*.flac"))
+    if ("1 passed;" not in result.stdout or len(copies) != 1 or
+            copies[0].read_bytes() != b"reviewed fixture"):
+        raise SystemExit("Mac confirmed import did not reach the test receiver")
+
+
 def run_gate(work, env):
     paths = snapshot(work)
     if (ROOT / ".git").exists():
@@ -146,7 +176,10 @@ def run_gate(work, env):
     # Audit the exact staged compiler inputs before uploading any archive.
     runpy.run_path(str(work / "packaging/build.py"))["sources"]()
     native(work, env, test=True)
-    env = {**env, 'MPX_TEST_BINARY': str(native(work,env))}
+    player = native(work, env)
+    if sys.platform == "darwin":
+        check_hosted_import(work, env, work / "native-import-tests", player)
+    env = {**env, 'MPX_TEST_BINARY': str(player)}
     release = runpy.run_path(str(work / "tools/version.py"))["check"]()
     actual = subprocess.check_output([env["MPX_TEST_BINARY"], "--version"], env=env, text=True)
     if actual != f"MPX {release}\n":
