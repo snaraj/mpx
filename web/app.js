@@ -3,7 +3,7 @@ import {createInsights,renderInsights} from './insights.js';
 import {listeningHistory} from './history.js';
 import {continuous,queuePlan} from './gapless.js';
 import {savedItems,savedVersions,localAudio,localCover,audioUrl,save,rename,offlineControls,playbackCache,openPlaylistCopy} from './local.js';
-import {sleeve,dropSleeve,resetSleeves,labels,restored,saveLabels,shelfHint,primeShelf} from './visual.js';
+import {sleeve,dropSleeve,resetSleeves,suspendSleeves,labels,restored,saveLabels,shelfHint,primeShelf} from './visual.js';
 import {organize} from './organize.js';
 import {lists} from './lists.js';
 import {explore} from './explore.js';
@@ -331,6 +331,8 @@ function connected(value) {
 function requireRejoin(reason){
   if(rejoinReason)return;
   rejoinReason=reason;
+  const status=$('sessionStatus');
+  if(status)status.textContent=reason;
   // Invalidate every outstanding read, preparation and audio start for the
   // expired lease. Saved playback has its own clock and needs no server.
   if(!isLocal){
@@ -1625,6 +1627,7 @@ $('device').onclick=()=>{
     if(isLocal)body.append(el('p','Joining a session stops this offline copy.'));
     const message=el('p',rejoinReason||
       'Choose the same session on another player to share a queue. Numbered queues clear when the server restarts.');
+    message.id='sessionStatus';
     message.setAttribute('role','status');
     const join=button('Join session',async()=>{
       const slot=Number(selection.value);
@@ -1677,6 +1680,7 @@ $('device').onclick=()=>{
         if(!current()||pending.signal.aborted)throw Error();
         if(slot)sessionStorage.setItem(roomKey,String(slot));
         else sessionStorage.removeItem(roomKey);
+        suspendSleeves();
         location.reload();
       }catch{
         message.textContent='Could not join. Check the server version and connection, then try again.';

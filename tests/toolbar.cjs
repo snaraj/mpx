@@ -75,7 +75,7 @@ async function run(engine){
       assert.equal(await session(),slot?String(slot):null);
     };
     const room=async()=> (await call({op:'state',session:2})).result;
-    if(engine===chromium){
+    {
       const start=async()=>{
         const changed=p.waitForResponse(r=>r.url()===origin+'/api'&&
           r.request().postDataJSON().op==='control'&&['select','play'].includes(r.request().postDataJSON().action));
@@ -120,6 +120,10 @@ async function run(engine){
       await p.click('#play');
       await p.waitForSelector('#toggle[aria-label="Pause"]');
       const old=await room();
+      await p.click('#library');
+      await p.waitForSelector('.tile');
+      await p.click('#device');
+      await p.getByText('Offline copy on this device').waitFor();
       // Restart the real stdio service while the saved track is playing.
       // Wait for the new generation, not just a transient disconnect.
       const closed=new Promise(resolve=>bridge.child.once('close',resolve));
@@ -133,12 +137,7 @@ async function run(engine){
         if(req.op==='control')commands.push(req);
         return call(req);
       };
-      await p.waitForSelector('#connection:not(.online)');
-      await p.click('#library');
-      await p.waitForSelector('.tile');
-      await p.click('#device');
-      await p.getByText('Offline copy on this device').waitFor();
-      await p.locator('#panel [role=status]').filter({hasText:'Rejoin'}).waitFor();
+      await p.locator('#sessionStatus').filter({hasText:'Rejoin'}).waitFor();
       await Promise.all([p.waitForEvent('domcontentloaded'),p.getByRole('button',{name:'Join session'}).click()]);
       await p.waitForSelector('#connection.online');
       await p.waitForSelector('.tile');
@@ -187,7 +186,6 @@ async function run(engine){
       bridge.call=call;
       console.log('Restart during saved playback and rollback to a shared-only server passed');
     }
-    else assert.equal(await session(),'2');
     assert.deepEqual(errors,[]);
     console.log(engine.name()+' single-row collection controls and narrow-screen sort passed');
   }finally{bridge.close();await browser.close();}

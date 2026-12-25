@@ -174,8 +174,19 @@ function fallback(node,key){
   img.src='/art/'+key+'/small';
   node.replaceChildren(img);
 }
-async function load(key,stamp,local){
+let artworkRequests=new AbortController();
+export function suspendSleeves(){
+  artworkRequests.abort();
+}
+window.addEventListener('pagehide',suspendSleeves);
+window.addEventListener('pageshow',()=>{
+  if(!artworkRequests.signal.aborted)return;
+  artworkRequests=new AbortController();
+  pump();
+});
+async function load(key,stamp,local,signal){
   const hit=await read('pictures',key).catch(()=>null);
+  if(signal.aborted)return false;
   if(hit?.key===key&&hit.data instanceof ArrayBuffer&&hit.data.byteLength>0&&
       hit.data.byteLength<=MAX_PREVIEW&&['image/jpeg','image/png'].includes(hit.type)){
     return new Blob([hit.data],{type:hit.type});
@@ -183,7 +194,7 @@ async function load(key,stamp,local){
   // A second window may have evicted this key. Requeue it on the slow
   // lane instead of turning a burst of disk reads into a burst of fetches.
   if(local){onDisk.delete(key);return false;}
-  const response=await fetch('/art/'+key+'/small');
+  const response=await fetch('/art/'+key+'/small',{signal});
   if(!response.ok)throw Error();
   const source=await response.blob();
   if(!['image/jpeg','image/png'].includes(source.type)||source.size>8*1024*1024)throw Error();
@@ -264,9 +275,10 @@ async function batch(keys,stamp,idleKeys){
 let slow=0;
 function start(key,local){
   const stamp=epoch;
+  const {signal}=artworkRequests;
   if(!local)slow++;
-  const job=load(key,stamp,local).catch(()=>null).then(blob=>{
-    if(blob===false)return;
+  const job=load(key,stamp,local,signal).catch(()=>null).then(blob=>{
+    if(blob===false||signal.aborted)return;
     finish(key,blob,stamp);
   }).finally(()=>{
     if(!local)slow--;
@@ -278,10 +290,11 @@ function start(key,local){
 
 let scheduled=false,background=0;
 function pump(){
-  if(scheduled||!pending.size||active.size>=16)return;
+  if(artworkRequests.signal.aborted||scheduled||!pending.size||active.size>=16)return;
   scheduled=true;
   requestAnimationFrame(()=>{
     scheduled=false;
+    if(artworkRequests.signal.aborted)return;
     // Re-prioritize on every viewport change. A visible hit on disk never
     // waits behind a queue of original covers on the network.
     if(batchRequest&&!fetchingBatch&&active.size<13&&missed.size<32){
