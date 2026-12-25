@@ -1,6 +1,6 @@
 // Private to this library origin and browser profile. No room operations,
 // media bytes, lookup requests, device IDs or stable listener identifiers.
-const preference='mpx.history.v1',pageSize=250;
+const preference='mpx.history.v1',exportSize=250,summarySize=500;
 const key=row=>[row.start_utc,row.play,row.interval];
 const reading=()=>{
   try{return localStorage.getItem(preference)??'off';}catch{return null;}
@@ -11,6 +11,14 @@ const readable=value=>value==='off'||/^(off|paused):[0-9a-f-]{36}$/.test(value);
 const clip=value=>typeof value==='string'?value.slice(0,256):'';
 const ms=seconds=>Math.round(seconds*1000);
 const iso=time=>new Date(Math.round(time)).toISOString();
+
+// History keys contain two UTF-16 strings and a positive integer. Once
+// both keys match their rows, their order is the first unequal field.
+function precedes(left,right){
+  if(left[0]!==right[0])return left[0]<right[0];
+  if(left[1]!==right[1])return left[1]<right[1];
+  return left[2]<right[2];
+}
 
 // Like playlists, use a dedicated database. Never upgrade, lock or write
 // the offline audio stores. Open lazily, only for an explicit history action.
@@ -75,7 +83,7 @@ function database(){
         if(grant===token)control.delete('grant');
       });
     },
-    async page(token,after){
+    async page(token,after,pageSize){
       const range=after?IDBKeyRange.lowerBound(after,true):undefined;
       const [values,keys]=await run('readonly',({rows,grant})=>{
         if(reading()!==token||!(grant===token||grant===undefined&&token==='off'))throw Error();
@@ -83,13 +91,16 @@ function database(){
       });
       const intervals=values.result,actual=keys.result;
       if(intervals.length!==actual.length||token==='off'&&intervals.length)throw Error();
-      let previous=after;
+      // Use the database comparator for the caller's continuation. Each
+      // subsequent pair is local to the page and has an exact known shape.
+      if(after&&actual.length&&indexedDB.cmp(after,actual[0])>=0)throw Error();
       for(let i=0;i<intervals.length;i++){
         const row=intervals[i],cursor=actual[i];
         if(typeof row.start_utc!=='string'||iso(Date.parse(row.start_utc))!==row.start_utc||
             typeof row.play!=='string'||!row.play||!Number.isSafeInteger(row.interval)||row.interval<1||
-            indexedDB.cmp(cursor,key(row))!==0||previous&&indexedDB.cmp(previous,cursor)>=0)throw Error();
-        previous=cursor;
+            !Array.isArray(cursor)||cursor.length!==3||cursor[0]!==row.start_utc||
+            cursor[1]!==row.play||cursor[2]!==row.interval)throw Error();
+        if(i>0&&!precedes(actual[i-1],cursor))throw Error();
       }
       return intervals;
     }
@@ -382,13 +393,13 @@ export function listeningHistory(audio,source,report=()=>{},drain=()=>{}){
     preferenceChanged();
     if(changing||grant!==token||!readable(grant))throw Error();
   }
-  async function readPage(after){
+  async function readPage(after,pageSize){
     const grant=token;
     requireSnapshot(grant);
     if(after&&after.grant!==grant)throw Error();
     await flush();
     requireSnapshot(grant);
-    const intervals=await store.page(grant,after?.key);
+    const intervals=await store.page(grant,after?.key,pageSize);
     requireSnapshot(grant);
     const more=intervals.length>pageSize;
     if(more)intervals.pop();
@@ -397,7 +408,7 @@ export function listeningHistory(audio,source,report=()=>{},drain=()=>{}){
   }
   async function exportPage(after){
     const grant=token;
-    const {page,intervals,next}=await readPage(after);
+    const {page,intervals,next}=await readPage(after,exportSize);
     requireSnapshot(grant);
     return {page,count:intervals.length,next,text:JSON.stringify({format:'mpx-history-v1',page,intervals})};
   }
@@ -406,7 +417,7 @@ export function listeningHistory(audio,source,report=()=>{},drain=()=>{}){
     let after;
     do{
       if(!valid())return;
-      const {intervals,next}=await readPage(after);
+      const {intervals,next}=await readPage(after,summarySize);
       if(!valid())return;
       requireSnapshot(grant);
       for(const row of intervals)stats.add(row);
