@@ -1,8 +1,20 @@
 # MPX on macOS
 
-Open the signed MPX.app from Applications or Spotlight. The first configured source opens automatically. Use the source selector to switch libraries. Each has its own queue and editing scope. Keep a network folder mounted while listening to it. The hosted source requires its existing private connection. Previously saved copies play from **Offline** when a source is unavailable.
+Open the signed MPX.app from Applications or Spotlight. A configured server opens by default. A standalone build opens its own folder. Select the connection status for library details, scanning and access to older local copies. Each has its own queue and editing scope. Keep a network folder mounted while listening to it. The hosted source requires its existing private connection. Previously saved copies play from **Offline** when a source is unavailable.
 
-## Build the app
+## Add music
+
+Select **+**. Drop audio into the panel, choose files or start by typing the details and then attach a recording. MPX reads one file at a time into a temporary, private copy. Choose **Suggest missing fields** to review guesses from the file name and other tags. Applying selected suggestions changes only the draft. Check the proposed values, then confirm the destination and addition. Cancelling or closing the window discards its unconfirmed draft. Each window stages its own copy. Earlier confirmed files remain in the library.
+
+The native importer supports files up to 1 GiB each. FLAC and supported MP3 tags can be edited on the new copy. The editor shows the first credit for each field. Additional credits are preserved. MPX refuses edits that would discard them or require rewriting an unsupported tag layout. Additional supported formats can be previewed and copied unchanged. Source files are never edited. Local publication uses **MPX Imports** in your chosen writable music folder. Identical copies at the same destination are reused. Check the library before retrying after an interrupted import.
+
+An operator can configure a hosted build with an absolute, trusted executable in `MPX_NATIVE_IMPORT` alongside the private transport. The app passes one validated suffix and the copy on stdin. Use the [fixed transfer adapter](transfer.md#confirmed-desktop-imports) to stage and publish. Without that adapter a hosted source is read-only for new recordings. Server builds keep the fallback folder read-only for imports. Never distribute a configured build.
+
+## Start without private configuration
+
+The [neutral preview](release.md) has a separate application identity. Open it and choose a music folder. The first scan creates a private index under Application Support in **MPX Local Library**. Reopening uses that index. Reconnect the original folder if the drive is absent. Choose **Local library** and **Scan for new music** to refresh it. The app never substitutes another folder for a missing source. Cancelling the initial picker closes the app without indexing.
+
+## Build the configured app
 
 Use macOS 13 or newer with the Apple command line tools, Make and Rust. Set one or both of the following absolute paths before building.
 

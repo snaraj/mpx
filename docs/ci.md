@@ -159,5 +159,9 @@ local volumes. The companion chart supports independent installations.
 The browser suite builds the standalone HTML and tests file and directory
 selection, artwork, search, queueing, playback, narrow layouts and the absence
 of external requests. Its self-contained player has no remote controls or
-saved offline store. Desktop tests cover the separate indexed launcher. Use
+hosted handoff. The portable suite also tests a device-local saved collection. Desktop tests cover the separate indexed launcher. Use
 actual devices before declaring Windows, mobile or codec compatibility.
+
+## Distribution
+
+Use the [private preview workflow](release.md) to package the exact tested revision. The Mac integration suite checks the collection controls in Chromium and WebKit from 320 to 1440 pixels. It also runs the [recovery rehearsal](recovery.md) against an isolated catalog. Android source checks run on every platform. The actual APK build is explicitly opt-in and recorded separately.

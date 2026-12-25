@@ -12,6 +12,10 @@ fi
 if [ -n "${MPX_NATIVE_NOTES:-}" ]; then
     case "$MPX_NATIVE_NOTES" in /*) test -f "$MPX_NATIVE_NOTES" ;; *) exit 2 ;; esac
 fi
+if [ -n "${MPX_NATIVE_IMPORT:-}" ]; then
+    test -n "${MPX_NATIVE_TRANSPORT:-}"
+    case "$MPX_NATIVE_IMPORT" in /*) test -x "$MPX_NATIVE_IMPORT" && test -f "$MPX_NATIVE_IMPORT" ;; *) exit 2 ;; esac
+fi
 mkdir -p .local
 staging=$(mktemp -d "$PWD/.local/native-build.XXXXXXXX")
 app="$staging/MPX.app"

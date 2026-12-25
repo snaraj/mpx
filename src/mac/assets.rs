@@ -18,7 +18,7 @@ pub(super) fn get(
     source: Source,
     both: bool,
 ) -> Result<(&'static str, Cow<'static, str>)> {
-    let sources = both || source == Source::Folder;
+    let sources = both || source == Source::Folder || option_env!("MPX_NATIVE_IMPORT").is_some();
     let result = match path {
         "" => {
             // Include a meta policy as well: custom scheme implementations
@@ -33,7 +33,7 @@ pub(super) fn get(
             if sources {
                 html = html.replace(
                     "</head>",
-                    r#"<script type="module" src="/sources.js"></script></head>"#,
+                    r#"<link rel="stylesheet" href="/intake.css"><script type="module" src="/sources.js"></script></head>"#,
                 );
             }
             ("text/html; charset=utf-8", Cow::Owned(html))
@@ -50,6 +50,8 @@ pub(super) fn get(
         "app.js" => (JS, Cow::Owned(player()?)),
         "visual.js" => (JS, Cow::Borrowed(include_str!("../../web/visual.js"))),
         "local.js" => (JS, Cow::Owned(storage())),
+        "intake.js" if sources => (JS,Cow::Borrowed(include_str!("../../web/intake.js"))),
+        "intake.css" if sources => (CSS,Cow::Borrowed(include_str!("../../web/intake.css"))),
         "sources.js" if sources => {
             let mut script = SOURCES
                 .replace(
@@ -65,7 +67,14 @@ pub(super) fn get(
                     "window.webkit.messageHandlers.mpx.postMessage('switch').catch(()=>{});",
                 );
             if !both {
-                script.push_str("\nchange.hidden=true;\n");
+                script.push_str("\nchange.hidden=true;hint.hidden=true;\n");
+            }
+            let can_import = match source {
+                Source::Hosted => option_env!("MPX_NATIVE_IMPORT").is_some(),
+                Source::Folder => option_env!("MPX_NATIVE_TRANSPORT").is_none(),
+            };
+            if can_import {
+                script = script.replace("const canImport=false;", "const canImport=true;");
             }
             if script.contains("https:") {
                 return Err("invalid");
@@ -242,6 +251,7 @@ mod tests {
             ("bridge.js", Source::Hosted, true),
             ("sources.js", Source::Hosted, true),
             ("sources.js", Source::Folder, false),
+            ("intake.js", Source::Folder, false),
         ] {
             let (_, body) = get(name, source, both).unwrap();
             let mut node = Command::new("node")
@@ -357,5 +367,9 @@ mod tests {
         let folder = get("sources.js", Source::Folder, false).unwrap().1;
         assert!(folder.contains("change.hidden=true"));
         assert!(folder.contains("fetch('/rescan'"));
+        assert!(folder.contains("installIntake("));
+        assert!(!folder.contains("Windows"));
+        assert!(get("intake.js", Source::Folder, false).unwrap().1.contains("installIntake"));
+        assert!(get("intake.css", Source::Hosted, true).unwrap().1.contains(".mpx-intake"));
     }
 }

@@ -145,3 +145,11 @@ On a trusted Mac, a scheduler can call `tools.watch.cycle(root, state, verify, r
 The watcher examines stable tracks and their local artwork, cue sheets and matching lyrics. It skips links and nested mounts, defers recent writes, compares recorded file signatures and transfers new items in bounded batches. It cannot detect a content change that preserves every signature field. The receiver compares bytes before accepting an existing name. A conflicting file stays untouched. A successful publish must refresh the index before the watcher records the batch. Lost acknowledgments cause safe retries. Removals on Windows never delete hosted music.
 
 Retain the private checkpoint and review aggregate conflict and rejection counts. A missing share or expired transport delays work until the next successful run. This is a copy-only importer. Correcting an existing recording requires a separate decision about which copy to preserve.
+
+## Confirmed desktop imports
+
+The installed Mac player can send a reviewed copy through an operator-configured executable. Configure that executable privately and bind its paths to a reviewed revision. It must accept one suffix argument and a seekable, read-only input stream. It must never run a command supplied by the picker, a path from a tag or a fetched script.
+
+The adapter usage is `python3 -IB tools/intake_transfer.py SUFFIX LOCK PUBLISHER -- RECEIVER ARG...`. Only the suffix comes from the application. Supply absolute trusted paths for the import lock shared with the watcher, the synchronous catalog publisher, and the existing private receiver transport. The fixed receiver command must run the normal transfer protocol in the approved staging directory. The publisher must check copied bytes and permissions, install the additions without overwrite and refresh the resident catalog before returning success.
+
+The adapter creates a private temporary copy, names it using a digest under **MPX Imports**, and transfers only that copy. It retries publication for an identical verified file, refuses conflicts and leaves any partial success unconfirmed until the publisher succeeds. It never takes an arbitrary source or destination from the page. A busy watcher, missing operator access or a failed rescan can block publication. Check the catalog and retry. The mounted application media remains read-only.

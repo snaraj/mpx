@@ -17,23 +17,26 @@ ROOT = Path(__file__).resolve().parents[1]
 # private runtime data into the scan. Update this list when adding source.
 PUBLIC = {
     "": ("Makefile", "MPX.command", "MPX.cmd", "README.md", ".gitignore", ".gitattributes"),
-    "docs": ("alpha.md", "recovery.md", "offline.md", "gapless.md", "continuity.md", "continuous.md", "device.md", "flux.md", "playback-validation.md", "gallery.md",
+    "docs": ("android.md", "release.md", "alpha.md", "recovery.md", "offline.md", "gapless.md", "continuity.md", "continuous.md", "device.md", "flux.md", "playback-validation.md", "gallery.md",
              "architecture.md", "organizing.md", "portable.md", "storage.md", "ci.md", "listening-research.md",
              "macos.md", "ownership.md", "transfer.md", "verification.md", "cluster.md", "container.md", "threat-model.md"),
     "src": ("version.rs", "continuous.rs", "output.rs", "transport.rs",
              "catalog.rs", "catalog_tests.rs", "codec.rs", "desktop.rs", "extra.rs", "flac.rs", "json.rs", "mac.rs", "main.rs", "organize.rs", "playlists.rs", "probe.rs", "room.rs", "runtime.rs", "scale_tests.rs", "storage.rs"),
-    "src/mac": ("assets.rs", "bridge.rs", "native.rs", "objc.rs", "tasks.rs"),
+    "src/mac": ("intake.rs", "tags.rs", "publish.rs", "choose.rs", "assets.rs", "bridge.rs", "native.rs", "objc.rs", "tasks.rs"),
     "src/probe": ("aac.rs", "aiff.rs", "ape.rs", "asf.rs", "flac.rs", "mp3.rs", "mp4.rs", "ogg.rs", "tests.rs", "wave.rs"),
     "src/runtime": ("activity.rs", "bootstrap.rs", "linux.rs", "proxy.rs", "tests.rs"),
     "mpx": ("__init__.py", "__main__.py", "catalog.py", "probe.py",
             "service.py", "sleeves.py", "runtime.py"),
-    "tests": ("automatic.cjs", "normal-play.cjs", "blocks.cjs", "rolling.cjs", "queue-store.cjs", "copy-isolation.cjs", "queue-player.cjs",
+    "tests": ("test_intake_transfer.py", "intake.cjs", "toolbar.cjs", "test_distribution.py", "test_android.py", "test_rehearse.py", "automatic.cjs", "normal-play.cjs", "blocks.cjs", "rolling.cjs", "queue-store.cjs", "copy-isolation.cjs", "queue-player.cjs",
               "test_recovery.py", "gapless.cjs", "offline.cjs", "test_watch.py", "stress.py", "join.py", "test_flux_plan.py",
              "__init__.py", "visual.cjs", "large.cjs", "organize.cjs", "test_folder.py", "test_migration.py", "collection.cjs", "slow.cjs", "lyric-versions.cjs", "portable.cjs", "test_portable.py", "player.cjs", "test_probe.py", "test_server.py",
               "test_transfer.py", "test_runtime.py", "test_reconcile.py", "test_image.py", "recovery.cjs"),
-    "tools": ("recovery.py", "watch.py", "version.py", "preview.py", "flux_plan.py",
+    "tools": ("intake_transfer.py", "distribute.py", "rehearse.py", "recovery.py", "watch.py", "version.py", "preview.py", "flux_plan.py",
              "migrate.py", "portable.py", "bundle.py", "bench.py", "check.py", "delivery.sh", "client.cjs", "demo.py", "play", "play-cluster",
               "transfer.py", "verify_audio.py"),
+    "packaging/android": ("AndroidManifest.xml", "PlayerActivity.java", "build.py"),
+    "packaging/android/res/drawable": ("record.xml",),
+    "packaging/android/res/xml": ("extraction.xml",),
     "packaging/macos": ("Info.plist", "folder.py", "Mark.m", "MPX.m", "native.sh", "desktop.cjs", "build.sh"),
     "packaging": ("build.py", "verify.py", "smoke.sh"),
     "deploy/flux": ("library.yaml.in",),
@@ -42,7 +45,7 @@ PUBLIC = {
     "deploy/mpx-storage/templates": ("_helpers.tpl", "claims.yaml"),
     "deploy/mpx": ("values.schema.json", "Chart.yaml", "values.yaml"),
     "deploy/mpx/templates": ("_helpers.tpl", "deployment.yaml", "networkpolicy.yaml"),
-    "web": ("gapless.js", "app.js", "visual.js", "organize.js", "organize.css", "lists.js", "lists.css", "explore.js", "explore.css", "sources.js", "portable.js", "index.html", "local.js", "style.css"),
+    "web": ("intake.js", "intake.css", "gapless.js", "app.js", "visual.js", "organize.js", "organize.css", "lists.js", "lists.css", "explore.js", "explore.css", "sources.js", "portable.js", "index.html", "local.js", "style.css"),
 }
 
 
@@ -101,6 +104,20 @@ def native(work, env, test=False):
             syntax.check_returncode()
             if "1 passed;" not in syntax.stdout:
                 raise SystemExit("Missing Mac embedded player syntax check")
+            demo = ROOT / ".local/demo"
+            if demo.is_dir() and not demo.is_symlink():
+                paths = sorted(path for path in demo.glob("*/*.flac")
+                               if path.resolve() == path and path.stat().st_size < 16 << 20)
+                if not paths:
+                    raise SystemExit("Missing FLAC import fixture")
+                verified = subprocess.run(
+                    [out, "--ignored", "--exact", "mac::intake::tests::reviewed_copy_round_trip"],
+                    cwd=work, env={**env, "MPX_INTAKE_FIXTURE": str(paths[0])},
+                    stdout=subprocess.PIPE, text=True)
+                print(verified.stdout, end="")
+                verified.check_returncode()
+                if "1 passed;" not in verified.stdout:
+                    raise SystemExit("Missing Mac file import test")
         subprocess.run([out, "--ignored", "--nocapture", "synthetic_100k"], cwd=work, env=env, check=True)
         subprocess.run([out, "--ignored", "--nocapture", "full_catalog_100k"], cwd=work, env=env, check=True)
     return out
@@ -155,13 +172,15 @@ def integration(work, env):
     subprocess.run([sys.executable, "-IB", "tools/bundle.py"], cwd=ROOT, env=env, check=True)
     subprocess.run(["node", "tests/portable.cjs"], cwd=ROOT, env=env, check=True, timeout=120)
     subprocess.run(["node", "tests/gapless.cjs", "--browser"], cwd=ROOT, env=env, check=True, timeout=120)
-    for test in ("blocks", "rolling", "automatic", "queue-store"):
+    for test in ("intake", "blocks", "rolling", "automatic", "queue-store"):
         subprocess.run(["node", f"tests/{test}.cjs"], cwd=ROOT, env=env, check=True, timeout=120)
     snapshot(work)
     binary = native(work, env)
     for test in ("join", "stress"):
         subprocess.run([sys.executable, "-IB", f"tests/{test}.py", binary, demo],
                        cwd=work, env=env, check=True, timeout=100)
+    subprocess.run([sys.executable, "-IB", "tools/rehearse.py", binary, demo],
+                   cwd=ROOT, env=env, check=True, timeout=100)
     def new(name, deferred=False):
         dst = local / name
         subprocess.run([binary,"index",demo,dst,*(["--defer-hash"] if deferred else [])],
@@ -169,6 +188,9 @@ def integration(work, env):
         return [binary,"serve",dst]
     server, folder = new("server"), new("folder", True)
     queue, slow = new("queue"), new("slow", True)
+    if sys.platform == "darwin":
+        subprocess.run(["node", ROOT / "tests/toolbar.cjs", *new("toolbar")],
+                       cwd=work, env=env, check=True, timeout=90)
     subprocess.run(["node", ROOT / "tests/queue-player.cjs", *new("saturated", True)],
                    cwd=work,env=env,check=True,timeout=90)
     subprocess.run(["node", ROOT / "tests/normal-play.cjs", *new("normal-play")],

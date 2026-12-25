@@ -229,7 +229,7 @@ async function run(){
     };
     await p.goto(folderOrigin);
     await ready();
-    await click('#source');
+    await click('#connection');
     await p.getByText('Scan for new music',{exact:true}).click();
     await p.getByText('Scan complete',{exact:true}).waitFor();
     assert.equal(scanned,1);
@@ -307,8 +307,17 @@ async function run(){
     assert.deepEqual((await call({op:'state'})).result.queue,[]);
     assert.deepEqual((await hosted.call({op:'state'})).result,untouched);
     const prior=(await call({op:'state'})).result;
-    await click('#source');await p.getByText('Open Pi library',{exact:true}).click();
+    await click('#connection');await p.getByText('Open server library',{exact:true}).click();
     await p.waitForURL(origin+'/');await ready();
+    await p.evaluate(()=>{
+      const connection=document.getElementById('connection');
+      connection.classList.remove('online');
+      connection.click();
+    });
+    await p.getByText('Open local collection',{exact:true}).waitFor();
+    await p.getByText('Retry connection',{exact:true}).click();
+    await p.waitForSelector('#connection.online');
+    await ready();
     const popup=p.waitForEvent('popup');
     await click('#device');await p.getByText('Open a second controller',{exact:true}).click();
     const controller=await popup;

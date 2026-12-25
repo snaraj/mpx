@@ -267,7 +267,6 @@ function select(t){
 function browse(keep=false){
   const words=fold($('query').value).trim().split(/\s+/).filter(Boolean);
   results=words.length?library.filter(t=>words.every(w=>t.search.includes(w))):library;
-  $('heading').textContent=words.length?'Search results':'Your collection';
   $('empty').hidden=results.length>0;
   $('empty').textContent='No matches. Try an artist, album or song.';
   const grid=$('collection');

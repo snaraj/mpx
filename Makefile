@@ -39,3 +39,9 @@ macos:
 native:
 	mkdir -p .local
 	rustc --edition=2021 -C opt-level=3 -C panic=abort -C strip=symbols src/main.rs -o .local/mpx-native
+
+.PHONY: candidate
+candidate:
+	@test -n "$(ALPHA_NUMBER)" && test -n "$(MPX_HEAD)" || { echo 'Set ALPHA_NUMBER and MPX_HEAD'; exit 1; }
+	$(MAKE) delivery
+	python3 -IB tools/distribute.py "$(MPX_HEAD)" --number "$(ALPHA_NUMBER)"

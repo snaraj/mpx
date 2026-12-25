@@ -3,9 +3,32 @@
 In the Mac player or browser, open a recording and choose **Save offline**.
 **Save album** saves the whole release, including tracks hidden by a search.
 Wait for the collection to finish loading first. Open a playlist and choose
-**Save playlist offline** to save the recordings in its current revision.
-Repeated tracks need only one copy. Saving leaves playback, the queue and
-the playlist unchanged.
+**Save playlist offline** to keep its name, order, repeats and exact recording
+versions on this device. Each recording needs only one copy. Saving leaves
+playback, the queue and the original playlist unchanged.
+
+## Listen to an offline playlist
+
+Open **Offline**, choose **Playlists** and select a saved playlist. Choose
+**Play playlist** to start, or **Show tracks** to open it in the main player
+and use **Play**. Next and Previous move by position, including consecutive
+copies of the same song. Playback uses the saved recordings after a restart
+even when the library is disconnected. The player itself must be available
+on the device.
+
+To refresh the snapshot, return to **Collection**, reopen the original
+playlist and choose **Update offline playlist**. This replaces the saved
+order and versions only after all downloads finish and the playlist revision
+is checked again. If another window changed the copy, reopen the playlist
+before retrying. A cancelled or failed update leaves the previous snapshot
+intact. Completed recordings remain available separately.
+
+In **Offline** → **Playlists**, choose **Remove offline playlist** and
+confirm to delete only the saved list. Removing a recording separately can
+leave a missing entry. Playback of an incomplete playlist is disabled until
+you restore the exact version or update from the original playlist.
+
+## Manage downloads
 
 Downloads run one recording at a time. **Cancel download** stops the batch.
 Completed copies stay available in **Offline**. Use **Incomplete downloads**
@@ -53,12 +76,18 @@ intact.
 Run `node tests/offline.cjs --hash-only` to compare SHA-256 padding and the
 512 MiB bit-length boundary with Node using one reusable block.
 
+Run `node tests/offline.cjs --playlist-only` with the existing synthetic demo,
+FFmpeg and Playwright Chromium for just the hash and playlist checks. The
+playlist test uses the in-memory fixture bridge and a disposable profile.
+
 For the graphical test, run `node tests/offline.cjs BINARY serve INDEX`
 with the QA Playwright environment and a disposable, fully indexed demo.
 The test uses the existing intercepted player routes and local child-process
-pipes. It drives the app without starting playback, checks interruption and
-resume, corrupt data, stale writes, local edits, cancellation, album and
-playlist saves, and confirmed removal. It uses a read-only playlist fixture.
+pipes. It checks interruption and resume, corrupt data, stale writes, local
+edits, cancellation, album saves and confirmed removal. A read-only playlist
+fixture exercises updates, conflicts, missing entries and deletion. After a
+disconnected browser restart the test drives Play, skips and automatic transitions
+on a silent Web Audio graph with a controlled clock.
 
 ### Copy isolation across restarts
 

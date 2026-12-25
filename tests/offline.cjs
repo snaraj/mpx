@@ -121,7 +121,7 @@ async function exercise(items){
     await rejects(stale,'changed in another window');
     ok(!(await loc.pendingItems()).length,'stale write');
 
-    // Drive the shared app and list UI with an isolated, read-only playlist.
+    // Drive the ordinary album UI.
     const get=id=>document.getElementById(id);
     const wait=async(test,label)=>{
       const until=performance.now()+14000;
@@ -131,16 +131,8 @@ async function exercise(items){
       }
     };
     const notice=text=>wait(()=>get('notice').textContent.includes(text),text);
-    let cancel=true,checks=0;
+    let cancel=true;
     window.fetch=async(url,opts)=>{
-      if(url==='/api'){
-        const req=JSON.parse(opts.body);
-        if(req.op==='playlists'){
-          const list={name:'Test',id:'offline-test',rev:2,tracks:[a.id,b.id,a.id]};
-          const result=req.action==='list'?{lists:[list]}:{current:++checks===1&&req.expected===2};
-          return new Response(JSON.stringify({ok:true,result}));
-        }
-      }
       if(cancel&&url.startsWith('/audio/')&&opts.headers.Range.startsWith('bytes=524288-')){
         cancel=false;
         get('cancelDownload').click();
@@ -172,20 +164,199 @@ async function exercise(items){
     await count(1);
     get('library').click();
     await wait(()=>!get('saveAlbum').hidden&&get('tracks').children.length===2,'collection');
-    get('playlists').click();
+  }finally{window.fetch=original;}
+}
+
+async function playlist([a,b]){
+  const loc=await import('/local.js'),original=window.fetch,get=id=>document.getElementById(id);
+  const ok=(value,label)=>{if(!value)throw Error(label);};
+  async function wait(test,label){
+    const until=performance.now()+14000;
+    while(!test()){
+      if(performance.now()>until)throw Error('timeout '+label);
+      await new Promise(resolve=>setTimeout(resolve,25));
+    }
+  }
+  const notice=text=>wait(()=>get('notice').textContent.includes(text),text);
+  let checks=0,changed=false,interrupt=!(await loc.savedItems()).length;
+  let list={name:'Test',id:'offline-test',rev:2,tracks:[a.id,b.id,a.id]};
+  window.fetch=async(url,opts)=>{
+    if(interrupt&&url.startsWith('/audio/'+b.id+'/'))return new Response(null,{status:503});
+    if(url==='/api'){
+      const req=JSON.parse(opts.body);
+      if(req.op==='playlists'){
+        ok(['list','check'].includes(req.action),'unexpected playlist write');
+        if(req.action==='check')checks++;
+        const result=req.action==='list'?{lists:[list]}:{current:req.expected===list.rev&&(!changed||checks%2===1)};
+        return new Response(JSON.stringify({ok:true,result}));
+      }
+    }
+    return original(url,opts);
+  };
+  try{
     const open=()=>document.querySelector('[data-playlist="offline-test"]');
-    await wait(open,'test playlist');
-    open().click();
     const action=()=>document.querySelector('[data-action="offline"]');
-    await wait(action,'playlist save');
-    action().click();
-    await notice('2 tracks offline · 1 newly saved');
-    await count(2);
-    ok(checks===1&&get('audio').paused,'playlist revision or playback');
+    async function save(label){
+      get('playlists').click();
+      await wait(open,'test playlist');
+      open().click();
+      await wait(()=>action()?.textContent===label,'playlist save');
+      action().click();
+    }
+    if(interrupt){
+      await save('Save playlist offline');
+      await notice('Playlist not saved');
+      ok(!(await loc.savedPlaylists()).length&&(await loc.savedItems()).length===1,'partial publication');
+      interrupt=false;
+      checks=0;
+    }
+    await save('Save playlist offline');
+    await notice('Playlist saved offline');
+    ok((await loc.savedItems()).length===2,'wrong number of copies');
+    ok(checks===2&&get('audio').paused,'playlist revision or playback');
+    const firstList=(await loc.savedPlaylists())[0];
+    const key=t=>t.id+':'+t.sha256;
+    ok(firstList.name==='Test'&&firstList.tracks.join()===list.tracks.map(id=>key(id===a.id?a:b)).join(),'snapshot order');
+    // The source changes during a save. Keep the previous snapshot intact.
+    list={...list,name:'Updated',rev:3,tracks:[b.id,b.id,a.id]};
+    changed=true;
+    await save('Update offline playlist');
+    await notice('Playlist not saved');
+    ok((await loc.savedPlaylists())[0].token===firstList.token,'conflict replaced playlist');
+    changed=false;
+    await save('Update offline playlist');
+    await notice('Playlist saved offline');
+    const all=await loc.savedPlaylists();
+    ok(all.length===1&&all[0].name==='Updated'&&all[0].tracks.join()===[key(b),key(b),key(a)].join(),'update');
+    for(const work of [loc.deletePlaylistCopy,loc.openPlaylistCopy]){
+      const error=await work(firstList).then(()=>null,e=>e);
+      ok(error?.message.includes('changed'),'stale snapshot accepted');
+    }
   }finally{window.fetch=original;}
 }
 
 // Node driver
+
+async function disconnected(page,[a,b]){
+  await page.waitForSelector('#saved[aria-pressed=true]');
+  const action=key=>page.locator('[data-action="'+key+'"]');
+  async function open(){
+    await page.click('#playlists');
+    await page.click('[data-playlist="library:offline-test"]');
+    await action('play').waitFor();
+  }
+  await open();
+  assert.deepEqual(await page.locator('.ml-row strong').allTextContents(),[b.title,b.title,a.title]);
+  await action('show').click();
+  await page.waitForSelector('#album:text-is("Updated")');
+  assert.deepEqual(await page.locator('#tracks .track').evaluateAll(rows=>rows.map(r=>r.dataset.track)),
+    [b,b,a].map(t=>t.id+':'+t.sha256));
+  await page.click('#play');
+  async function position(n){
+    await page.waitForFunction(n=>document.getElementById('edition').textContent.endsWith(n+' of 3')&&
+      window.graph?.frames>0&&document.getElementById('toggle').dataset.output==='continuous',n);
+  }
+  await position(1);
+  await page.click('#queue');
+  assert.deepEqual(await page.locator('.ml-row strong').allTextContents(),[b.title,a.title]);
+  await page.keyboard.press('Escape');
+  await page.click('#next');
+  await position(2);
+  // Issue both commands in one turn, before IndexedDB can finish the first.
+  await page.evaluate(async()=>{
+    const press=id=>document.getElementById(id).onclick();
+    const original=graph;
+    for(const command of ['next','toggle']){
+      await Promise.all([press(command),press('toggle')]);
+      if(graph!==original||graph.frames||document.getElementById('toggle').ariaLabel!=='Play')
+        throw Error('Late playlist command overrode Pause');
+    }
+    await press('play');
+    if(graph!==original)throw Error('Resume restarted the occurrence');
+    const count=outputs.length;
+    await Promise.all([press('next'),document.querySelectorAll('#tracks .track button')[1].onclick()]);
+    if(outputs.length!==count+1||!document.getElementById('edition').textContent.endsWith('2 of 3'))
+      throw Error('Late Next overrode a newer track selection');
+  });
+  await position(2);
+  await page.click('#prev');
+  await position(1);
+  // Advance the actual rolling scheduler across both joins with no audio destination.
+  for(const n of [2,3]){
+    await page.locator('#seek').evaluate(bar=>{
+      bar.value='96';
+      bar.dispatchEvent(new Event('input',{bubbles:true}));
+    });
+    await page.waitForFunction(()=>graph.frames>=3*graph.sampleRate);
+    await page.evaluate(()=>graph.advance(graph.live[0].at+2));
+    await position(n);
+  }
+  await page.click('#toggle');
+  // A second top-level player shares device storage but not playback state.
+  const other=await page.context().newPage();
+  try{
+    await other.addInitScript(()=>{
+      window.AudioContext=undefined;
+      HTMLMediaElement.prototype.play=()=>{throw Error('Unexpected playback');};
+    });
+    await other.goto(page.url());
+    await other.waitForSelector('#saved[aria-pressed=true]');
+    const rejected=async id=>page.evaluate(async id=>{
+      const get=id=>document.getElementById(id);
+      const before=get('edition').textContent,count=outputs.length;
+      get('notice').textContent='';
+      await get(id).onclick();
+      if(!get('notice').textContent.includes('Reopen Offline playlists')||
+         get('edition').textContent!==before||get('toggle').ariaLabel!=='Play'||
+         outputs.length!==count||outputs.some(ctx=>ctx.frames))throw Error('Stale playlist accepted by '+id);
+    },id);
+    await other.evaluate(async()=>{
+      const loc=await import('/local.js');
+      [window.snapshot]=await loc.savedPlaylists();
+      await loc.deletePlaylistCopy(snapshot);
+    });
+    await rejected('play');
+    await rejected('prev');
+    // Publish a different order under the same key, retaining all recordings.
+    const replace=()=>other.evaluate(async()=>{
+      const db=await new Promise((resolve,reject)=>{
+        const req=indexedDB.open('mpx-copies');
+        req.onsuccess=()=>resolve(req.result);
+        req.onerror=()=>reject(req.error);
+      });
+      try{
+        await new Promise((resolve,reject)=>{
+          const tx=db.transaction('snapshots','readwrite');
+          tx.oncomplete=resolve;
+          tx.onabort=()=>reject(tx.error);
+          tx.objectStore('snapshots').put({...snapshot,token:crypto.randomUUID(),tracks:[...snapshot.tracks].reverse()});
+        });
+      }finally{db.close();}
+    });
+    await replace();
+    await rejected('toggle');
+    await open();
+    await action('play').click();
+    await position(1);
+    assert.equal(await page.locator('#song').textContent(),a.title);
+    await replace();
+    await rejected('next');
+    await rejected('toggle');
+  }finally{await other.close();}
+  await page.click('#removeOffline');
+  await page.click('#confirmRemove');
+  await page.waitForFunction(()=>document.getElementById('notice').textContent.includes('Removed from this device'));
+  await open();
+  assert(await action('play').isDisabled());
+  assert.equal(await page.locator('.ml-missing').count(),1);
+  await action('delete').click();
+  await action('confirm-delete').click();
+  await page.waitForSelector('[data-view="offline-playlists"] .ml-empty');
+  assert.deepEqual(await page.evaluate(async()=>{
+    const loc=await import('/local.js');
+    return [(await loc.savedPlaylists()).length,(await loc.savedItems()).length];
+  }),[0,1]);
+}
 
 async function hashes(){
   const source=fs.readFileSync(path.join(__dirname,'../web/local.js'),'utf8');
@@ -211,28 +382,39 @@ async function main(){
   await hashes();
   if(process.argv[2]==='--hash-only')return;
   const args=process.argv.slice(2);
-  assert.ok(args.length===3&&args[1]==='serve','Pass the disposable demo binary, serve and index path');
+  const isolated=args.length===1&&args[0]==='--playlist-only';
+  assert.ok(isolated||args.length===3&&args[1]==='serve','Pass the disposable demo binary, serve and index path');
   const {chromium}=require('playwright');
-  const {Bridge,attach,origin,childEnv}=require('../tools/client.cjs');
-  const bridge=new Bridge(args);
-  const browser=await chromium.launch({env:childEnv(),headless:true,chromiumSandbox:true,
-    args:['--mute-audio','--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND']});
+  const {Bridge,childEnv}=require('../tools/client.cjs');
+  const {withPlayer,fixtureBridge,fixtures}=require('./gapless.cjs');
+  const bridge=isolated?fixtureBridge(fixtures()):new Bridge(args);
+  // withPlayer installs the existing silent clock and intercepted routes.
+  // Closing each persistent context exits Chromium between visits.
+  const tmp=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'mpx-playlist-'));
+  const browser={newContext:options=>chromium.launchPersistentContext(path.join(tmp,'profile'),{
+    ...options,env:{...childEnv(),HOME:tmp},headless:true,chromiumSandbox:true,
+    args:['--mute-audio','--disable-background-networking','--disable-sync','--no-first-run',
+      '--host-resolver-rules=MAP * ~NOTFOUND']})};
   try{
-    const ctx=await browser.newContext({serviceWorkers:'block'});
-    await attach(ctx,bridge);
-    const page=await ctx.newPage(),errors=[];
-    page.on('pageerror',error=>errors.push(error.name));
     const rows=(await bridge.call({op:'search'})).result.items.slice(0,2);
     const items=[];
     for(const row of rows)items.push((await bridge.call({op:'detail',track:row.id,prepare:true})).result);
     assert.equal(items.length,2);
-    assert.ok(items.every(t=>t.mime==='audio/flac'&&t.size>524288&&t.cover&&
+    assert.ok(items.every(t=>t.mime==='audio/flac'&&t.size>524288&&(isolated||t.cover)&&
       t.release===items[0].release&&t.cover===items[0].cover));
-    await page.goto(origin);
-    await page.waitForSelector('#tracks .track');
-    await page.evaluate(exercise,items);
-    assert.deepEqual(errors,[]);
-    console.log('Offline resume, verification, stale writes, edits, cancellation, album, playlist and removal passed');
-  }finally{bridge.close();await browser.close();}
+    await withPlayer(browser,bridge,async page=>{
+      if(!isolated)await page.evaluate(exercise,items);
+      await page.evaluate(playlist,items);
+    });
+    const requests=[];
+    const offline={async call(r){
+      if(!['search','state'].includes(r.op))requests.push(r.op);
+      throw Error('Disconnected');
+    }};
+    await withPlayer(browser,offline,page=>disconnected(page,items));
+    assert.deepEqual(requests,[]);
+    if(!isolated)console.log('Offline resume, verification, stale writes, edits, cancellation and album passed');
+    console.log('Playlist save, update, conflicts, disconnected replay, command ordering, two-window changes, missing tracks and removal passed');
+  }finally{bridge.close?.();fs.rmSync(tmp,{recursive:true,force:true});}
 }
 main().catch(error=>{console.error(error.message);process.exitCode=1;});

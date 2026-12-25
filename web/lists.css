@@ -98,6 +98,9 @@
   font-size:20px;
 }
 .mpx-lists .ml-row {grid-template-columns:3ch minmax(0,1fr) auto}
+.mpx-lists[data-view="offline-playlist"] .ml-row {grid-template-columns:3ch minmax(0,1fr)}
+.mpx-lists .ml-missing {color:var(--orange);font-size:14px}
+.mpx-lists .ml-row>.ml-caption {min-width:0}
 .mpx-lists .ml-row:focus-within {background:var(--ml-wash)}
 .mpx-lists .ml-number {text-align:center;letter-spacing:0}
 .mpx-lists .ml-slot {color:var(--muted);font-size:13px;min-width:0}

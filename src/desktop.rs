@@ -795,13 +795,29 @@ impl DesktopReply for V {
         Ok(data)
     }
 }
+pub(crate) fn local_media() -> Result<PathBuf> {
+    LOCAL.get().ok_or(IO)?.source()
+}
 pub fn desktop_rescan() -> Result<()> {
     let media = LOCAL.get().ok_or(IO)?.source()?;
     scan(DIR.get().ok_or(IO)?, &media, true).map(drop)
 }
 pub fn open(folder: Option<PathBuf>) -> Result<()> {
     let transport = option_env!("MPX_NATIVE_TRANSPORT").is_some();
-    if let Some(path) = folder.or_else(|| option_env!("MPX_NATIVE_INDEX").map(PathBuf::from)) {
+    let configured = folder.or_else(|| option_env!("MPX_NATIVE_INDEX").map(PathBuf::from));
+    if configured.is_none() && !transport {
+        let selected = mac::choose::folder().and_then(|path| {
+            if let Some(dir) = path {
+                return open(Some(dir));
+            }
+            Ok(())
+        });
+        if selected.is_err() {
+            mac::choose::unavailable();
+        }
+        return selected;
+    }
+    if let Some(path) = configured {
         let dir = path.canonicalize().map_err(|_| "missing")?;
         let local = Engine::open(&dir)?;
         DIR.set(dir).map_err(|_| IO)?;

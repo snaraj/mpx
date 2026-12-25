@@ -8,7 +8,7 @@ Open it in a browser that runs JavaScript in local files. Some file managers,
 mail previews and mobile web views only display a static preview. Use **Open
 with** and choose a browser if the buttons do nothing. The HTML includes its
 own player, styles and icons. It needs no server, network access or install.
-This build delivers a standalone HTML file. It has no Android APK.
+This build delivers a standalone HTML file. The [Android build](android.md) is a separate local-file wrapper.
 
 1. Tap **Choose files** and select audio already on the device. Include
    `cover.jpg`, `folder.png` or a matching image if desired. **Open folder**

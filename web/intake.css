@@ -1,0 +1,181 @@
+/* Add music shares the collection's paper, type and flat controls. */
+dialog.mpx-intake {
+  --mi-sheet:#fffef9;
+  --mi-quiet:#605f55;
+  --mi-edge:#c4c1b5;
+  --mi-pad:clamp(18px,4vw,32px);
+  width:min(94vw,680px);
+  max-width:96vw;
+  max-height:94vh;
+  max-height:94dvh;
+  padding:0;
+  border:0;
+  border-radius:0;
+  background:var(--paper);
+  color:var(--ink);
+  box-shadow:0 18px 76px #1e1b1538;
+  font-size:14px;
+  line-height:1.45;
+  overflow-wrap:anywhere;
+}
+.mpx-intake[open] {display:grid;grid-template-rows:auto minmax(0,1fr) auto}
+.mpx-intake :is(p,h2,h3,dl,dd) {margin:0}
+.mpx-intake :is(button,div,label,span,input,bdi,dd) {min-width:0}
+.mpx-intake .mi-top {position:relative;padding:24px var(--mi-pad) 18px}
+.mpx-intake .mi-eyebrow {
+  display:flex;
+  gap:12px;
+  flex-wrap:wrap;
+  margin-right:42px;
+  color:var(--orange);
+  font:600 11px/1.4 var(--mono);
+  letter-spacing:.09em;
+  text-transform:uppercase;
+}
+.mpx-intake .mi-eyebrow span+span {color:var(--mi-quiet)}
+.mpx-intake h2 {
+  margin:6px 42px 0 0;
+  font:500 clamp(32px,5vw,44px)/1.05 'Iowan Old Style','Palatino Linotype',Georgia,serif;
+  letter-spacing:-.045em;
+}
+.mpx-intake h2:focus {outline:none}
+.mpx-intake .mi-body {
+  min-height:0;
+  padding:2px var(--mi-pad) 22px;
+  overflow:auto;
+  overscroll-behavior:contain;
+  scrollbar-width:thin;
+  scrollbar-color:var(--mi-edge) transparent;
+}
+.mpx-intake .mi-actions {
+  display:flex;
+  align-items:center;
+  gap:10px;
+  flex-wrap:wrap;
+  border-top:1px solid var(--line);
+  padding:16px var(--mi-pad) 20px;
+}
+.mpx-intake button {
+  padding:10px 16px;
+  min-height:44px;
+  border:1px solid var(--mi-edge);
+  border-radius:0;
+  font-size:14px;
+  font-weight:560;
+  line-height:1.25;
+}
+.mpx-intake .mi-actions button:last-child {margin-left:auto}
+.mpx-intake .mi-primary {background:var(--ink);color:var(--paper);border-color:var(--ink)}
+.mpx-intake .mi-link {padding-inline:0;border-color:transparent;color:var(--orange)}
+.mpx-intake .mi-close {
+  position:absolute;
+  right:calc(var(--mi-pad) - 10px);
+  top:16px;
+  width:44px;
+  font-size:26px;
+  font-weight:400;
+  border:0;
+}
+.mpx-intake button:enabled:hover {color:var(--orange);border-color:var(--orange)}
+.mpx-intake .mi-primary:enabled:hover {background:var(--orange);color:white}
+.mpx-intake .mi-link:enabled:hover {border-color:transparent;text-decoration:underline}
+.mpx-intake :is(button,input):focus-visible {outline:2px solid var(--orange);outline-offset:2px}
+.mpx-intake .mi-drop {
+  display:grid;
+  grid-template-columns:76px minmax(0,1fr) auto;
+  align-items:center;
+  gap:16px;
+  padding:20px;
+  background:#ece9df;
+  border:1px dashed #aaa798;
+}
+.mpx-intake.mi-over .mi-drop {border-color:var(--orange);background:#f3e0d2}
+.mpx-intake .mi-sleeve {position:relative;display:block;width:54px;height:54px}
+.mpx-intake .mi-sleeve::before,.mpx-intake .mi-sleeve::after {
+  content:"";
+  position:absolute;
+  inset:0;
+}
+.mpx-intake .mi-sleeve::before {
+  left:20px;
+  width:100%;
+  border-radius:50%;
+  background:radial-gradient(circle,#e7d9b5 0 4%,#bb4a26 5% 28%,transparent 29%),
+    repeating-radial-gradient(circle,#30322c 0 2px,#171812 2px 3px);
+}
+.mpx-intake .mi-sleeve::after {
+  background:linear-gradient(125deg,transparent 48%,#f1d5a2 48% 60%,#4c5043 60%),
+    radial-gradient(circle at 34% 32%,#f1d5a2 0 17%,#bd4922 18%);
+}
+.mpx-intake .mi-drop strong {display:block;font-size:16px;letter-spacing:-.02em}
+.mpx-intake .mi-drop p,.mpx-intake .mi-note,.mpx-intake small {
+  color:var(--mi-quiet);
+  font-size:13px;
+}
+.mpx-intake .mi-choose {background:var(--paper);border-color:var(--ink)}
+.mpx-intake .mi-tools,.mpx-intake .mi-file {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  flex-wrap:wrap;
+  gap:2px 12px;
+}
+.mpx-intake .mi-tools {margin:16px 0 8px}
+.mpx-intake h3 {font-size:17px;font-weight:600;letter-spacing:-.025em}
+.mpx-intake .mi-note {margin-bottom:14px}
+.mpx-intake .mi-file {padding:13px 16px;border-left:3px solid var(--orange);background:#ece9df}
+.mpx-intake .mi-file bdi {font-weight:600}
+.mpx-intake .mi-file+* {margin-top:16px}
+.mpx-intake progress {width:100%;height:8px;accent-color:var(--orange)}
+.mpx-intake .mi-fields {display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px 16px}
+.mpx-intake .mi-fields label {
+  grid-column:span 3;
+  color:var(--mi-quiet);
+  font-size:13px;
+  font-weight:550;
+}
+.mpx-intake .mi-fields label:nth-last-child(-n+3) {grid-column:span 2}
+.mpx-intake input[type=text] {
+  display:block;
+  width:100%;
+  margin:4px 0 0;
+  padding:9px 11px;
+  border-radius:0;
+  border:1px solid var(--mi-edge);
+  background:var(--mi-sheet);
+  color:var(--ink);
+  font:400 16px/1.3 -apple-system,BlinkMacSystemFont,'Helvetica Neue',Arial,sans-serif;
+}
+.mpx-intake input[aria-invalid=true] {border-color:var(--orange)}
+.mpx-intake .mi-fields+.mi-link {margin-top:6px}
+.mpx-intake .mi-notice:not(:empty),.mpx-intake .mi-status:not(:empty) {margin:0 0 14px}
+.mpx-intake .mi-notice:not(:empty) {border-left:3px solid var(--orange);color:#933313;padding-left:12px}
+.mpx-intake .mi-status {color:var(--mi-quiet)}
+.mpx-intake .mi-summary {display:grid;grid-template-columns:30% minmax(0,1fr);gap:0}
+.mpx-intake .mi-summary :is(dt,dd) {border-bottom:1px solid var(--line);padding:12px 0;text-transform:none}
+.mpx-intake .mi-summary dt {color:var(--mi-quiet);padding-right:10px}
+.mpx-intake .mi-summary del {display:block;color:var(--mi-quiet)}
+.mpx-intake .mi-summary small {margin-left:10px;color:var(--orange)}
+.mpx-intake .mi-option {
+  display:grid;
+  grid-template-columns:auto minmax(0,1fr) auto;
+  align-items:center;
+  gap:14px;
+  padding:14px 2px;
+  border-block-start:1px solid var(--line);
+  cursor:pointer;
+}
+.mpx-intake .mi-option strong {display:block;font-weight:550;font-size:16px}
+.mpx-intake input[type=checkbox] {margin:0;width:18px;height:18px;accent-color:var(--orange)}
+@media(max-width:540px) {
+  .mpx-intake .mi-top {padding-block:18px 14px}
+  .mpx-intake .mi-drop {grid-template-columns:74px 1fr;padding:16px;gap:14px}
+  .mpx-intake .mi-choose {grid-column:1/-1}
+  .mpx-intake .mi-fields {gap:10px}
+  .mpx-intake .mi-fields label:nth-last-child(-n+3) {grid-column:span 3}
+  .mpx-intake .mi-fields label:first-child {grid-column:1/-1}
+  .mpx-intake .mi-actions {padding-block:12px;gap:6px}
+  .mpx-intake .mi-actions button {font-size:13px;padding-inline:9px}
+  .mpx-intake .mi-actions .mi-link {padding-inline:2px}
+  .mpx-intake .mi-summary {grid-template-columns:36% minmax(0,1fr)}
+}

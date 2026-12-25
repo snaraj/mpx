@@ -5,6 +5,49 @@ trusted offline environment. It creates a full private directory backup and
 can rehearse recovery in an entirely new location. It never invokes programs
 from the backup, runs migrations, activates workloads or replaces a volume.
 
+## Rehearse a binary rollback on the demo
+
+Use a reviewed checkout, the existing eight-track synthetic `.local/demo`
+and an independently verified native MPX binary for this host. Supply a
+separately verified previous executable to test rollback. Use canonical
+paths to regular, single-link executables outside the demo. Never execute
+anything supplied by a backup. Run from the checkout root.
+
+```bash
+python3 -IB tests/test_rehearse.py -v
+python3 -IB tools/rehearse.py "$CURRENT" .local/demo
+python3 -IB tools/rehearse.py "$CURRENT" .local/demo --previous "$PREVIOUS"
+```
+
+The first CLI invocation checks same-version recovery. The second repeats
+the restore for the previous binary, using the **current** release and
+manifest digest to verify the backup both times. A newer target is refused.
+An equal version is reported as `same-version`, even with two executables.
+Check the reported executable hashes against independent build records.
+The tool records hashes and version strings but cannot authenticate a build.
+
+The rehearsal validates and stages the demo in a private temporary directory.
+Only these copies go to the native indexer. It writes a two-value tag edit,
+a revisioned playlist and a queue with repeats and a saved seek position.
+It reopens the catalog, checks the source, stops all writers, captures a
+backup and moves the disposable source aside. Each target gets a fresh
+restore and a structural comparison before its first native read.
+
+Each pass compares the catalog, full track details and tags, all six covers,
+playlist revision and order, and every byte of every recording via bounded
+`read` requests and whole-file SHA-256. Recording versions are rebound on
+restore. The room must preserve queue order, duplicates, occurrence and
+cursor while releasing the lease and pausing. A new queue edit must then
+survive another restart. All commands use local pipes without a listener
+or audio output. The rehearsal removes its temporary copies on exit.
+
+Keep the JSON report with the private test results. A failure blocks that
+rollback candidate. Check the failing phase, retain the existing release
+and backup, and retry with a compatible binary in isolation. A demo pass
+does not establish compatibility with a particular private collection or
+authorize a rollout. Follow the capture and restore procedure below before
+any real recovery.
+
 ## Capture a consistent copy
 
 1. Verify the current release independently from the signed deployment and

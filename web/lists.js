@@ -1,4 +1,5 @@
 // Legacy and explicitly private playlists stay on this device. Shared lists live in the active library.
+import {savedPlaylist,savedPlaylists,openPlaylistCopy,deletePlaylistCopy} from './local.js';
 const LIMIT=500;
 const validId=id=>typeof id==='string' && /^[a-zA-Z0-9-]{1,64}$/.test(id);
 const source=t=>t && !t.sourceId && validId(t.id);
@@ -56,7 +57,7 @@ function localCommit(before,after){
   });
 }
 
-export function lists({saveList,call,panel,button,el,notify,command,track,remote,getState,getItems,lyrics,artist}){
+export function lists({saveList,showCopy,deletedCopy,call,panel,button,el,notify,command,track,remote,getState,getItems,lyrics,artist}){
   // A connection failure must never turn a library change into a device edit.
   async function commit(before,after){
     const item=before||after;
@@ -149,6 +150,75 @@ export function lists({saveList,call,panel,button,el,notify,command,track,remote
     const box=el('div',null,'ml-summary');
     box.append(caption(t));
     return box;
+  }
+
+  // Offline navigation never consults the source list, room or track API.
+  function offlineCatalog(note=''){
+    const p=page('Offline playlists','offline-playlists');
+    p.message(note);
+    return p.run(async()=>{
+      const data=await savedPlaylists();
+      if(!p.live())return;
+      if(!data.length){
+        p.root.append(el('p','Open a playlist in Collection and choose Save playlist offline.','ml-empty'));
+        return;
+      }
+      const choices=el('div',null,'ml-choices');
+      for(const list of data.sort((a,b)=>a.name.localeCompare(b.name))){
+        const b=p.action('open','',()=>offlineDetail(list),'ml-choice');
+        b.dataset.playlist=list.id;
+        b.append(el('strong',list.name),el('small',count(list.tracks.length)),el('span','›','ml-mark'));
+        choices.append(b);
+      }
+      p.root.append(choices);
+    });
+  }
+  function copyRows(copies,start=0){
+    const tracks=el('ol',null,'ml-rows');
+    copies.forEach((item,i)=>{
+      const row=el('li',null,'ml-row');
+      row.dataset.index=String(start+i);
+      row.append(el('span',String(start+i+1).padStart(2,'0'),'ml-number'),
+        item?caption(item):el('strong','Missing recording','ml-missing'));
+      tracks.append(row);
+    });
+    return tracks;
+  }
+  function copyQueue({list,rows,index}){
+    const p=page('Up next','offline-playlist');
+    const rest=rows.slice(index+1);
+    p.root.append(el('strong',list.name),el('small',count(rest.length)+' · Offline','ml-label'),
+      rest.length?copyRows(rest,index+1):el('p','Last track in this playlist.','ml-empty'));
+  }
+  async function offlineDetail(list){
+    const p=page(list.name,'offline-playlist');
+    const back=p.action('back','‹ Offline playlists',()=>offlineCatalog(),'ml-link');
+    const remove=p.action('delete','Remove offline playlist',()=>{
+      const ask=page('Remove offline playlist?','delete');
+      ask.root.append(el('p','Remove “'+list.name+'” from this device? Saved recordings and the original playlist will stay intact.'),
+        bar(ask.action('cancel','Cancel',()=>offlineDetail(list)),
+          ask.action('confirm-delete','Remove playlist',async()=>{
+            try{await deletePlaylistCopy(list);}
+            catch{return ask.message('Could not remove this copy. Reopen Offline playlists and try again.');}
+            deletedCopy(list);
+            if(ask.live())return offlineCatalog('Offline playlist removed.');
+          },'ml-danger')));
+    },'ml-danger');
+    p.root.append(bar(back,remove));
+    const copies=await openPlaylistCopy(list).catch(()=>null);
+    if(!p.live())return;
+    if(!copies)return p.message('Cannot open this copy. Reopen Offline playlists to check for changes.');
+    const missing=copies.some(t=>!t);
+    const choose=play=>async()=>{
+      if(await showCopy(list,play,p.live))p.root.closest('dialog')?.close();
+      else p.message('Playlist or recordings changed. Reopen Offline playlists.');
+    };
+    const play=p.action('play','Play playlist',choose(true),'ml-primary');
+    const show=p.action('show','Show tracks',choose(false));
+    play.disabled=show.disabled=missing;
+    if(missing)p.message('Missing recordings. Save the original playlist again to update this copy.');
+    p.root.append(bar(play,show,el('span',count(copies.length),'ml-label')));
+    p.root.append(copyRows(copies),el('p','To replace this copy, open the original playlist in Collection and choose Update offline playlist.','ml-hint'));
   }
 
   function catalog(t=null,note=''){
@@ -325,15 +395,20 @@ export function lists({saveList,call,panel,button,el,notify,command,track,remote
       else p.message('Could not start this playlist. Check the connection and track availability, then retry.');
     },'ml-primary');
     play.disabled=!list.tracks.length;
+    // Capture the displayed copy before any download, including its absence.
+    const existing=savedPlaylist(list).catch(()=>false);
     const offline=p.action('offline','Save playlist offline',async()=>{
+      const prior=await existing;
+      if(prior===false)return p.message('Device storage unavailable. Reopen Playlists and retry.');
       if(!await commit(list,undefined)){
         if(p.live())return catalog(null,'Playlist changed. Review the latest version before saving.');
         return;
       }
       if(!p.live())return;
       p.root.closest('dialog')?.close();
-      void saveList(list.tracks.slice());
+      void saveList(list.tracks.slice(),{list,expected:prior?.token??null,current:()=>commit(list,undefined)});
     });
+    existing.then(prior=>{if(prior&&p.live())offline.textContent='Update offline playlist';});
     offline.disabled=!saveList||!list.tracks.length;
     p.root.append(bar(p.action('back','‹ Playlists',()=>catalog(),'ml-link'),
       el('span',count(list.tracks.length),'ml-label')),
@@ -410,5 +485,5 @@ export function lists({saveList,call,panel,button,el,notify,command,track,remote
       p.action('artist','About the artist',()=>artist(t)));
   }
 
-  return {playlists:()=>catalog(),add,queue:()=>queue(),menu};
+  return {playlists:()=>catalog(),offlineCatalog,copyQueue,add,queue:()=>queue(),menu};
 }
