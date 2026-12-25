@@ -175,6 +175,11 @@ Follow the footer when a control seems to have no effect.
 | **This player · 48 kHz preview** | The graph uses a reference rate until a playback path supplies its own. Start playback with Processing enabled and check the footer again. |
 | **System playback · bypass** or **Processing unavailable · bypass** | The native Mac player leaves system media playback outside Web Audio. A failed processor setup can also lead to bypass. Try a compatible FLAC and check the footer again. |
 
+A browser can suspend its audio engine. If the engine cannot resume,
+MPX pauses playback. Press **Play** to retry. Applying an imported preset
+may be the first time the player learns the actual sample rate. If the rate
+changed since the preview, select **Review import** again before applying.
+
 The processing order is EQ and preamp → stereo → compressor → chorus → echo
 → soft clip. The player smooths live adjustments and briefly crossfades
 replacement stages. On the Media path, seeking during playback clears the

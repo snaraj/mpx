@@ -75,10 +75,11 @@ function tap(line){
   };
 }
 
-export function listening(audio){
+export function listening(audio,report=()=>{}){
   const entry=document.getElementById('settings');
   const storage=profiles(),data=storage.read(),current=()=>data[data.slot];
   let active,legacy,unavailable=false,storageWarning=false;
+  let resumeTicket=0,resumeTimer,blocked=false;
   let tab='Equalizer',fine=false,undo=[],redo=[],writeTimer,preview,reviewedRate,frame=0,meter,hold=0;
   let lastTime=0,chartReading,refresh=()=>{};
   const sheet=identified(node('dialog'),'soundSheet');
@@ -113,6 +114,7 @@ export function listening(audio){
   };
   const refreshPath=()=>{
     const line=selected();
+    if(!active&&blocked){info.textContent='Audio paused · press Play to retry';return;}
     info.textContent=line?(line===legacy?'Media':'FLAC')+' · '+hz(line.ctx.sampleRate)+'Hz · '+(current().enabled?'Processing':'Bypass'):
       !audio.paused&&(unavailable||location.protocol==='mpx:')?'System playback · bypass':
       'This player · 48 kHz preview';
@@ -178,6 +180,8 @@ export function listening(audio){
     gate();
   }
   function silence(){
+    ++resumeTicket;
+    clearTimeout(resumeTimer);
     if(legacy){
       const {ctx,target}=legacy;
       target.gain.cancelScheduledValues(ctx.currentTime);
@@ -186,8 +190,31 @@ export function listening(audio){
     }
   }
   function pause(){silence();audio.pause();}
-  function media(){
-    if(location.protocol==='mpx:'||(!current().enabled&&!legacy))return;
+  function resumeMedia(){
+    // A captured element cannot be detached and played dry. Stop its clock
+    // on failure. A stale resume must never pause a later playback request.
+    clearTimeout(resumeTimer);
+    const ticket=++resumeTicket;
+    blocked=false;
+    const stopped=()=>{
+      if(ticket!==resumeTicket||active)return;
+      blocked=true;
+      pause();
+      watch();
+      report('Audio paused. Press Play to retry.');
+    };
+    const check=()=>{
+      if(ticket!==resumeTicket)return;
+      clearTimeout(resumeTimer);
+      if(legacy.ctx.state!=='running')stopped();
+      else refreshPath();
+    };
+    resumeTimer=setTimeout(check,2000);
+    try{legacy.ctx.resume().then(check,stopped);}
+    catch{queueMicrotask(stopped);}
+  }
+  function media(prepare=false){
+    if(location.protocol==='mpx:'||(!prepare&&!current().enabled&&!legacy))return;
     if(typeof AudioContext!=='function'){unavailable=true;refreshPath();return;}
     // Capture and connect before play(), even if resume() is still pending.
     // Never let completion of an old resume re-arm an interrupted source.
@@ -202,7 +229,8 @@ export function listening(audio){
       }else if(!legacy.connected)legacy.reset();
       unavailable=false;
       gate(true);
-      legacy.ctx.resume().catch(()=>{unavailable=true;refreshPath();});
+      resumeMedia();
+      if(!audio.paused)watch();
     }catch{
       unavailable=true;
       if(ctx&&legacy?.ctx!==ctx)ctx.close().catch(()=>{});
@@ -227,7 +255,7 @@ export function listening(audio){
   }
   addEventListener('pagehide',()=>{if(writeTimer)persist();stopMeter();silence();});
   function apply(){
-    if(!active&&!audio.paused)media();
+    if(!active&&!audio.paused&&!legacy?.connected)media();
     for(const line of [active,legacy]){
       if(!line?.r)continue;
       try{line.r.update(current());line.failed=false;}
@@ -433,6 +461,16 @@ export function listening(audio){
     field.setAttribute('aria-label','Preset text');field.maxLength=65537;field.spellcheck=false;
     const summary=node('p',null,'snd-hint');
     const confirm=button('Apply to '+data.slot,()=>{
+      // A playing, unprocessed element has no context yet. Connect the
+      // existing profile first so the import is checked on the real clock.
+      if(preview?.enabled&&!audio.paused&&!active&&!legacy&&location.protocol!=='mpx:'){
+        media(true);
+        if(!legacy){
+          cancel();
+          summary.textContent='Audio processing unavailable. Pause and review the import again.';
+          return;
+        }
+      }
       if(preview&&reviewedRate!==rate()){
         cancel();
         summary.textContent='Playback sample rate changed. Review the import again.';

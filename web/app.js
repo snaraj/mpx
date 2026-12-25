@@ -141,7 +141,7 @@ const collection=lists({saveList:transfers.batch,call,panel,button,el,notify,com
 // acknowledgement is in flight. No third track is admitted before that ack.
 const temporary=playbackCache(queueDetail);
 let joining=null,nativeOnly=false,lastSeconds=0;
-const sound=listening(audio);
+const sound=listening(audio,notify);
 const output=continuous({
   route:sound.route,
   read:temporary.read,warm:temporary.warm,next:successor,

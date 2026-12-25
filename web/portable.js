@@ -305,7 +305,7 @@ function queueChanged(){
   controls();
   checkpoint();
 }
-const sound=listening(audio);
+const sound=listening(audio,notify);
 const engine=continuous({
   route:sound.route,
   next:successor,

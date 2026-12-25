@@ -278,11 +278,12 @@ async function mediaContinuity(browser,failure){
           this.captured++;
           return this.source={connect(to){this.to=to;},disconnect(){this.to=null;}};
         }
-        resume(){return new Promise(resolve=>pending.push(resolve));}
+        resume(){return this.reject?Promise.reject(Error('suspended')):new Promise(resolve=>pending.push(resolve));}
         close(){this.state='closed';return Promise.resolve();}
       }
       window.AudioContext=FakeContext;
-      const sound=listening(element);
+      const notices=[];
+      const sound=listening(element,message=>notices.push(message));
       const flush=async()=>{pending.shift()();await Promise.resolve();await Promise.resolve();};
       document.getElementById('settings').click();
       const sheet=document.getElementById('soundSheet');
@@ -298,7 +299,6 @@ async function mediaContinuity(browser,failure){
       element.paused=false;
       click('Apply to A');
       const stale=sheet.textContent.includes('Review the import again.');
-      sheet.close();
       sound.pause();
       await flush();
       const cancelled=!line.source.to&&line.target.gain.events[0].level===0;
@@ -322,8 +322,53 @@ async function mediaContinuity(browser,failure){
       element.dispatchEvent(new Event('playing'));
       const resumed=routed()&&events()[0]?.level===1;
       sound.lease(0);
-      return {once:created.length===1&&line.captured===1,early,stale,cancelled,live,quiet,restored,
-        cutoff:cutoff.level===0&&cutoff.at>1&&cutoff.at<=7,silent,resumed,expired:events()[0]?.level===0};
+      const expired=events()[0]?.level===0;
+      line.reject=true;
+      sound.lease(8);
+      sound.media();
+      await Promise.resolve();
+      const rejected=element.paused&&!line.source.to&&notices.length===1&&sheet.textContent.includes('press Play to retry');
+      line.reject=false;
+      sound.media();
+      element.paused=false;
+      await flush();
+      const retry=routed()&&events()[0]?.level===1&&!sheet.textContent.includes('press Play to retry');
+      line.state='suspended';
+      sound.media();
+      await flush();
+      const suspended=element.paused&&!line.source.to&&notices.length===2;
+      sheet.close();
+      await new Promise(resolve=>sheet.addEventListener('close',resolve,{once:true}));
+      const once=created.length===1&&line.captured===1;
+
+      // Import while the dry media element is already playing. Capture
+      // must leave the dry profile intact and bring the open meters online.
+      localStorage.removeItem('mpx.sound.v1');
+      let meters=0;
+      FakeContext.prototype.createChannelSplitter=()=>({connect(){},disconnect(){}});
+      FakeContext.prototype.createAnalyser=()=>{
+        meters++;
+        return {getFloatTimeDomainData(){},getFloatFrequencyData(){},frequencyBinCount:1024};
+      };
+      const next=Object.assign(new EventTarget(),{paused:false,muted:false,volume:1,pause(){this.paused=true;}});
+      const drySound=listening(next);
+      document.getElementById('settings').click();
+      const dialog=document.getElementById('soundSheet');
+      const select=text=>[...dialog.querySelectorAll('button')].find(b=>b.textContent===text).click();
+      select('Presets');
+      dialog.querySelector('textarea').value='Preamp: -5 dB';
+      select('Review import');
+      select('Apply to A');
+      await flush();
+      const first=dialog.textContent.includes('Review the import again.')&&
+        !dialog.querySelector('#soundPower').checked&&meters===2;
+      select('Review import');
+      select('Apply to A');
+      const reviewed=dialog.querySelector('#soundPower').checked;
+      drySound.pause();
+      dialog.close();
+      return {once,early,stale,cancelled,live,quiet,restored,rejected,retry,suspended,first,reviewed,
+        cutoff:cutoff.level===0&&cutoff.at>1&&cutoff.at<=7,silent,resumed,expired};
     },failure);
     for(const [phase,ok] of Object.entries(result))assert.ok(ok,'Media '+phase+' (failure='+failure+')');
   }finally{await ctx.close();}
