@@ -1,0 +1,60 @@
+# Measuring a large MPX library
+
+Run on an idle machine, from a reviewed source tree. These developer tests
+generate metadata under a fresh temporary directory and remove it after each
+process. They never need a music folder or a server. Keep unrelated workloads
+off the machine when collecting a comparison baseline.
+
+## Run
+
+Use macOS or Linux with a local Rust compiler, Python 3 and ample disk and
+memory. Start with a single size. The complete matrix is deliberately opt-in.
+
+```sh
+mkdir -p .local
+rustc --edition=2021 --test -C opt-level=3 src/main.rs -o .local/scale-tests
+python3 -IB tools/scale.py .local/scale-tests --rows 100000
+python3 -IB tools/scale.py .local/scale-tests --rows 100000 150000 250000 500000 1000000 --trials 3
+```
+
+Use a new JSON Lines output file for each revision. Record the source revision,
+OS, architecture, compiler, storage class, power mode and other activity.
+Use `--lanes catalog` or `--lanes organize` to isolate one workload.
+Pass only a trusted local test executable. Run small sizes first on a new host.
+
+The runner keeps memory and disk headroom and stops on a failed trial.
+`--cap-mib` defaults to 4096. Linux enforces an address space limit. On macOS
+the parent samples RSS about five times per second and can overshoot.
+A single trial times out after 15 minutes. A constrained or incomplete trial
+is evidence of a limit in that environment. Never extrapolate it into a pass.
+
+## What the numbers mean
+
+Every line is one fresh test process. Each contains user and system seconds,
+CPU as a percentage of one logical core, peak resident bytes from wait4,
+page faults and wall time including setup and teardown. Phase times are in
+milliseconds. Raw interactive samples appear in execution order with median,
+nearest-rank p95 and max. Each interactive workload has 31 samples. A single
+lifecycle measurement has a null p95. The process total covers all requests,
+including assertions and fixture creation. Separate repeated processes are
+needed to characterize cold starts. OS caches are left intact.
+
+* **Catalog** writes a real snapshot, opens the Rust engine, requests 200-row
+  pages, builds the first shelf, browses all records, searches and filters,
+  then replaces the first record and reloads. Check the first sample of
+  `first_browse` separately. `first_facet` and `facet_after_reload` include
+  lazy index construction. `random_page` uses a repeatable permutation of
+  evenly spaced offsets. Warm prefix probes cover groups of 100 and 1,000
+  records. Checks include page order, totals, tail searches, tag counts,
+  changed offsets and stable identity. Snapshot bytes measure one generation.
+* **Organize** builds the isolated metadata index with eleven postings per
+  recording. It exercises filtered, missing and high-cardinality requests,
+  bulk modification of all rows and reloading the saved overlay. Overlay bytes
+  measure the batch edit. This workload has its own data distribution.
+
+Compare the same phase, lane and size on equivalent hardware. Look for growth
+in p95, memory per row and rebuild time. Repeat suspect changes at least three
+times and compare with the last measured build before attributing the cause.
+The [baseline issue](https://github.com/snaraj/mpx/issues/33) records measured
+runs and limits. Synthetic engine times exclude real folder scans, metadata
+decoding, file transfers, artwork, client rendering and playback.

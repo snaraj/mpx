@@ -197,8 +197,8 @@ def render():
         text = re.sub(r"^export ", "", text, flags=re.M)
         text = re.sub(r"^import [^\n]+;", "", text, flags=re.M)
         return "(() => {\n" + text + "\nreturn " + expose + ";\n})()"
-    sound = ("const listening=(() => {\nconst {rack,response}=" +
-             module("dsp.js", "{rack,response}") +
+    sound = ("const listening=(() => {\nconst {rack,response,compareLevels}=" +
+             module("dsp.js", "{rack,response,compareLevels}") +
              ";\nconst {frequencies,flat,profiles,validate}=" +
              module("profiles.js", "{frequencies,flat,profiles,validate}") +
              ";\nreturn " + module("sound.js", "listening") + ";\n})();\n")

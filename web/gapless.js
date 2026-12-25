@@ -576,6 +576,9 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
   }
   return {
     location,play,pause,get paused(){return !run;},
+    get supplying(){
+      return !!run&&!run.waiting&&run.nodes.size>0&&context.currentTime>=run.when&&context.currentTime<tailTime(run);
+    },
     seek(fraction){
       const {entry}=location();
       jump(entry.first+Math.max(0,Math.min(entry.count-1,Math.round(fraction*entry.count))));
@@ -736,7 +739,8 @@ export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fai
       part.error=error||new Failure(unavailable);
       observe(s);
     }
-    part.clock=rolling(s.ctx,layout,s.rack?.input??s.output,finished,open,failed,()=>{},part);
+    part.clock=rolling(s.ctx,layout,s.rack?.input??s.output,finished,open,failed,
+      waiting=>{if(waiting)s.rack?.interrupted?.();},part);
     part.clock.skip(seconds);
     return part;
   }
@@ -799,7 +803,8 @@ export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fai
       const s={ctx,output,budget:{queued:0},pending:false,
         until:ctx.currentTime+Math.max(0,expires-performance.now()/1000)};
       // Keep the gain and handoff cutoff downstream of the entire effect tail.
-      s.rack=route?.(ctx,output);
+      s.rack=route?.(ctx,output,()=>live===s&&s.ready&&!s.paused&&ctx.currentTime<s.until&&
+        !!heard(s)?.clock.supplying);
       live=s;
       s.current=occurrence(s,layout,seconds);
       gain(s);

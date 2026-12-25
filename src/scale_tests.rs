@@ -16,6 +16,9 @@
 //! Verify one test passed. Target peak RSS below 268435456 bytes (262144 KiB).
 //! The file cache may be warm. Setup and replacement timings are separate
 //! from opening, serving pages, building facets and reloading the new index.
+//! For a size sweep, run the two ignored catalog and organizer tests in
+//! separate processes with MPX_BENCH_ROWS set. Keep incremental scans fixed.
+//! Aggregate the raw samples per process and phase outside the measured run.
 
 use crate::{
     catalog::Engine,
@@ -29,11 +32,75 @@ use std::{
     io::{self, BufWriter, Seek, SeekFrom, Write},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const ROWS: usize = 100_000;
 const PAGE: usize = 200;
+const FACET_PAGE: usize = 40;
+pub(crate) const SAMPLES: usize = 31;
+
+pub(crate) struct Benchmark {
+    pub rows: usize,
+    pub detailed: bool,
+}
+
+impl Benchmark {
+    pub fn new() -> Self {
+        let Some(value) = std::env::var_os("MPX_BENCH_ROWS") else {
+            return Self {
+                rows: ROWS,
+                detailed: false,
+            };
+        };
+        let rows = match value.to_str() {
+            Some("100000") => ROWS,
+            Some("150000") => 150_000,
+            Some("250000") => 250_000,
+            Some("500000") => 500_000,
+            Some("1000000") => 1_000_000,
+            _ => panic!("unsupported MPX_BENCH_ROWS"),
+        };
+        // libtest can leave the test name on stdout without a line break.
+        println!();
+        Self {
+            rows,
+            detailed: true,
+        }
+    }
+
+    pub fn measure<T>(
+        &self,
+        phase: &str,
+        sample: usize,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<(T, Duration)> {
+        let start = Instant::now();
+        let result = work()?;
+        let elapsed = start.elapsed();
+        if self.detailed {
+            println!(
+                "bench phase={phase} sample={sample} ms={:.6}",
+                elapsed.as_secs_f64() * 1000.0
+            );
+        }
+        Ok((result, elapsed))
+    }
+
+    fn once<T>(&self, phase: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !self.detailed {
+            return timed(phase, work);
+        }
+        Ok(self.measure(phase, 1, work)?.0)
+    }
+}
+
+// A permutation of evenly spaced full pages, including both ends. No RNG,
+// no replacement, and comparable relative offsets across catalog sizes.
+pub(crate) fn page_start(sample: usize, total: usize, limit: usize) -> usize {
+    let bucket = sample * 13 % SAMPLES;
+    ((total - limit) / limit * bucket / (SAMPLES - 1)) * limit
+}
 
 struct Temp(PathBuf);
 
@@ -74,7 +141,7 @@ fn frame(out: &mut impl Write, json: &str) -> Result<()> {
         .map_err(|_| IO)
 }
 
-// 10k releases, 2.5k album artists, 100k distinct titles and sizes, varied
+// Ten tracks per release, 2.5k album artists, distinct titles, varied sizes,
 // durations, repeated album metadata, multiple values and missing subgenres.
 // Interpolated strings below use only fixed labels and numeric/hex tokens.
 fn record(i: usize, replaced: bool) -> String {
@@ -155,13 +222,13 @@ fn record(i: usize, replaced: bool) -> String {
     )
 }
 
-fn publish(path: &Path, header: &str, old_tail: Option<u64>) -> Result<u64> {
+fn publish(path: &Path, header: &str, rows: usize, old_tail: Option<u64>) -> Result<u64> {
     let mut new_tail = 0;
     storage::publish(path, |file| {
         let mut out = BufWriter::with_capacity(128 * 1024, file);
         out.write_all(b"MPXIDX02").map_err(|_| IO)?;
         frame(&mut out, header)?;
-        out.write_all(&(ROWS as u64).to_le_bytes())
+        out.write_all(&(rows as u64).to_le_bytes())
             .map_err(|_| IO)?;
         frame(&mut out, &record(0, old_tail.is_some()))?;
         new_tail = out.stream_position().map_err(|_| IO)?;
@@ -172,7 +239,7 @@ fn publish(path: &Path, header: &str, old_tail: Option<u64>) -> Result<u64> {
             old.seek(SeekFrom::Start(offset)).map_err(|_| IO)?;
             io::copy(&mut old, &mut out).map_err(|_| IO)?;
         } else {
-            for i in 1..ROWS {
+            for i in 1..rows {
                 frame(&mut out, &record(i, false))?;
             }
             out.write_all(&0u64.to_le_bytes()).map_err(|_| IO)?; // no tombstones
@@ -197,36 +264,38 @@ fn search(db: &Engine, query: &str, after: usize) -> Result<Value> {
     ]))
 }
 
-fn browse(db: &Engine) -> Result<()> {
-    let mut seen = 0;
-    while seen < ROWS {
-        let page = search(db, "", seen)?;
-        let items = array(&page, "items")?;
-        assert_eq!(items.len(), PAGE);
-        for item in items {
-            seen += 1;
-            assert_eq!(number(item, "seq")?, seen as u64);
-        }
-        if seen < ROWS {
-            assert_eq!(number(&page, "next")?, seen as u64);
-        } else {
-            assert_eq!(page.get("next"), Some(&Value::Null));
-        }
+fn check_page(page: &Value, start: usize, count: usize, more: bool) -> Result<()> {
+    let items = array(page, "items")?;
+    assert_eq!(items.len(), count);
+    for (i, item) in items.iter().enumerate() {
+        assert_eq!(number(item, "seq")?, (start + i + 1) as u64);
     }
-    assert_eq!(seen, ROWS);
+    if more {
+        assert_eq!(number(page, "next")?, (start + count) as u64);
+    } else {
+        assert_eq!(page.get("next"), Some(&Value::Null));
+    }
     Ok(())
 }
 
-fn facet(db: &Engine, field: &str, filters: Vec<Value>) -> Result<Value> {
-    db.request(&object([
+fn browse(db: &Engine, rows: usize) -> Result<()> {
+    for start in (0..rows).step_by(PAGE) {
+        check_page(&search(db, "", start)?, start, PAGE, start + PAGE < rows)?;
+    }
+    Ok(())
+}
+
+fn facet(field: &str, filters: Vec<Value>, after: usize) -> Value {
+    object([
         ("op", "organize".into()),
         ("field", field.into()),
         ("filters", Value::Array(filters)),
-        ("limit", 40usize.into()),
-    ]))
+        ("limit", FACET_PAGE.into()),
+        ("after", after.into()),
+    ])
 }
 
-fn group(data: &Value, name: &str) -> Result<u64> {
+pub(crate) fn group(data: &Value, name: &str) -> Result<u64> {
     let entry = array(data, "values")?
         .iter()
         .find(|v| v.get("value").and_then(Value::as_str) == Some(name))
@@ -234,9 +303,144 @@ fn group(data: &Value, name: &str) -> Result<u64> {
     number(entry, "count")
 }
 
+fn check_genre(data: &Value, rows: usize) -> Result<()> {
+    assert_eq!(number(data, "total")?, rows as u64);
+    assert_eq!(array(data, "values")?.len(), 21);
+    assert_eq!(group(data, "Genre 00")?, (rows / 20) as u64);
+    assert_eq!(group(data, "Crossover")?, (rows / 5) as u64);
+    Ok(())
+}
+
+fn filtered(genre: usize, skip: usize) -> Value {
+    let filter = object([
+        ("field", "genre".into()),
+        ("op", "is".into()),
+        ("value", format!("Genre {genre:02}").into()),
+    ]);
+    // The cursor counts source rows. Each set of 20 albums contains
+    // exactly ten tracks matching this genre.
+    facet("subgenre", vec![filter], skip * 20)
+}
+
+fn check_filtered(data: &Value, rows: usize, genre: usize) -> Result<()> {
+    assert_eq!(number(data, "total")?, (rows / 20) as u64);
+    assert_eq!(group(data, "")?, (rows / 100) as u64);
+    assert_eq!(
+        group(data, &format!("Style {genre:03}"))?,
+        (rows / 250) as u64
+    );
+    Ok(())
+}
+
+fn check_ids(page: &Value, row: impl Fn(usize) -> usize, more: bool) -> Result<()> {
+    let ids = array(page, "ids")?;
+    assert_eq!(ids.len(), FACET_PAGE);
+    assert_eq!(array(page, "versions")?.len(), FACET_PAGE);
+    for (i, id) in ids.iter().enumerate() {
+        let expected = sha256(format!("copy {}", row(i)).as_bytes());
+        assert_eq!(id.as_str(), Some(&expected[..32]));
+    }
+    if more {
+        assert_eq!(number(page, "next")?, (row(FACET_PAGE - 1) + 1) as u64);
+    } else {
+        assert_eq!(page.get("next"), Some(&Value::Null));
+    }
+    Ok(())
+}
+
+fn browse_samples(b: &Benchmark, db: &Engine) -> Result<()> {
+    // The first sample is the first request after open. Keep the native
+    // shelf projection separate from the ordinary 200-record first page.
+    for sample in 1..=SAMPLES {
+        let (page, _) = b.measure("first_browse", sample, || search(db, "", 0))?;
+        check_page(&page, 0, PAGE, true)?;
+    }
+    let shelf = b.once("first_shelf", || {
+        db.request(&object([
+            ("op", "search".into()),
+            ("limit", PAGE.into()),
+            ("shelf", "".into()),
+        ]))
+    })?;
+    check_page(&shelf, 0, PAGE, true)?;
+    assert_eq!(
+        array(shelf.get("shelf").ok_or("invalid")?, "cards")?.len(),
+        240
+    );
+    for sample in 1..=SAMPLES {
+        let start = page_start(sample, b.rows, PAGE);
+        let (page, _) = b.measure("random_page", sample, || search(db, "", start))?;
+        check_page(&page, start, PAGE, start + PAGE < b.rows)?;
+    }
+    Ok(())
+}
+
+fn search_samples(b: &Benchmark, db: &Engine) -> Result<()> {
+    for sample in 1..=SAMPLES {
+        let start = page_start(sample, b.rows, 100);
+        let prefix = format!("ÉNS T{:04}", start / 100);
+        let (hits, _) = b.measure("warm_prefix", sample, || search(db, &prefix, 0))?;
+        check_page(&hits, start, 100, false)?;
+        // Broader queries fill a page and stop at the next matching row.
+        let block = page_start(sample, b.rows, 1000);
+        let broad = format!("T{:03}", block / 1000);
+        let (hits, _) = b.measure("broad_prefix", sample, || search(db, &broad, 0))?;
+        check_page(&hits, block, PAGE, true)?;
+        let miss = format!("T{start:06}x");
+        let (empty, _) = b.measure("miss", sample, || search(db, &miss, 0))?;
+        check_page(&empty, 0, 0, false)?;
+    }
+    Ok(())
+}
+
+fn facet_samples(b: &Benchmark, db: &Engine) -> Result<()> {
+    for sample in 1..=SAMPLES {
+        let start = page_start(sample, b.rows, FACET_PAGE);
+        let more = start + FACET_PAGE < b.rows;
+        let req = facet("genre", vec![], start);
+        let (genres, _) = b.measure("warm_genre", sample, || db.request(&req))?;
+        check_genre(&genres, b.rows)?;
+        check_ids(&genres, |i| start + i, more)?;
+
+        // Sample 1 is the original Genre 07 request below.
+        if sample > 1 {
+            let genre = sample * 7 % 20;
+            let total = b.rows / 20;
+            let skip = page_start(sample, total, FACET_PAGE);
+            let req = filtered(genre, skip);
+            let (data, _) = b.measure("filtered_facet", sample, || db.request(&req))?;
+            check_filtered(&data, b.rows, genre)?;
+            check_ids(
+                &data,
+                |i| (skip + i) / 10 * 200 + genre * 10 + i % 10,
+                skip + FACET_PAGE < total,
+            )?;
+        }
+
+        // Vary the requested ID window without reducing facet cardinality.
+        let req = facet("title", vec![], start);
+        let (titles, _) = b.measure("high_cardinality", sample, || db.request(&req))?;
+        check_ids(&titles, |i| start + i, more)?;
+        assert_eq!(number(&titles, "total")?, b.rows as u64);
+        let values = array(&titles, "values")?;
+        assert_eq!(values.len(), 200);
+        for (i, value) in values.iter().enumerate() {
+            assert_eq!(number(value, "count")?, 1);
+            let name = format!("A Change of Season T{:06}", 11 * i + 1);
+            assert_eq!(
+                value.get("value").and_then(Value::as_str),
+                Some(name.as_str())
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "full 100k on-disk snapshot, search, facet and hot reload benchmark"]
 fn full_catalog_100k() -> Result<()> {
+    let b = Benchmark::new();
+    let rows = b.rows;
     let temp = Temp::new()?;
     let dir = temp.0.join("catalog");
     let source = temp.0.join("source");
@@ -249,49 +453,45 @@ fn full_catalog_100k() -> Result<()> {
     ])
     .stringify();
     let path = dir.join("library.mpx");
-    let tail_offset = timed("setup", || publish(&path, &header, None))?;
+    let tail_offset = b.once("setup", || publish(&path, &header, rows, None))?;
     println!(
-        "scale rows={ROWS} snapshot_bytes={}",
+        "scale rows={rows} snapshot_bytes={}",
         path.metadata().map_err(|_| IO)?.len()
     );
-    let db = timed("load", || Engine::open(&dir))?;
-    assert_eq!(db.count(), ROWS);
-    timed("browse_all", || browse(&db))?;
-    timed("search_prefix", || {
-        let page = search(&db, "ÉNS T0999", 0)?;
-        let matches = array(&page, "items")?;
-        assert_eq!(matches.len(), 100);
-        assert_eq!(number(&matches[99], "seq")?, ROWS as u64);
-        Ok(())
-    })?;
-    let before = timed("first_facet", || facet(&db, "genre", vec![]))?;
-    assert_eq!(number(&before, "total")?, ROWS as u64);
-    assert_eq!(array(&before, "ids")?.len(), 40);
-    assert_eq!(group(&before, "Genre 00")?, 5000);
-    assert_eq!(group(&before, "Crossover")?, 20000);
-    timed("filtered_facet", || {
-        let filter = object([
-            ("field", "genre".into()),
-            ("op", "is".into()),
-            ("value", "Genre 07".into()),
-        ]);
-        let narrowed = facet(&db, "subgenre", vec![filter])?;
-        assert_eq!(number(&narrowed, "total")?, 5000);
-        assert_eq!(group(&narrowed, "")?, 1000);
-        assert_eq!(group(&narrowed, "Style 007")?, 400);
-        Ok(())
-    })?;
-    timed("distinct_titles", || {
-        let titles = facet(&db, "title", vec![])?;
-        assert_eq!(array(&titles, "values")?.len(), 200);
-        Ok(())
-    })?;
+    let db = b.once("load", || Engine::open(&dir))?;
+    if b.detailed {
+        browse_samples(&b, &db)?;
+    }
+    assert_eq!(db.count(), rows);
+    b.once("browse_all", || browse(&db, rows))?;
+    let prefix = format!("ÉNS T{:04}", rows / 100 - 1);
+    let page = b.once("search_prefix", || search(&db, &prefix, 0))?;
+    check_page(&page, rows - 100, 100, false)?;
+    drop(page);
+    if b.detailed {
+        search_samples(&b, &db)?;
+    }
+    let before = b.once("first_facet", || db.request(&facet("genre", vec![], 0)))?;
+    check_genre(&before, rows)?;
+    check_ids(&before, |i| i, true)?;
+    let narrowed = b.once("filtered_facet", || db.request(&filtered(7, 0)))?;
+    check_filtered(&narrowed, rows, 7)?;
+    check_ids(&narrowed, |i| i / 10 * 200 + 70 + i % 10, true)?;
+    drop(narrowed);
+    let titles = b.once("distinct_titles", || db.request(&facet("title", vec![], 0)))?;
+    assert_eq!(array(&titles, "values")?.len(), 200);
+    drop(titles);
+    if b.detailed {
+        facet_samples(&b, &db)?;
+    }
 
     // Keep the same engine alive. Its next request must discover and install
     // the new generation, including new offsets, words, tags and facet counts.
-    let new_offset = timed("replace", || publish(&path, &header, Some(tail_offset)))?;
+    let new_offset = b.once("replace", || {
+        publish(&path, &header, rows, Some(tail_offset))
+    })?;
     assert_ne!(tail_offset, new_offset);
-    timed("reload", || {
+    b.once("reload", || {
         let page = search(&db, "revision", 0)?;
         let matches = array(&page, "items")?;
         assert_eq!(matches.len(), 1);
@@ -299,15 +499,17 @@ fn full_catalog_100k() -> Result<()> {
         assert_eq!(matches[0].get("id"), array(&before, "ids")?.first());
         Ok(())
     })?;
-    assert_eq!(db.count(), ROWS);
+    assert_eq!(db.count(), rows);
     assert!(array(&search(&db, "etude t000000", 0)?, "items")?.is_empty());
-    let tail = search(&db, "t099999", 0)?;
+    let tail = search(&db, &format!("t{:06}", rows - 1), 0)?;
     assert_eq!(array(&tail, "items")?.len(), 1);
-    assert_eq!(number(&array(&tail, "items")?[0], "seq")?, ROWS as u64);
-    let after = timed("facet_after_reload", || facet(&db, "genre", vec![]))?;
+    assert_eq!(number(&array(&tail, "items")?[0], "seq")?, rows as u64);
+    let after = b.once("facet_after_reload", || {
+        db.request(&facet("genre", vec![], 0))
+    })?;
     assert_ne!(before.get("revision"), after.get("revision"));
-    assert_eq!(group(&after, "Genre 00")?, 4999);
-    assert_eq!(group(&after, "Genre 01")?, 5001);
+    assert_eq!(group(&after, "Genre 00")?, (rows / 20 - 1) as u64);
+    assert_eq!(group(&after, "Genre 01")?, (rows / 20 + 1) as u64);
     Ok(())
 }
 
