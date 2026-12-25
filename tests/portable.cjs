@@ -409,6 +409,10 @@ async function browserChecks(demo){
     assert.ok(await p.isVisible('#welcome'));
     assert.ok(await p.isHidden('footer'));
     await p.click('#settings');
+    await p.click('#soundHelp');
+    assert.match(await p.locator('#soundGuide').innerText(),/Auto headroom/);
+    await p.click('#soundGuide button');
+    assert.equal(await p.isChecked('#soundPower'),false);
     await p.selectOption('#soundPreset','phones');
     assert.equal(await p.isChecked('#soundPower'),true);
     await p.click('#soundReset');

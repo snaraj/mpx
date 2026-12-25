@@ -106,6 +106,75 @@ async function run(browser){
       assert.ok(bridge.reads.every(n=>n===0),'Settings read audio');
       assert.deepEqual(bridge.room,before,'Settings changed the server room or queue');
     }
+    const tip=sheet.locator('[role=tooltip]:visible');
+    async function coverage(){
+      const missing=await sheet.evaluate(dialog=>{
+        const errors=[];
+        for(const item of dialog.querySelectorAll('button,select,input,textarea,canvas,.snd-info,.snd-legend span')){
+          const text=document.getElementById(item.getAttribute('aria-describedby'));
+          if(!text||text.getAttribute('role')!=='tooltip'||!text.querySelector('strong')||
+            (text.querySelector('p')?.textContent.length||0)<20||
+            item.type==='checkbox'&&Array.from(text.querySelectorAll('b'),b=>b.textContent).join()!=='On,Off')
+            errors.push(item.id||item.getAttribute('aria-label')||item.textContent);
+        }
+        return errors;
+      });
+      assert.deepEqual(missing,[],'Missing help for '+missing.join(', '));
+    }
+    async function expectTip(pattern){
+      await tip.waitFor();
+      assert.match(await tip.innerText(),pattern);
+      assert.ok(await tip.evaluate(n=>{
+        const r=n.getBoundingClientRect();
+        return r.left>=0&&r.top>=0&&r.right<=innerWidth&&r.bottom<=innerHeight;
+      }),'Clipped help');
+    }
+    async function help(){
+      await coverage();
+      await power.hover();
+      await expectTip(/Processing[\s\S]*On[\s\S]*Off/);
+      await tip.hover();
+      await delay(220);
+      assert.equal(await tip.count(),1,'Tip disappeared under pointer');
+      await page.keyboard.press('Escape');
+      assert.ok(await sheet.isVisible()&&!await tip.count(),'Escape should dismiss only the tip');
+      const undo=sheet.getByRole('button',{name:'Undo',exact:true});
+      assert.ok(await undo.isDisabled());
+      await undo.hover();
+      await expectTip(/Undo[\s\S]*first edit/);
+      await page.mouse.move(1,1);
+      await tip.waitFor({state:'hidden'});
+      await preset.focus();
+      await page.keyboard.press('Tab');
+      // WebKit can skip buttons when full keyboard access is off.
+      await tip.waitFor();
+      assert.ok(await tip.evaluate(t=>document.activeElement.getAttribute('aria-describedby')===t.id),
+        'Keyboard help describes a different control');
+      await page.keyboard.press('Escape');
+      await sheet.locator('.snd-check').hover();
+      await expectTip(/Auto headroom[\s\S]*On[\s\S]*Off/);
+      await page.keyboard.press('Escape');
+      await band.hover();
+      await expectTip(/800–1250 Hz group[\s\S]*0 dB/);
+      await page.keyboard.press('Escape');
+      await sheet.getByRole('button',{name:'31 bands'}).click();
+      await coverage();
+      assert.equal(await sheet.locator('[data-band]').count(),31);
+      await sheet.getByRole('button',{name:'10 groups'}).click();
+      await page.setViewportSize({width:320,height:700});
+      await power.hover();
+      await expectTip(/Processing/);
+      await sheet.locator('#soundHelp').click();
+      const guide=page.locator('#soundGuide');
+      assert.ok(await guide.evaluate(n=>n.matches(':modal')&&n.scrollWidth<=n.clientWidth&&
+        n.textContent.includes('Auto headroom')&&n.textContent.includes('Processing')));
+      await guide.getByRole('button',{name:'Done'}).click();
+      await guide.waitFor({state:'hidden'});
+      await page.setViewportSize({width:1280,height:800});
+      await disabledFlat();
+      assert.ok(await undo.isDisabled(),'Reading help changed the undo stack');
+      await isolated();
+    }
     async function namedOption(){
       const options=await preset.evaluate((select,name)=>Array.from(select.options)
         .filter(o=>o.textContent.includes(name)&&!o.childElementCount).map(o=>o.value),name);
@@ -118,6 +187,7 @@ async function run(browser){
     await open();
     await disabledFlat();
     await layout(page,'desktop');
+    await help();
     await power.press('Space');
     assert.ok(await power.isChecked());
     await band.press('ArrowUp');
@@ -153,6 +223,7 @@ async function run(browser){
     assert.deepEqual(warm.A,custom);
     await tab('Filters').click();
     await sheet.locator('#soundAdd').click();
+    await coverage();
     const filtered=await stored(page,'added filter',s=>!equal(s.B,warm.B));
     await tab('Presets').click();
     await sheet.locator('#soundPresetName').fill(name);
@@ -194,6 +265,13 @@ async function run(browser){
       for(const label of tabs){
         await tab(label).click();
         await layout(page,width+'px '+label);
+        if(width===320){
+          await coverage();
+          if(label==='Dynamics'){
+            await sheet.locator('#soundBody input[type=checkbox]').first().check();
+            await coverage();
+          }
+        }
       }
       await close();
     }

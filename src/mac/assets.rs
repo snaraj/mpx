@@ -39,6 +39,7 @@ pub(super) fn get(
             ("text/html; charset=utf-8", Cow::Owned(html))
         }
         "sound.css" => (CSS, Cow::Borrowed(include_str!("../../web/sound.css"))),
+        "sound-help.js" => (JS, Cow::Borrowed(include_str!("../../web/sound-help.js"))),
         "sound.js" => (JS, Cow::Borrowed(include_str!("../../web/sound.js"))),
         "profiles.js" => (JS, Cow::Borrowed(include_str!("../../web/profiles.js"))),
         "dsp.js" => (JS, Cow::Borrowed(include_str!("../../web/dsp.js"))),
@@ -311,7 +312,7 @@ mod tests {
             assert!(!get(path, Source::Hosted, false).unwrap().1.is_empty());
         }
         let sound = get("sound.js", Source::Hosted, false).unwrap().1;
-        for path in ["profiles.js", "dsp.js"] {
+        for path in ["profiles.js", "dsp.js", "sound-help.js"] {
             assert!(sound.contains(&format!("'./{path}'")));
             assert!(!get(path, Source::Hosted, false).unwrap().1.is_empty());
         }

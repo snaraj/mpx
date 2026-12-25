@@ -98,3 +98,33 @@
   .snd-row .snd-check+button { flex:1 }
   .top nav:has(#settings) button{font-size:12px}
 }
+
+/* Fixed tips can be read without shifting a fader or the surrounding sheet. */
+#soundSheet .snd-tip {
+  position:fixed; z-index:4; width:min(306px,calc(100vw - 24px));
+  max-height:calc(100dvh - 16px); overflow:auto; overflow-wrap:anywhere;
+  background:#232720; color:#faf9f4; padding:13px 16px 14px;
+  border:1px solid #4b5044; border-radius:3px; box-shadow:0 6px 22px #181b1638;
+  font-size:13px; line-height:1.45; text-align:left; cursor:default;
+}
+.snd-tip strong,#soundGuide strong { font-size:14px; font-weight:650 }
+.snd-tip p,#soundGuide p { margin:5px 0 0; text-wrap:pretty }
+.snd-tip p { color:#edece4 }
+.snd-tip b,#soundGuide b { display:inline-block; min-width:25px; font-weight:650 }
+.snd-tip b { color:#ffad7b }
+#soundSheet #soundHelp { min-height:36px; padding:4px 7px; border:none; font-weight:550; text-decoration:underline; text-decoration-color:var(--line); text-underline-offset:4px }
+#soundGuide { width:min(92vw,540px); max-height:86dvh; border-radius:0; padding:0 22px 18px; font-size:14px; line-height:1.45; overscroll-behavior:contain }
+#soundGuide header { position:sticky; top:0; padding:14px 0; background:var(--paper); display:flex; align-items:center; justify-content:space-between }
+#soundGuide h2 { margin:0; font:normal 26px/1.2 Georgia,serif }
+#soundGuide h3 { margin:22px 0 2px; font:600 12px/1.4 var(--mono); text-transform:uppercase; letter-spacing:.08em }
+#soundGuide h3,#soundGuide b { color:#a53819 }
+#soundGuide div { padding:12px 0; overflow-wrap:anywhere }
+#soundGuide div+div { border-top:1px solid var(--line) }
+#soundGuide p { color:#514e45 }
+#soundGuide button { background:var(--ink); color:var(--paper); border-radius:0; min-height:40px; padding-inline:14px }
+@media(max-width:380px){
+  .snd-head { gap:4px }
+  #soundSheet h2 { font-size:23px; letter-spacing:-.5px }
+  #soundSheet #soundHelp { padding-inline:4px }
+  .snd-enable { gap:5px }
+}
