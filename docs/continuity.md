@@ -92,7 +92,7 @@ have separate slots even when using the same directory. Only the shared room
 survives restart, backup and recovery. The existing room lock and bootstrap
 checks still apply. Session numbers and revisions provide no access control.
 
-In the indexed player, open **Playback → Listening session**. Select a number and press **Join session**. The player checks the server response, pauses playback it owns and reloads the window. Session storage keeps the choice for that window only. Rejoin after a server restart. Keep the source and slot together when routing polls and commands.
+In the indexed player, open **Playback → Listening session**. Select a number and press **Join session**. The player checks the server response, releases its own playback lease (even when paused) and reloads the window. Session storage keeps the choice for that window only. Rejoin after a server restart. Keep the source and slot together when routing polls and commands.
 For a destination switch, use **Take over here** within the same slot. Verify
 both playing and paused transfers with two controllers through the same server,
 then restart it and confirm that old scoped commands fail and the persisted

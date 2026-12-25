@@ -1311,7 +1311,7 @@ async function command(action,params={}) {
   const stamp=requestTime();
   let result;
   try{
-    if(action==='pause'&&state.playing){
+    if((action==='pause'||action==='leave')&&state.playing){
       const ms=sampleMs();
       if(ms!==null&&ms>checkpoint())params={...params,...cursorFields(),position_ms:ms};
     }
@@ -1604,22 +1604,35 @@ $('device').onclick=()=>{
       const slot=Number(selection.value);
       if(!Number.isInteger(slot)||slot<0||slot>8)return;
       if(slot===roomSlot&&!generationChanged&&online)return;
+      const panel=$('panel');
+      const current=()=>panel.open&&selection.isConnected&&selection.value===String(slot);
       join.disabled=selection.disabled=true;
+      const pending=new AbortController();
+      const cancel=()=>pending.abort();
+      panel.addEventListener('close',cancel,{once:true});
+      const deadline=setTimeout(cancel,8000);
       try{
         // Negotiate by reading only. An older server can ignore the slot
         // on state requests, but must never receive a normal control rev.
         if(slot){
-          const res=await fetch('/api',{method:'POST',body:JSON.stringify({op:'state',session:slot})});
+          const res=await fetch('/api',{method:'POST',signal:pending.signal,body:JSON.stringify({op:'state',session:slot})});
           const data=await res.json();
           if(!data.ok||!sessionReply(data.result,slot))throw Error();
         }
-        if(!generationChanged&&ownsTurn()&&!(await command('pause')))throw Error();
+        if(!current()||pending.signal.aborted)throw Error();
+        // A reload gets a new controller identity. Release even a paused
+        // lease so a quick return cannot send Play to the departed window.
+        if(!generationChanged&&state.owner===id&&!(await command('leave',cursorFields())))throw Error();
+        if(!current()||pending.signal.aborted)throw Error();
         if(slot)sessionStorage.setItem(roomKey,String(slot));
         else sessionStorage.removeItem(roomKey);
         location.reload();
       }catch{
         message.textContent='Could not join. Check the server version and connection, then try again.';
         join.disabled=selection.disabled=false;
+      }finally{
+        clearTimeout(deadline);
+        panel.removeEventListener('close',cancel);
       }
     });
     body.append(label,join,message);

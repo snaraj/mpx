@@ -281,6 +281,14 @@ def admission(items, request, expected_image=None):
         if kind == 'Deployment' and expected_image is not None:
             require(deployment_image(old) in (expected_image, deployment_image(item)),
                     'Deployment image differs from the guarded channel')
+            # Bind both server dry-run and apply to the very read that passed
+            # the image guard. A concurrent write must conflict, even on a
+            # retry already at the desired digest. Never mutate the chart.
+            version = old['metadata'].get('resourceVersion')
+            require(isinstance(version, str) and version.strip('0') and version.isprintable()
+                    and not any(c.isspace() for c in version), 'Invalid deployment resourceVersion')
+            item = deepcopy(item)
+            item['metadata']['resourceVersion'] = version
         if old:
             owner(old)
             if kind == 'NetworkPolicy':

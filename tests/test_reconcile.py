@@ -153,10 +153,12 @@ operator() {
                     self.assertRaises((ValueError,subprocess.SubprocessError)):
                 r.image_cached('fixture',ref)
 
-    def rollout(self, flags, replies, *, current=None, expected=None, drift=None, reject=False):
+    def rollout(self, flags, replies, *, current=None, expected=None, drift=None, reject=False,
+                version='101', race=None):
         # Run the real parser, admission, image decisions and rollout sequencing
         # against an in-memory deployment and a scripted private transport.
         self.events = []
+        self.versions = []
         env = dict(MPX_TRANSPORT='/fixture', MPX_HEAD='revision', MPX_SIGNERS='/policy')
         if expected is not None:
             env['MPX_EXPECTED_IMAGE'] = expected
@@ -165,6 +167,8 @@ operator() {
         if current is not None:
             live['deployment'] = deepcopy(self.deploy)
             live['deployment']['spec']['template']['spec']['containers'][0]['image'] = current
+            if version is not None:
+                live['deployment']['metadata']['resourceVersion'] = version
         replies = iter(replies)
 
         def record(event):
@@ -184,6 +188,8 @@ operator() {
                 return reply
             if cmd.startswith('/bin/sh -s'):
                 record('import')
+                if 'deployment' in live:
+                    live['deployment']['metadata']['resourceVersion'] = '102'
                 if drift:
                     live['deployment']['spec']['template']['spec']['containers'][0]['image'] = drift
                 return b''
@@ -194,7 +200,19 @@ operator() {
             if data:
                 obj = json.loads(data)
                 kind = obj['kind'].lower()
-                if '--dry-run=server' in cmd:
+                dry = '--dry-run=server' in cmd
+                if kind == 'deployment' and expected is not None:
+                    supplied = obj['metadata'].get('resourceVersion')
+                    self.versions.append(supplied)
+                    if race == ('dry' if dry else 'apply'):
+                        live[kind]['metadata']['resourceVersion'] = '999'
+                    if supplied is not None and supplied != live[kind]['metadata']['resourceVersion']:
+                        raise subprocess.CalledProcessError(1,'conflict')
+                    if not dry:
+                        obj['metadata']['resourceVersion'] = '103'
+                else:
+                    self.assertNotIn('resourceVersion',obj['metadata'])
+                if dry:
                     record('dry '+kind)
                     if reject and kind == 'deployment':
                         raise ValueError('Admission denied')
@@ -228,6 +246,8 @@ operator() {
                          current=previous,expected=previous)
         self.assertEqual(self.events, admission+['lookup','archive','import','inspect']+admission+rollout+
                          admission+['lookup','inspect']+rollout)
+        self.assertEqual(self.versions,['101','102','102','103','103'])
+        self.assertNotIn('resourceVersion',self.deploy['metadata'])
         self.rollout(['--apply','--promote'],[self.cri])
         self.assertEqual(self.events, admission+['archive','import','inspect']+admission+rollout)
         self.rollout(['--apply'],[])
@@ -266,6 +286,28 @@ operator() {
                 self.rollout(['--apply',mode],replies,current=previous,expected=previous,drift=other)
             self.assertEqual(self.events.count('preflight'),2)
             self.assertNotIn('networkpolicy',self.events)
+
+    def test_guard_requires_a_live_resource_version(self):
+        ref = self.pin['image']
+        for version in (None,'','0',' ','1\n',False,101):
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError,'resourceVersion'):
+                self.rollout(['--apply','--ensure-image'],[],current=ref,expected=ref,version=version)
+            self.assertNotIn('lookup',self.events)
+            self.assertNotIn('networkpolicy',self.events)
+
+    def test_guard_conflicts_during_admission_or_apply_without_unconditional_retry(self):
+        previous = 'localhost/mpx@sha256:'+'a'*64
+        chart = deepcopy(self.deploy)
+        for current in (previous,self.pin['image']):
+            for phase in ('dry','apply'):
+                with self.subTest(phase=phase,current=current), self.assertRaises(subprocess.CalledProcessError):
+                    self.rollout(['--apply','--ensure-image'],[self.hit,self.cri],current=current,
+                                 expected=previous,race=phase)
+                self.assertEqual(self.versions,['101'] if phase == 'dry' else ['101','101'])
+                self.assertNotIn('deployment',self.events)
+                self.assertNotIn('rollout',self.events)
+                self.assertNotIn('import',self.events)
+                self.assertEqual(self.deploy,chart)
 
     def test_guard_requires_the_named_workload_and_one_mpx_container(self):
         self.assertEqual(r.deployment_image(self.deploy),self.pin['image'])

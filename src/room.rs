@@ -436,7 +436,12 @@ impl Room {
     ) -> Result<()> {
         let field = |key| req.get(key).ok_or("invalid");
         let action = field("action")?.as_str().ok_or("invalid")?;
-        if action == "take"
+        // Both transaction paths checked the revision under the room lock.
+        // A remote pause is allowed, but only the owner may give up its lease.
+        if action == "leave" && self.owner.as_deref() != Some(client) {
+            return Err("changed");
+        }
+        if matches!(action, "take" | "leave")
             && (req.get("track").is_some() || req.get("occurrence").is_some())
             && (self.track.as_deref() != Some(id(field("track")?)?)
                 || integer(field("occurrence")?) != Some(self.occurrence))
@@ -444,11 +449,9 @@ impl Room {
             return Err("changed");
         }
         // Explicit seeks are transport commands from either controller.
-        // Progress and a pause checkpoint may only come from the live owner.
-        // Pausing still wins if a progress sample just landed at this rev.
-        if matches!(action, "position" | "seek")
-            || (action == "pause" && req.get("position_ms").is_some())
-        {
+        // A final checkpoint cannot roll back progress reported at this rev.
+        let stopping = matches!(action, "pause" | "leave");
+        if matches!(action, "position" | "seek") || (stopping && req.get("position_ms").is_some()) {
             let track = id(field("track")?)?;
             if self.track.as_deref() != Some(track)
                 || integer(field("occurrence")?) != Some(self.occurrence)
@@ -469,10 +472,10 @@ impl Room {
                     return Err("changed");
                 }
             }
-            if action != "pause" && !available(track) {
+            if !stopping && !available(track) {
                 return Err("missing");
             }
-            if action != "pause" || ms > cursor.ms {
+            if !stopping || ms > cursor.ms {
                 cursor.seq = cursor
                     .seq
                     .checked_add(1)
@@ -562,6 +565,11 @@ impl Room {
             "clear" => self.queue.clear(),
             "seek" => {}
             "take" if self.track.is_some() => self.owner = Some(client.to_owned()),
+            "leave" => {
+                self.playing = false;
+                self.owner = None;
+                self.heartbeat = None;
+            }
             "play" | "pause" if self.track.is_some() => self.playing = action == "play",
             _ => return Err("invalid"),
         }
@@ -885,6 +893,108 @@ mod tests {
 
     fn poll(slot: u64) -> Value {
         scoped(slot, None, object([("op", "state".into())]))
+    }
+
+    fn at_revision(state: &Value, mut req: Value) -> Value {
+        if let Some(slot) = state.get("session") {
+            return scoped(slot.as_u64().unwrap(), Some(state), req);
+        }
+        if let Value::Object(fields) = &mut req {
+            fields.insert("rev".into(), state.get("rev").unwrap().clone());
+        }
+        req
+    }
+
+    #[test]
+    fn leave_and_return_immediately_to_either_room() {
+        let dir = Fixture::new();
+        // Same clock throughout. No expiry or takeover can mask a stale owner.
+        let run = |state: &Value, req| dir.run(10., at_revision(state, req)).unwrap();
+        let start = |state: &Value, client| {
+            run(
+                state,
+                command(0, client, "sequence", [("tracks", queue(&["a", "b", "b"]))]),
+            )
+        };
+        let a = start(&dir.state(10., "first"), "first");
+        let checkpoint = command(
+            0,
+            "first",
+            "leave",
+            [
+                ("track", "a".into()),
+                ("occurrence", 1u64.into()),
+                ("position_ms", 4200u64.into()),
+            ],
+        );
+        let left = run(&a, checkpoint);
+        assert_eq!(left.get("owner"), Some(&Value::Null));
+        assert_eq!(left.get("playing"), Some(&false.into()));
+        assert_eq!(left.get("rev"), Some(&2u64.into()));
+        let disk = json::parse(&fs::read_to_string(dir.0.join("room.json")).unwrap()).unwrap();
+        assert_eq!(disk, left);
+        let b = start(&dir.run(10., poll(1)).unwrap(), "second");
+        let paused = run(&b, command(0, "second", "pause", []));
+        let departed = run(&paused, command(0, "second", "leave", []));
+        assert_eq!(departed.get("owner"), Some(&Value::Null));
+        let back = run(&dir.state(10., "first"), command(0, "third", "play", []));
+        assert_eq!(back.get("owner"), Some(&"third".into()));
+        assert_eq!(back.get("playing"), Some(&true.into()));
+        assert_eq!(back.get("position_ms"), Some(&4200u64.into()));
+        assert_eq!(back.get("queue"), Some(&queue(&["b", "b"])));
+        assert_eq!(back.get("occurrence"), a.get("occurrence"));
+        assert_eq!(dir.run(10., poll(1)).unwrap(), departed);
+        run(&back, command(0, "third", "leave", []));
+        let resumed = run(&departed, command(0, "fourth", "play", []));
+        assert_eq!(resumed.get("owner"), Some(&"fourth".into()));
+        assert_eq!(resumed.get("playing"), Some(&true.into()));
+        assert_eq!(resumed.get("queue"), b.get("queue"));
+    }
+
+    #[test]
+    fn leave_rejects_foreign_stale_and_wrong_occurrence() {
+        let dir = Fixture::new();
+        for probe in [object([("op", "state".into())]), poll(2)] {
+            let initial = dir.run(1., probe.clone()).unwrap();
+            let run = |state: &Value, req| dir.run(2., at_revision(state, req));
+            let live = run(
+                &initial,
+                command(0, "owner", "select", [("track", "a".into())]),
+            )
+            .unwrap();
+            let seek = command(
+                0,
+                "owner",
+                "seek",
+                [
+                    ("track", "a".into()),
+                    ("occurrence", 1u64.into()),
+                    ("position_ms", 900u64.into()),
+                ],
+            );
+            let current = run(&live, seek).unwrap();
+            let leave = |client, occurrence: u64| {
+                command(
+                    0,
+                    client,
+                    "leave",
+                    [
+                        ("track", "a".into()),
+                        ("occurrence", occurrence.into()),
+                        ("position_ms", 800u64.into()),
+                    ],
+                )
+            };
+            assert_eq!(run(&live, leave("owner", 1)), Err("changed"));
+            assert_eq!(run(&current, leave("foreign", 1)), Err("changed"));
+            assert_eq!(run(&current, leave("owner", 2)), Err("changed"));
+            assert_eq!(dir.run(2., probe).unwrap(), current);
+            let left = run(&current, leave("owner", 1)).unwrap();
+            assert_eq!(left.get("position_ms"), current.get("position_ms"));
+            assert_eq!(left.get("position_seq"), current.get("position_seq"));
+            assert_eq!(left.get("owner"), Some(&Value::Null));
+            assert_eq!(run(&left, command(0, "owner", "leave", [])), Err("changed"));
+        }
     }
 
     #[test]

@@ -200,6 +200,30 @@ class DistributionTests(unittest.TestCase):
         with patch.dict(pkg["check_guide"].__globals__, GUIDE_LIMIT=100), self.assertRaises(ValueError):
             pkg["check_guide"](guide())
 
+    def test_full_release_requires_exact_pin_child_in_trusted_checkout(self):
+        parents = f"{HEAD} {BASE}\n".encode()
+        path = b"deploy/library.json\0"
+        pin = b"reviewed pin\n"
+        with patch.object(subprocess, "check_output", side_effect=[parents, path, pin]) as read:
+            pkg["check_pin_revision"](HEAD, BASE, pin)
+        for call in read.call_args_list:
+            self.assertEqual(call.args[0][:2], ["git", "--no-replace-objects"])
+            self.assertEqual(call.kwargs["cwd"], pkg["ROOT"])
+        self.assertEqual(read.call_args_list[0].args[0][-2:], [HEAD, "--"])
+        self.assertEqual(read.call_args_list[1].args[0][-3:], [BASE, HEAD, "--"])
+        self.assertEqual(read.call_args_list[2].args[0][-1], HEAD + ":deploy/library.json")
+        for case, replies in [
+            ("stale source", [f"{HEAD} {MERGE}".encode()]),
+            ("merge", [f"{HEAD} {MERGE} {BASE}".encode()]),
+            ("no pin change", [parents, b""]),
+            ("additional change", [parents, path + b"src/main.rs\0"]),
+            ("wrong file", [parents, b"src/main.rs\0"]),
+            ("substituted pin", [parents, path, b"other pin\n"]),
+        ]:
+            with self.subTest(case=case), patch.object(subprocess, "check_output", side_effect=replies), \
+                    self.assertRaises(ValueError):
+                pkg["check_pin_revision"](HEAD, BASE, pin)
+
     def test_optional_pair_checked_against_pin_and_inferred_on_verify(self):
         meta, charts = pkg["assets"](pkg["ROOT"], HEAD, "5")
         meta["platform"] = "arm64"
@@ -216,7 +240,14 @@ class DistributionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "deployment pin"):
             pkg["check_extras"](self.work, extras, meta, stage)
         (extras / image).write_bytes(b"reviewed image")
-        pkg["check_extras"](self.work, extras, meta, stage)
+        check_pin = Mock(side_effect=ValueError("stale source"))
+        with patch.dict(pkg["check_extras"].__globals__, check_pin_revision=check_pin):
+            with self.assertRaisesRegex(ValueError, "stale source"):
+                pkg["check_extras"](self.work, extras, meta, stage)
+            self.assertEqual(list(stage.iterdir()), [])
+            check_pin.side_effect = None
+            pkg["check_extras"](self.work, extras, meta, stage)
+        check_pin.assert_called_with(HEAD, BASE, json.dumps(pin).encode())
         (stage / "release.json").write_bytes(pkg["manifest"](meta))
         (stage / pkg["portable_name"](meta)).write_bytes(b"portable")
         for name in charts:
@@ -230,8 +261,13 @@ class DistributionTests(unittest.TestCase):
         (stage / "SHA256SUMS").write_bytes(sums)
         digest = pkg["sha"](sums)
         with patch.dict(pkg["verify"].__globals__, verify_app=Mock(), check_chart=Mock(),
-                        html=Mock(return_value=b"portable")):
+                        html=Mock(return_value=b"portable"), check_pin_revision=check_pin):
+            check_pin.side_effect = ValueError("stale source")
+            with self.assertRaisesRegex(ValueError, "stale source"):
+                pkg["verify"](self.work, stage, meta, charts, digest)
+            check_pin.side_effect = None
             source = pkg["verify"](self.work, stage, meta, charts, digest)
+            check_pin.assert_called_with(HEAD, BASE, json.dumps(pin).encode())
         self.assertEqual(source, BASE)
         notes = pkg["release_notes"](meta, charts, digest, MERGE, source)
         for term in (image, book, BASE, "CLI", "all eight files", "seven checks"):

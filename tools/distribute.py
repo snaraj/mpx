@@ -217,6 +217,24 @@ def check_guide(raw):
                 parser.close()
 
 
+def check_pin_revision(revision, source, pin_bytes):
+    # Both the build archive and updates.py's temporary candidate are outside
+    # the Git tree. Resolve the actual commit and its pin in the trusted checkout.
+    def read_git(*args):
+        return subprocess.check_output(["git", "--no-replace-objects", *args], cwd=ROOT)
+
+    require(all(isinstance(value, str) and re.fullmatch("[0-9a-f]{40}", value)
+                for value in (revision, source)), "Expected full pin and source revisions")
+    parents = read_git("rev-list", "--parents", "-1", revision, "--").split()
+    require(parents == [revision.encode(), source.encode()],
+            "Full release must be the immediate single-parent child of the image source")
+    changed = read_git("diff-tree", "-r", "--no-commit-id", "--no-renames", "--no-ext-diff",
+                       "--ignore-submodules=none", "--name-only", "-z", source, revision, "--")
+    require(changed == b"deploy/library.json\0", "Full release must change only deploy/library.json")
+    require(read_git("cat-file", "blob", revision + ":deploy/library.json") == pin_bytes,
+            "Deployment pin differs from the release commit")
+
+
 def check_extras(root, folder, meta, stage=None):
     image, guide = extra_names(meta)
     if stage is not None:
@@ -225,11 +243,12 @@ def check_extras(root, folder, meta, stage=None):
     # Read only regular, single-link files. The trusted source snapshot supplies
     # the pin and verifier. Never load code or extract the staged archives.
     read = runpy.run_path(str(ROOT / "packaging/verify.py"))["read_archive"]
-    pin = json.loads((root / "deploy/library.json").read_bytes())
+    pin_bytes = (root / "deploy/library.json").read_bytes()
+    pin = json.loads(pin_bytes)
     raw = read(folder / image, IMAGE_LIMIT)
-    require(isinstance(pin, dict) and isinstance(pin.get("source"), str)
-            and re.fullmatch("[0-9a-f]{40}", pin["source"]) and sha(raw) == pin.get("archive"),
+    require(isinstance(pin, dict) and sha(raw) == pin.get("archive"),
             "Linux archive differs from the source revision's deployment pin")
+    check_pin_revision(meta["commit"], pin.get("source"), pin_bytes)
     if stage is not None:
         (stage / image).write_bytes(raw)
     raw = read(folder / guide, GUIDE_LIMIT)

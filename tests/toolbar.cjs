@@ -49,6 +49,51 @@ async function run(engine){
       const reply=await bridge.call(session?{op:'state',session}:{op:'state'});
       assert.equal(reply.result.queue.length,session===2?1:0);
     }
+    // Hold a read-only negotiation across dialog dismissal. A late reply
+    // cannot claim a new slot or reload the page.
+    const call=bridge.call.bind(bridge);
+    let release,entered;
+    const probe=new Promise(r=>entered=r),gate=new Promise(r=>release=r);
+    bridge.call=async req=>{
+      if(req.op==='state'&&req.session===3){entered();await gate;}
+      return call(req);
+    };
+    await p.click('#device');
+    await p.selectOption('#listeningSession','3');
+    await p.getByRole('button',{name:'Join session'}).click();
+    await probe;
+    await p.click('#panel form button');
+    release();
+    bridge.call=call;
+    const session=()=>p.evaluate(()=>sessionStorage.getItem('mpx.playback.session.v1'));
+    const switchTo=async slot=>{
+      await p.click('#device');
+      await p.selectOption('#listeningSession',String(slot));
+      await Promise.all([p.waitForEvent('domcontentloaded'),p.getByRole('button',{name:'Join session'}).click()]);
+      await p.waitForSelector('.tile');
+      await p.waitForSelector('#connection.online');
+      assert.equal(await session(),slot?String(slot):null);
+    };
+    const room=async()=> (await call({op:'state',session:2})).result;
+    if(engine===chromium){
+      const start=async()=>{
+        const changed=p.waitForResponse(r=>r.url()===origin+'/api'&&
+          r.request().postDataJSON().op==='control'&&['select','play'].includes(r.request().postDataJSON().action));
+        await p.click('#play');
+        const result=(await (await changed).json()).result;
+        assert(result.playing&&result.owner);
+        return result.owner;
+      };
+      const previous=await start();
+      assert.equal(await session(),'2');
+      await switchTo(0);
+      const departed=await room();
+      assert(!departed.owner&&!departed.playing);
+      await switchTo(2);
+      assert.notEqual(await start(),previous);
+      assert(!await p.locator('#device.remote').count());
+    }
+    assert.equal(await session(),'2');
     assert.deepEqual(errors,[]);
     console.log(engine.name()+' single-row collection controls and narrow-screen sort passed');
   }finally{bridge.close();await browser.close();}

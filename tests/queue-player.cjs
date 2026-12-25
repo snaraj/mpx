@@ -490,6 +490,7 @@ async function run(){
   const browser=await chromium.launch({headless:true,chromiumSandbox:true,env:childEnv(),
     args:['--mute-audio','--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND']});
   try{
+    console.log('Starting indexed queue playback with offline graph');
     await queuePlayback(browser,fixture);
     await mediaControls(browser,fixture);
     await editedJoin(browser,fixture);
