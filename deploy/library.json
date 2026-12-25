@@ -1,6 +1,6 @@
 {
-  "source": "2ed3dabc69daff4c5f77a48ec83a53d8cea13d38",
-  "image": "localhost/mpx@sha256:aac764ab2cef29278aa678e2f4fbbefe5c9acb673a99d277b78035359d543f4d",
-  "archive": "ff5b90795592f4589207693f73c339cd68dbcfbf18f4c947098e0483f6e4df8e",
-  "manifest": "a3c18501057cef1bbdba8cba8ddea13d0286ba090b0e7f1d07998667ec08c835"
+  "source": "4d4289d5b70ae32e11731c680fe0819baf758a56",
+  "image": "localhost/mpx@sha256:b95d06494b53ab97fd42eaa324ac970628fad89f6162e2ba80292176b8360a90",
+  "archive": "002c536f8ad46eff70469ce2e24cf26560bf72d1e4361692a08894f9f298e6a6",
+  "manifest": "80fb9c314123d39b80d45f1c9babc3828f754eef0341840522a046bab7ac8050"
 }
