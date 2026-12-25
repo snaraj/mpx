@@ -852,8 +852,31 @@ impl Index {
         })
     }
 
+    fn track_lyrics(&self, r: &Row, entry: &V, prefer_timed: bool) -> Result<V> {
+        extra::lyrics(entry.get("tags").ok_or(IO)?, prefer_timed, || {
+            let media = self.media()?;
+            media.snapshot(r.rel.as_ref(), &r.sig, |_| {
+                for ext in ["lrc", "LRC"] {
+                    let p = r.rel.with_extension(ext);
+                    let f = match media.access(&p) {
+                        Ok(f) => f,
+                        Err("missing") => continue,
+                        Err(e) => return Err(e),
+                    };
+                    let bytes = media.snapshot(&p, &stamp(&f)?, |f| small(f, 256 * 1024))?;
+                    if !bytes.is_empty() {
+                        return Ok(Some(bytes));
+                    }
+                }
+                Ok(None)
+            })
+        })
+    }
     fn detail(&self, row: &Row, pos: usize, edits: &Overlay) -> Result<V> {
-        let V::Object(mut entry) = self.raw(row)? else {
+        self.render_detail(row, pos, edits, self.raw(row)?)
+    }
+    fn render_detail(&self, row: &Row, pos: usize, edits: &Overlay, entry: V) -> Result<V> {
+        let V::Object(mut entry) = entry else {
             return Err(IO);
         };
         let mut data = entry.remove("data").ok_or(IO)?;
@@ -1668,6 +1691,33 @@ impl Engine {
     pub fn source(&self) -> Result<PathBuf> {
         Ok(self.index()?.media()?.path)
     }
+    // Pin both Arcs for the complete pass. Independent per-track requests
+    // could otherwise mix revisions if edits appear and disappear mid-scan.
+    pub(crate) fn visit_coverage(
+        &self,
+        mut visit: impl FnMut(&V, &V) -> Result<()>,
+    ) -> Result<usize> {
+        let index = self.index()?;
+        let edits = index.overlay(&self.dir)?;
+        index.media()?;
+        let mut paths = HashSet::new();
+        for (pos, row) in index.rows.iter().enumerate() {
+            if !paths.insert(row.rel.as_ref()) {
+                return Err(BAD);
+            }
+            let entry = index.raw(row)?;
+            // A replacement must never hide a damaged source tag list.
+            extra::validate_coverage_tags(entry.get("tags").ok_or(IO)?)?;
+            let lyrics = index.track_lyrics(row, &entry, true)?;
+            let detail = index.render_detail(row, pos, &edits, entry)?;
+            visit(&detail, &lyrics)?;
+        }
+        index.media()?;
+        if stamp(&index.file)? != index.stamp || !Arc::ptr_eq(&index, &self.index()?) {
+            return Err(CHANGED);
+        }
+        Ok(index.rows.len())
+    }
     fn checksum(&self, idx: &Index, row: &Row, prepare: bool) -> Result<String> {
         let value = idx.raw(row)?.get("data").ok_or(IO)?.clone();
         let hash = string(&value, "sha256")?;
@@ -1832,25 +1882,7 @@ impl Engine {
                     }
                 }
                 let prefer_timed = req.get("prefer_timed").and_then(V::as_bool) == Some(true);
-                extra::lyrics(entry.get("tags").ok_or(IO)?, prefer_timed, || {
-                    let media = index.media()?;
-                    media.snapshot(r.rel.as_ref(), &r.sig, |_| {
-                        for ext in ["lrc", "LRC"] {
-                            let p = r.rel.with_extension(ext);
-                            let f = match media.access(&p) {
-                                Ok(f) => f,
-                                Err("missing") => continue,
-                                Err(e) => return Err(e),
-                            };
-                            let bytes =
-                                media.snapshot(&p, &stamp(&f)?, |f| small(f, 256 * 1024))?;
-                            if !bytes.is_empty() {
-                                return Ok(Some(bytes));
-                            }
-                        }
-                        Ok(None)
-                    })
-                })
+                index.track_lyrics(r, &entry, prefer_timed)
             }
             "cover" => {
                 let id = string(req, "hash")?;

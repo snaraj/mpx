@@ -514,6 +514,22 @@ struct Coverage {
     key_bytes: usize,
 }
 
+pub(crate) fn validate_coverage_tags(tags: &Value) -> Result<()> {
+    match tags {
+        Value::Null => {}
+        Value::Object(map) => {
+            for values in map.values() {
+                let values = values.as_array().ok_or(storage::IO)?;
+                if values.iter().any(|v| v.as_str().is_none()) {
+                    return Err(storage::IO);
+                }
+            }
+        }
+        _ => return Err(storage::IO),
+    }
+    Ok(())
+}
+
 impl Coverage {
     fn mark(
         map: &mut HashMap<String, bool>,
@@ -536,18 +552,7 @@ impl Coverage {
 
     fn add(&mut self, detail: &Value, lyrics: &Value) -> Result<()> {
         let tags = detail.get("tags").ok_or(storage::IO)?;
-        match tags {
-            Value::Null => {}
-            Value::Object(map) => {
-                for values in map.values() {
-                    let values = values.as_array().ok_or(storage::IO)?;
-                    if values.iter().any(|v| v.as_str().is_none()) {
-                        return Err(storage::IO);
-                    }
-                }
-            }
-            _ => return Err(storage::IO),
-        }
+        validate_coverage_tags(tags)?;
         // Summary labels may come from a file name, parent folder or another tag.
         let missing = |key| {
             !tags
@@ -637,81 +642,12 @@ pub fn coverage(path: &Path) -> Result<Value> {
     let dir = path.canonicalize().map_err(|_| storage::IO)?;
     let stamp = coverage_stamp(&dir)?;
     let engine = Engine::open(&dir)?;
-    engine.source()?;
-    let expected = engine.count();
-    if expected == 0 {
-        // Empty search replies cannot signal a failed overlay read.
-        crate::organize::Overlay::load(&std::sync::Mutex::default(), &dir, |_| None)?;
-    }
-    let totals = read_coverage(expected, |req| engine.request(req))?;
-    engine.source()?;
-    if engine.count() != expected || coverage_stamp(&dir)? != stamp {
+    let mut totals = Coverage::default();
+    let expected = engine.visit_coverage(|detail, lyrics| totals.add(detail, lyrics))?;
+    if totals.tracks != expected || coverage_stamp(&dir)? != stamp {
         return Err(storage::CHANGED);
     }
     Ok(totals.counts())
-}
-
-fn read_coverage(
-    expected: usize,
-    mut request: impl FnMut(&Value) -> Result<Value>,
-) -> Result<Coverage> {
-    let mut totals = Coverage::default();
-    let mut generation = None;
-    let mut after = 0u64;
-    loop {
-        let page = request(&object([
-            ("op", "search".into()),
-            ("after", after.into()),
-            ("limit", 32usize.into()),
-        ]))?;
-        let rows = page
-            .get("items")
-            .and_then(Value::as_array)
-            .ok_or(storage::IO)?;
-        for row in rows {
-            let seq = row.get("seq").and_then(Value::as_u64).ok_or(storage::IO)?;
-            let revision = (
-                string(row, "catalog_generation")?,
-                page.get("display_generation"),
-            );
-            let pinned =
-                generation.get_or_insert_with(|| (revision.0.to_owned(), revision.1.cloned()));
-            if seq <= after
-                || totals.tracks >= expected
-                || row.get("source_tags_only").is_some()
-                || pinned.0 != revision.0
-                || pinned.1.as_ref() != revision.1
-            {
-                return Err(storage::CHANGED);
-            }
-            let id = string(row, "id")?;
-            let detail = request(&object([("op", "detail".into()), ("track", id.into())]))?;
-            if detail.get("source_tags_only").is_some()
-                || ["id", "seq", "version", "release", "album_artist", "cover"]
-                    .iter()
-                    .any(|k| row.get(k) != detail.get(k))
-            {
-                return Err(storage::CHANGED);
-            }
-            let lyrics = request(&object([
-                ("op", "lyrics".into()),
-                ("track", id.into()),
-                ("version", string(row, "version")?.into()),
-                ("prefer_timed", true.into()),
-            ]))?;
-            totals.add(&detail, &lyrics)?;
-            after = seq;
-        }
-        match page.get("next") {
-            Some(Value::Null) => break,
-            Some(v) if !rows.is_empty() && v.as_u64() == Some(after) => {}
-            _ => return Err(storage::CHANGED),
-        }
-    }
-    if totals.tracks != expected {
-        return Err(storage::CHANGED);
-    }
-    Ok(totals)
 }
 
 #[cfg(test)]
@@ -788,29 +724,62 @@ mod tests {
         assert_eq!(coverage(&dir), Ok(expected));
         assert_eq!(coverage_stamp(&dir).unwrap(), before);
         assert!(fs::read_dir(dir.join("verified")).unwrap().next().is_none());
-        // Simulate a short last page and a revision switch without a racy writer.
-        let engine = Engine::open(&dir).unwrap();
-        for truncate in [true, false] {
-            let result = read_coverage(engine.count(), |req| {
-                let mut page = engine.request(req)?;
-                if string(req, "op")? == "search"
-                    && req.get("after").and_then(Value::as_u64) != Some(0)
-                {
-                    let Value::Object(ref mut fields) = page else {
-                        unreachable!()
-                    };
-                    if truncate {
-                        fields.insert("items".into(), Value::Array(Vec::new()));
-                    } else {
-                        fields.insert("display_generation".into(), "changed".into());
-                    }
-                }
-                Ok(page)
-            });
-            assert!(matches!(result, Err(storage::CHANGED)));
-        }
         fs::remove_file(media.join("inferred.flac")).unwrap();
         assert!(coverage(&dir).is_err());
+    }
+
+    #[test]
+    fn coverage_pins_one_overlay_across_an_intervening_edit_and_removal() {
+        let library = Library::new();
+        let dir = library.0.join("index");
+        let media = library.0.join("source");
+        for i in 0..3 {
+            std::fs::write(
+                media.join(format!("{i}.flac")),
+                crate::catalog_tests::flac(&["ARTIST=Group"], false),
+            )
+            .unwrap();
+        }
+        crate::catalog::scan(&dir, &media, true).unwrap();
+        let reader = Engine::open(&dir).unwrap();
+        let writer = Engine::open(&dir).unwrap();
+        let preview = writer
+            .request(&object([
+                ("op", "organize".into()),
+                ("field", "title".into()),
+            ]))
+            .unwrap();
+        let mut totals = Coverage::default();
+        let before = coverage_stamp(&dir).unwrap();
+        let count = reader
+            .visit_coverage(|detail, lyrics| {
+                totals.add(detail, lyrics)?;
+                if totals.tracks == 1 {
+                    let edit = object([
+                        ("field", "title".into()),
+                        ("mode", "set".into()),
+                        ("values", list(&["Replacement"])),
+                        ("revision", preview.get("revision").unwrap().clone()),
+                        ("total", 3usize.into()),
+                    ]);
+                    writer.request(&object([
+                        ("op", "organize".into()),
+                        ("field", "title".into()),
+                        ("edit", edit),
+                    ]))?;
+                    assert_eq!(
+                        coverage(&dir)?.get("missing_title_tag"),
+                        Some(&0usize.into())
+                    );
+                } else if totals.tracks == 2 {
+                    std::fs::remove_file(dir.join("organize.mpx")).unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(totals.missing_title, 3);
+        assert_eq!(before, coverage_stamp(&dir).unwrap());
     }
 
     #[test]

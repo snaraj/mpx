@@ -1867,3 +1867,57 @@ fn timestamp_only_tags_do_not_mask_timed_sidecars() {
     assert_eq!(text(&result, "source"), "sidecar");
     assert_eq!(text(&result, "text"), "[00:03][00:04]marker");
 }
+
+#[test]
+fn coverage_rejects_duplicate_paths_and_malformed_tags_despite_valid_checksums() {
+    let f = Fixture::new();
+    for name in ["one.flac", "two.flac"] {
+        f.put(name, &flac(&["TITLE=Original", "LYRICS=Plain"], false));
+    }
+    let db = f.index(false, 2);
+    let view = object([("op", "organize".into()), ("field", "title".into())]);
+    let preview = db.request(&view).unwrap();
+    let edit = object([
+        ("field", "title".into()),
+        ("mode", "set".into()),
+        ("values", V::Array(vec!["Replacement".into()])),
+        ("revision", preview.get("revision").unwrap().clone()),
+        ("total", 2usize.into()),
+    ]);
+    db.request(&object([
+        ("op", "organize".into()),
+        ("field", "title".into()),
+        ("edit", edit),
+    ]))
+    .unwrap();
+    assert!(crate::extra::coverage(&f.state).is_ok());
+    let path = f.state.join("library.mpx");
+    let bytes = fs::read(&path).unwrap();
+    let len = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let first = 8 + 68 + len(8) + 8;
+    let second = first + 68 + len(first);
+    let parse =
+        |at| json::parse(std::str::from_utf8(&bytes[at + 68..at + 68 + len(at)]).unwrap()).unwrap();
+    for duplicate in [true, false] {
+        let V::Object(mut row) = parse(second) else {
+            unreachable!()
+        };
+        if duplicate {
+            row.insert("path".into(), parse(first).get("path").unwrap().clone());
+        } else {
+            let V::Object(tags) = row.get_mut("tags").unwrap() else {
+                unreachable!()
+            };
+            tags.insert("title".into(), V::Bool(true));
+        }
+        let body = V::Object(row).stringify();
+        let mut snapshot = bytes[..second].to_vec();
+        snapshot.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        snapshot.extend_from_slice(sha256(body.as_bytes()).as_bytes());
+        snapshot.extend_from_slice(body.as_bytes());
+        snapshot.extend_from_slice(&bytes[second + 68 + len(second)..]);
+        storage::store(&path, &snapshot).unwrap();
+        assert_eq!(Engine::open(&f.state).unwrap().count(), 2);
+        assert!(crate::extra::coverage(&f.state).is_err());
+    }
+}

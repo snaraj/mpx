@@ -77,7 +77,7 @@ Run `mpx coverage INDEX_DIR` with the existing private index directory and its m
 
 Run after indexing finishes and keep the source stable. Coverage measures the published catalog only. It cannot reconstruct files skipped during indexing or verify the source tree. Sibling lyrics are read live using the player’s size, decoding and fallback rules. There is no collection-wide snapshot of those files.
 
-The command reads 32 summaries at a time and one copy’s detail and lyric result at a time alongside the normal in-memory index. It allows up to 1,048,576 distinct keys each for releases and album artists, with 64 MiB of key text combined. A failed catalog read, incomplete traversal, pending bootstrap, damaged edits, detected catalog or edit change, or exceeded limit returns a nonzero exit with no partial report.
+The command uses one immutable catalog and one edit revision for the entire pass. It tracks paths to reject duplicate source entries, validates raw tags before applying edits and reads one copy’s details and lyrics at a time. It allows up to 1,048,576 distinct keys each for releases and album artists, with 64 MiB of key text combined. A failed catalog read, incomplete traversal, pending bootstrap, damaged edits, detected catalog or edit change, or exceeded limit returns a nonzero exit with no partial report.
 
 ## Limits
 
