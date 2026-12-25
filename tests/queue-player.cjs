@@ -343,12 +343,145 @@ async function unavailableStorage(browser,fixture){
   console.log('Unavailable offline storage cannot stream an old library selection');
 }
 
+// Exercise OS actions without registering any real hardware handlers. The
+// fixture clock moves only when advanced here, and never renders to a device.
+async function mediaControls(browser,fixture){
+  const bridge=fixtureBridge(fixture),{room,rows:[a,b],controls}=bridge;
+  room.queue=[b.id];
+  await withPlayer(browser,bridge,async page=>{
+    await page.evaluate(()=>{
+      const handlers={};
+      window.deviceSession={handlers,metadata:null,playbackState:'none',writes:0,
+        setPositionState(value){this.position=value;},
+        setActionHandler(action,handler){
+          if(action==='stop')throw new TypeError('Unsupported action');
+          this.writes++;
+          if(handler)handlers[action]=handler;
+          else delete handlers[action];
+        }};
+      Object.defineProperty(navigator,'mediaSession',{value:deviceSession,configurable:true});
+      window.MediaMetadata=class {constructor(fields){Object.assign(this,fields);}};
+      window.changeElsewhere=value=>{
+        const key='mpx.controls.v1';
+        localStorage.setItem(key,value);
+        dispatchEvent(new StorageEvent('storage',{key}));
+      };
+    });
+    const empty=async()=>assert.ok(await page.evaluate(()=>{
+      const s=deviceSession;
+      return !s.metadata&&!s.position&&s.playbackState==='none'&&!Object.keys(s.handlers).length;
+    }));
+    const send=(action,details)=>page.evaluate(([name,value])=>{deviceSession.handlers[name](value);},[action,details]);
+    const active=async item=>{
+      await playing(page,item.title);
+      await page.evaluate(()=>graph.advance(.45));
+      await page.waitForFunction(title=>deviceSession.metadata?.title===title&&
+        deviceSession.playbackState==='playing'&&deviceSession.position?.position>0,item.title);
+    };
+    const poll=()=>page.waitForResponse(r=>r.url()===origin+'/api'&&r.request().postDataJSON().op==='state');
+    const commands=()=>controls.filter(r=>r.action!=='position').length;
+    await command(page,'select','#play');
+    await playing(page,a.title);
+    await page.evaluate(()=>graph.advance(.45));
+    await page.waitForFunction(()=>Number(document.getElementById('seek').value)>0);
+    assert.equal(await page.evaluate(()=>deviceSession.writes),0);
+    await empty();
+    await page.click('#settings');
+    await page.locator('#soundTabs').getByRole('button',{name:/^(Devices|Display)$/}).click();
+    assert.equal(await page.isChecked('#soundCar'),false);
+    await page.check('#soundCar');
+    assert.equal(await page.evaluate(()=>localStorage.getItem('mpx.controls.v1')),'1');
+    await page.click('#soundClose');
+    await active(a);
+    assert.deepEqual(await page.evaluate(()=>({...deviceSession.metadata})),
+      {title:a.title,artist:a.artist,album:a.album});
+    const clock=await page.evaluate(()=>deviceSession.position);
+    assert.equal(clock.duration,a.audio.duration);
+    assert.equal(clock.playbackRate,1);
+    assert.ok(clock.position>0&&clock.position<1);
+    await page.evaluate(()=>{
+      window.retired={...deviceSession.handlers};
+      retired.seekto({seekTime:5});
+      changeElsewhere('0');
+      retired.nexttrack();
+    });
+    await empty();
+    await page.evaluate(()=>changeElsewhere('1'));
+    await active(a);
+    await send('play'); // play while playing must not pause
+    await command(page,'pause',()=>send('pause'));
+    await poll();
+    await send('pause'); // pause while paused must not play
+    assert.equal(await page.evaluate(()=>deviceSession.playbackState),'paused');
+    assert.deepEqual(controls.filter(r=>r.action!=='position').map(r=>r.action),['select','pause']);
+    for(const [action,args,seconds] of [['seekto',{seekTime:2},2],['seekforward',{seekOffset:3},5],
+      ['seekbackward',{seekOffset:1},4]]){
+      const result=await command(page,'seek',()=>send(action,args));
+      assert.equal(result.position_ms,seconds*1000);
+      await page.waitForFunction(n=>Math.abs(deviceSession.position.position-n)<.001,seconds);
+    }
+    await command(page,'play',()=>send('play'));
+    await page.waitForFunction(()=>deviceSession.playbackState==='playing');
+    await page.evaluate(()=>{window.oldSong={...deviceSession.handlers};});
+    await command(page,'next',()=>send('nexttrack'));
+    await active(b);
+    const before=commands();
+    await page.evaluate(()=>{oldSong.pause();oldSong.nexttrack();});
+    await poll();
+    assert.equal(commands(),before);
+    await command(page,'select',()=>send('previoustrack'));
+    await active(a);
+    await page.click('#download');
+    await page.click('#saveSong');
+    await page.waitForSelector('#download:enabled[aria-label^="Song saved"]');
+    await page.evaluate(()=>{window.oldOwner={...deviceSession.handlers};});
+    assert.ok((await bridge.call({op:'control',action:'take',client:'peer',rev:room.rev,
+      track:room.track,occurrence:room.occurrence})).ok);
+    await page.waitForSelector('#device.remote');
+    await empty();
+    const taken=commands();
+    await page.evaluate(()=>{oldOwner.play();oldOwner.pause();oldOwner.seekto({seekTime:3});oldOwner.nexttrack();});
+    await page.click('#saved');
+    await page.waitForSelector('#removeOffline');
+    await page.click('#play');
+    await active(a);
+    await send('pause');
+    await send('seekto',{seekTime:3});
+    assert.equal(await page.evaluate(()=>deviceSession.position.position),3);
+    await send('play');
+    await page.waitForFunction(()=>deviceSession.playbackState==='playing');
+    await page.evaluate(()=>{
+      const read=Storage.prototype.getItem;
+      Storage.prototype.getItem=function(key){
+        if(key==='mpx.controls.v1')throw new DOMException('Denied','SecurityError');
+        return read.call(this,key);
+      };
+      try{dispatchEvent(new Event('mpxcontrolschange'));}
+      finally{Storage.prototype.getItem=read;}
+    });
+    await empty();
+    await page.evaluate(()=>changeElsewhere('1'));
+    await page.waitForFunction(()=>deviceSession.playbackState==='playing');
+    await page.evaluate(()=>{
+      const old={...deviceSession.handlers};
+      dispatchEvent(new Event('pagehide'));
+      old.play();
+      old.nexttrack();
+    });
+    await empty();
+    assert.equal(commands(),taken,'device actions reached the other owner');
+    assert.equal(room.owner,'peer');
+  });
+  console.log('Opt-in media controls, position, stale handlers, handoff and offline isolation passed');
+}
+
 async function run(){
   const fixture=fixtures();
   const browser=await chromium.launch({headless:true,chromiumSandbox:true,env:childEnv(),
     args:['--mute-audio','--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND']});
   try{
     await queuePlayback(browser,fixture);
+    await mediaControls(browser,fixture);
     await editedJoin(browser,fixture);
     await explicitCopy(browser,fixture);
     await refreshSavedAlbum(browser,fixture);

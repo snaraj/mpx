@@ -24,7 +24,7 @@
 .snd-legend { justify-content:space-between; font:11px/1.3 var(--mono); padding:0 9px; flex-wrap:wrap; gap:0; color:#dddccf }
 #soundSheet .snd-legend button { font-size:11px; min-height:30px; border:0; padding:0; color:inherit }
 #soundSheet .snd-legend .over,#soundSheet .snd-legend button:hover { color:#ffae78 }
-#soundTabs { gap:clamp(12px,2.4vw,25px); border-bottom:1px solid var(--line); padding-top:9px }
+#soundTabs { flex-wrap:wrap; gap:clamp(10px,1.8vw,20px); border-bottom:1px solid var(--line); padding-top:9px }
 #soundSheet #soundTabs button { padding:10px 0 9px; font-size:14px; background:transparent; border:none; border-bottom:2px solid transparent; color:var(--muted) }
 #soundSheet #soundTabs button[aria-pressed=true] { color:var(--ink); font-weight:650; border-bottom-color:var(--orange) }
 #soundBody { padding-block:16px; min-height:227px }
@@ -80,8 +80,9 @@
   .snd-graph { margin-top:12px }
   .snd-graph canvas { height:98px }
   .snd-legend { padding-top:5px }
-  #soundTabs { display:grid;grid-template-columns:repeat(3,1fr);gap:0 6px;padding-top:4px }
-  #soundSheet #soundTabs button { font-size:13px; padding:6px 0 }
+  #soundTabs { display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0 6px;padding-top:4px }
+  #soundSheet #soundTabs button { font-size:clamp(11px,3.35vw,13px); padding:6px 0 }
+  #soundSheet [hidden] { display:none }
   #soundBody { padding-block:10px }
   .snd-row { gap:5px }
   .snd-slider { grid-template-columns:68px 1fr 60px 19px; gap:6px; font-size:13px }

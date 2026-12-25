@@ -142,7 +142,8 @@ function program(p,rate){
     [compress,p.dynamics,[p.threshold,p.ratio,p.attack/1000,p.release/1000]],
     [delayed,p.chorus?'chorus':null,[...mix(p.chorus),p.speed]],
     [delayed,p.echo?'echo':null,[...mix(p.echo),p.delay/1000]],
-    [protect,p.guard]
+    [protect,p.guard],
+    [trim,p.matchDb||0]
   ];
   return stages.some(([,data])=>data)?stages:null;
 }
@@ -228,6 +229,13 @@ function delayed({ctx,own,gain,control,modulate},head,kind){
   return sum;
 }
 
+// A session-only comparison trim is always attenuation, after dynamics.
+function trim(_,head,db){
+  if(!Number.isFinite(db)||db>0||db< -24)throw Error('Invalid comparison trim.');
+  head.gain.value=amplitude(db);
+  return head;
+}
+
 let curve;
 function protect({ctx,own},head){
   // Unity through +/-0.75, then a continuous knee to a flat +/-0.875.
@@ -308,7 +316,7 @@ function chain(ctx,input,target,specs){
       const [build,data,values]=next[i];
       const structural=parts[i].key!==JSON.stringify(data);
       if(!structural&&!parts[i].changed(values))continue;
-      if(index!==-1||build===protect)return false;
+      if(index!==-1||build===protect||build===trim)return false;
       index=i;
       replace=structural;
     }
@@ -461,4 +469,78 @@ export function rack(ctx,target,p,onFailure=()=>{}){
     }else input.connect(target);
   }catch(error){close();throw error;}
   return {input,update,close};
+}
+
+// Compare the same short input twice, with fresh state in separate offline
+// graphs. No playback destination, catalog identifiers, files or network I/O.
+export async function compareLevels(channels,rate,a,b,valid=()=>true){
+  const frames=Math.round(3*rate);
+  if(!Number.isInteger(rate)||rate<8000||rate>192000||
+     channels.length!==2||channels.some(x=>!(x instanceof Float32Array)||x.length!==frames))
+    throw Error('Unsupported measurement format.');
+  async function render(profile){
+    if(!valid())throw Error('Measurement cancelled.');
+    if(!profile.enabled)return weightedLevel(channels,rate);
+    const ctx=new OfflineAudioContext(2,frames,rate);
+    if(ctx.sampleRate!==rate)throw Error('Unsupported analysis rate.');
+    const input=ctx.createBufferSource(),samples=ctx.createBuffer(2,frames,rate);
+    for(let i=0;i<2;i++)samples.getChannelData(i).set(channels[i]);
+    input.buffer=samples;
+    const graph=rack(ctx,ctx.destination,profile);
+    try{
+      input.connect(graph.input);
+      input.start();
+      const out=await ctx.startRendering();
+      return weightedLevel([out.getChannelData(0),out.getChannelData(1)],rate);
+    }finally{input.disconnect();graph.close();}
+  }
+  const A=await render(a),B=await render(b);
+  if(!valid())throw Error('Measurement cancelled.');
+  if(!Number.isFinite(A)||!Number.isFinite(B)||Math.min(A,B)<-75)
+    throw Error('Choose a louder passage.');
+  if(Math.abs(A-B)>24)throw Error('Levels differ by over 24 dB. Check the preamps.');
+  const lower=Math.min(A,B);
+  return {A:lower-A,B:lower-B,levels:{A,B}};
+}
+
+// Ungated K-weighted energy in dB relative to full scale for one excerpt.
+// ITU-R BS.1770-5, Annex 1, Tables 1–3 and Eq. (2). Start both stages at
+// rest per channel. Silence and unusable inputs have no finite level.
+export function weightedLevel(channels,rate){
+  if(!Array.isArray(channels)||channels.length<1||channels.length>2||
+     !Number.isFinite(rate)||rate<8000||rate>192000)return -Infinity;
+  const frames=channels[0]?.length;
+  for(const plane of channels){
+    if(!(plane instanceof Float32Array)||!frames||plane.length!==frames)return -Infinity;
+  }
+
+  // Invert the 48 kHz coefficients to get the shelf's high and middle
+  // gains and each stage's frequency and Q. Prewarp at the input rate.
+  const high=1.5848647011308554,mid=1.2587209302325613;
+  const k=Math.tan(Math.PI*1681.974450955533/rate),t=k/0.7071752369554196;
+  const norm=1+t+k*k;
+  const b0=(high+mid*t+k*k)/norm,b1=2*(k*k-high)/norm,b2=(high-mid*t+k*k)/norm;
+  const a1=2*(k*k-1)/norm,a2=(1-t+k*k)/norm;
+  // The RLB high-pass numerator stays [1, -2, 1].
+  const h=Math.tan(Math.PI*38.13547087602444/rate),u=h/0.5003270373238773;
+  const c1=2*(h*h-1)/(1+u+h*h),c2=(1-u+h*h)/(1+u+h*h);
+
+  let energy=0;
+  for(const plane of channels){
+    let s1=0,s2=0,r1=0,r2=0,sum=0;
+    for(let i=0;i<frames;i++){
+      const x=plane[i];
+      if(!Number.isFinite(x))return -Infinity;
+      const shelf=b0*x+s1;
+      s1=b1*x-a1*shelf+s2;
+      s2=b2*x-a2*shelf;
+      const y=shelf+r1;
+      r1=r2-2*shelf-c1*y;
+      r2=shelf-c2*y;
+      sum+=y*y;
+    }
+    energy+=sum;
+  }
+  // L and R have unit weights. Sum their powers, even in antiphase.
+  return energy>0&&Number.isFinite(energy)?10*Math.log10(energy/frames)-0.691:-Infinity;
 }

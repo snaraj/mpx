@@ -57,6 +57,7 @@ function remaining(stamp){
 function checkOutput(){
   if(!outputLease||remaining(outputLease)>0)return;
   outputLease=null;
+  if(!isLocal)platform.reset();
   if(!ownsTurn())return;
   // Latch the local stop until an authoritative pause or a different turn.
   // Reconnection by itself must never restart the buffered source.
@@ -181,8 +182,10 @@ const output=continuous({
     notify('Playback stopped. Check the recording and output device before retrying.');
   }
 });
+const platform=mediaControls();
 function stopped(){return output.active?output.paused:audio.paused;}
 function stopOutput(){
+  platform.reset();
   joining=null;
   output.stop();
   temporary.warm(null);
@@ -252,6 +255,7 @@ function adopt(track){
 }
 function joinNext(track){
   if(!output.active||joining)return;
+  platform.reset();
   if(isLocal){
     if(!adopt(track)){stopOutput();void adjacent(1,true);}
     return;
@@ -288,6 +292,7 @@ function notify(msg) {
 }
 function connected(value) {
   if(!value&&!isLocal)temporary.warm(null);
+  if(!value&&!isLocal&&!ownsTurn())platform.reset();
   if (value&&!online) $('notice').hidden=true;
   online=value;
   $('connection').classList.toggle('online',value);
@@ -375,6 +380,7 @@ function copyStatus(t){
   return versions.some(s=>t.sha256===''?sameVersion(t,s):s.sha256===t.sha256)?'saved':'outdated';
 }
 function updateControls(){
+  platform.sync();
   transfers.update();
   const active=followsCopy()&&(isLocal?current?.id:state.track)===selected?.id&&isLocal===(view==='saved');
   const playing=remote()?state.playing:!stopped()||awaitingStart()||!!copyRequest?.resuming;
@@ -851,16 +857,141 @@ function playhead(){
   return checkpoint()/1000;
 }
 function paintPosition(){
+  platform.sync();
   if(!current||(!isLocal&&!loadedTurn()))return;
   const length=trackDuration(),seconds=playhead();
   $('elapsed').textContent=time(seconds);
   if(length)$('seek').value=Math.min(100,seconds*100/length);
 }
+// Platform controls are opt-in on this origin. A catalog selection, a
+// controller observing a room, or a decoder waiting for bytes is not a session.
+function mediaControls(){
+  const key='mpx.controls.v1';
+  const actions=['play','pause','stop','previoustrack','nexttrack','seekto','seekbackward','seekforward'];
+  let enabled=allowed(),away=false,active=null,clock=null;
+  function allowed(){
+    try{return localStorage.getItem(key)==='1';}catch{return false;}
+  }
+  // WebKit and Chromium support different subsets of the API.
+  function attempt(fn){try{return fn();}catch{}}
+  function clear(){
+    if(!active)return;
+    const {media}=active;
+    if(scrub?.session===active)cancelScrub();
+    active=null;
+    for(const action of actions)attempt(()=>media.setActionHandler(action,null));
+    attempt(()=>media.metadata=null);
+    attempt(()=>media.playbackState='none');
+    attempt(()=>media.setPositionState());
+  }
+  function reset(){
+    clock=null;
+    clear();
+  }
+  function eligible(){
+    if(away||!current||joining||output.transitioning)return false;
+    if(!isLocal&&(!ownsSource()||preparing||pendingEnd||(!online&&!ownsTurn())||
+       (state.playing&&(!outputLease||remaining(outputLease)<=0))))return false;
+    return output.active||(nativeOnly&&audio.hasAttribute('src')&&!audio.error&&!audio.ended);
+  }
+  function dispatch(session,action,event={}){
+    // A queued OS callback must never follow a handoff or a repeated track
+    // into a different occurrence, even when the platform kept its handler.
+    if(active!==session)return;
+    checkOutput();
+    if(active!==session||session.tick!==loading||!eligible()||!allowed())return reset();
+    if(action==='pause'||action==='stop'){
+      if(!stopped()||copyRequest?.resuming)void toggle();
+      if(action==='stop')reset();
+      return;
+    }
+    if(!isLocal&&(!online||pendingPause||changing))return;
+    if(action==='play'){
+      if(stopped()&&!copyRequest&&!awaitingStart())void toggle();
+      return;
+    }
+    if(action==='previoustrack'||action==='nexttrack')return adjacent(action==='nexttrack'?1:-1);
+    let seconds=event?.seekTime;
+    if(action!=='seekto'){
+      const offset=event?.seekOffset??10;
+      if(!Number.isFinite(offset)||offset<=0)return;
+      seconds=playhead()+(action==='seekforward'?offset:-offset);
+    }
+    if(!Number.isFinite(seconds))return;
+    seekTo(seconds);
+    if(scrub)scrub.session=session;
+  }
+  function sync(nativeStarted=false){
+    if(!eligible())return reset();
+    if(clock?.tick!==loading){
+      clear();
+      clock={tick:loading,initial:output.seconds,started:false};
+    }
+    // A continuous context exists before resume and verification complete.
+    // Admit it only once its sample clock actually moves. Keep a real pause
+    // resumable, but never give Play to a merely loaded or failed source.
+    const playing=!stopped()&&(isLocal||ownsTurn());
+    if(playing&&(output.active?output.seconds>clock.initial:nativeStarted&&audio.readyState>=2))clock.started=true;
+    if(!enabled||!clock.started)return;
+    if(!active){
+      const media=attempt(()=>navigator.mediaSession);
+      if(!media||!allowed())return;
+      const session=active={media,tick:loading};
+      for(const action of actions){
+        attempt(()=>media.setActionHandler(action,event=>dispatch(session,action,event)));
+      }
+    }
+    const {media}=active;
+    if(active.item!==current){
+      if(!allowed())return clear();
+      active.item=current;
+      attempt(()=>media.metadata=null);
+      attempt(()=>media.metadata=new MediaMetadata({title:current.title,artist:current.artist,album:current.album}));
+    }
+    const stateChanged=active.playing!==playing;
+    if(stateChanged){
+      active.playing=playing;
+      attempt(()=>media.playbackState=playing?'playing':'paused');
+    }
+    if(scrub)return;
+    const duration=trackDuration(),rate=output.active?1:audio.playbackRate;
+    const position=Math.min(duration,Math.max(0,playhead()));
+    if(!duration||!Number.isFinite(position)||!Number.isFinite(rate)||rate<=0){
+      active.duration=0;
+      attempt(()=>media.setPositionState());
+    }else if(stateChanged||duration!==active.duration||rate!==active.rate||
+      position<active.position||position-active.position>=.5||(!playing&&position!==active.position)){
+      Object.assign(active,{duration,position,rate});
+      attempt(()=>media.setPositionState({duration,position,playbackRate:rate}));
+    }
+  }
+  function preference(){
+    enabled=allowed();
+    if(enabled)sync();
+    else clear();
+  }
+  window.addEventListener('mpxcontrolschange',preference);
+  window.addEventListener('storage',event=>{if(event.key===key||event.key===null)preference();});
+  window.addEventListener('pagehide',()=>{away=true;reset();});
+  window.addEventListener('pageshow',()=>{away=false;preference();});
+  audio.addEventListener('playing',()=>sync(true));
+  audio.addEventListener('ratechange',()=>sync());
+  for(const event of ['error','ended','emptied'])audio.addEventListener(event,()=>{
+    if(!output.active)sync();
+  });
+  function seek(seconds){
+    output.seek(seconds);
+    // A seek can move the cursor while a decoder is still waiting for data.
+    if(clock&&!clock.started)clock.initial=output.seconds;
+  }
+  return {sync,reset,seek};
+}
+
 function alignPosition(){
   if(!ownsSource())return;
   if(!nativeOnly){
     lastSeconds=checkpoint()/1000;
-    if(output.active)output.seek(lastSeconds);
+    if(output.active)platform.seek(lastSeconds);
     return;
   }
   if(!current.sha256)return;
@@ -931,7 +1062,7 @@ function seekTo(seconds){
   seconds=Math.max(0,Math.min(duration,seconds));
   if(isLocal||state.local_seek_only){
     if(isLocal||ownsSource()){
-      if(output.active)output.seek(seconds);
+      if(output.active)platform.seek(seconds);
       else if(!nativeOnly)lastSeconds=seconds;
       else audio.currentTime=seconds;
       paintPosition();

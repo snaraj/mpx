@@ -6,7 +6,7 @@ const {setTimeout:delay}=require('node:timers/promises');
 const {attach,origin}=require('../tools/client.cjs');
 const {fixtures,fixtureBridge}=require('./gapless.cjs');
 
-const tabs=['Equalizer','Filters','Stereo','Dynamics','Effects','Presets'];
+const tabs=['Equalizer','Filters','Stereo','Dynamics','Effects','Presets','Compare','Devices'];
 const name='A&<svg onload="__x=1">';
 
 function guardOutput(){
@@ -374,4 +374,83 @@ async function mediaContinuity(browser,failure){
   }finally{await ctx.close();}
 }
 
-module.exports={run:async browser=>{await run(browser);await processedJoin(browser);await mediaContinuity(browser,false);await mediaContinuity(browser,true);}};
+// Read the existing PCM reference into a pair of independent offline graphs.
+// The analyser and clock fixture feed the same excerpt to the real Settings UI.
+async function compareProfiles(browser){
+  const files=fixtures(),context=await browser.newContext({serviceWorkers:'block'});
+  try{
+    await attach(context,fixtureBridge(files));
+    const page=await context.newPage();
+    await page.goto(origin);
+    await page.waitForSelector('#tracks .track');
+    const checks=await page.evaluate(async bytes=>{
+      const {listening}=await import('/sound.js'),{flat}=await import('/profiles.js');
+      const {compareLevels,rack}=await import('/dsp.js');
+      const rate=44100,frames=rate*3,raw=new DataView(bytes.buffer,bytes.byteOffset,bytes.length);
+      const channels=[0,2].map(channel=>Float32Array.from({length:frames},(_,i)=>
+        raw.getInt16(4*i+channel,true)/32768));
+      const A=flat(),B={...flat(),enabled:true,preamp:-6};
+      const match=await compareLevels(channels,rate,A,B);
+      const ctx=new OfflineAudioContext(2,frames,rate);
+      const graph=rack(ctx,ctx.destination,{...A,enabled:true,matchDb:match.A});
+      const input=ctx.createBufferSource();
+      input.buffer=ctx.createBuffer(2,frames,rate);
+      channels.forEach((plane,i)=>input.buffer.getChannelData(i).set(plane));
+      input.connect(graph.input);
+      input.start();
+      const rendered=await ctx.startRendering();
+      graph.close();
+      let max=0;
+      for(let c=0;c<2;c++){
+        const out=rendered.getChannelData(c);
+        channels[c].forEach((v,i)=>{max=Math.max(max,Math.abs(out[i]-v*10**(-6/20)));});
+      }
+      const silent=channels.map(()=>new Float32Array(frames));
+      const refused=await compareLevels(silent,rate,A,B).then(()=>false,()=>true);
+      const stopped=await compareLevels(channels,rate,A,B,()=>false).then(()=>false,()=>true);
+      const rejected=await compareLevels(channels,rate,{...B,preamp:-24},{...B,preamp:12}).then(()=>false,()=>true);
+      const db='mpx.sound.v1';
+      localStorage.setItem(db,JSON.stringify({slot:'A',A,B,presets:[]}));
+      const stored=localStorage.getItem(db),transport=document.getElementById('toggle');
+      const session=listening(Object.assign(new EventTarget(),{paused:true}));
+      let clock=0,analyser=0;
+      const link=()=>({gain:{value:1,setValueAtTime(){},linearRampToValueAtTime(){},cancelScheduledValues(){}},connect(){},disconnect(){}});
+      const line=session.route({sampleRate:rate,state:'running',get currentTime(){return clock/rate;},
+        createGain:link,createChannelSplitter:link,createAnalyser(){
+          const channel=analyser++%2;
+          return {frequencyBinCount:1024,getFloatFrequencyData(v){v.fill(-100);},
+            getFloatTimeDomainData(v){
+              if(v.length===32768){
+                const start=Math.max(0,clock-v.length);
+                v.set(channels[channel].subarray(start,clock),v.length-clock+start);
+              }
+            }};
+        }},link());
+      document.getElementById('settings').click();
+      const sheet=document.getElementById('soundSheet');
+      [...sheet.querySelectorAll('#soundTabs button')].find(b=>b.textContent==='Compare').click();
+      const click=id=>document.getElementById(id).click();
+      transport.setAttribute('aria-label','Pause');
+      const timer=setInterval(()=>{clock=Math.min(frames,clock+4410);},50);
+      click('soundMeasure');
+      for(let i=0;i<90&&document.getElementById('soundMeasure').disabled;i++)
+        await new Promise(resolve=>setTimeout(resolve,75));
+      clearInterval(timer);
+      const button=document.getElementById('soundMatch');
+      const proposal=!button.hidden&&button.textContent.includes('Match A')&&localStorage.getItem(db)===stored;
+      if(proposal)click('soundMatch');
+      const applied=sheet.textContent.includes('Trim active')&&sheet.textContent.includes('Matched A');
+      click('soundB');
+      const switched=sheet.textContent.includes('Matched B');
+      click('soundA');
+      click('soundUnmatch');
+      const restored=!sheet.textContent.includes('Trim active')&&!sheet.querySelector('#soundPower').checked;
+      line.close();sheet.close();
+      return {correct:Math.abs(match.A+6)<1e-5&&match.B===0&&max<1e-6,
+        stopped,refused,rejected,proposal,applied,switched,restored};
+    },new Uint8Array(files.pcm.subarray(0,44100*3*4)));
+    for(const [name,value] of Object.entries(checks))assert.ok(value,'Level match '+name);
+  }finally{await context.close();}
+}
+
+module.exports={run:async browser=>{await compareProfiles(browser);await run(browser);await processedJoin(browser);await mediaContinuity(browser,false);await mediaContinuity(browser,true);}};

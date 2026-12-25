@@ -1,4 +1,4 @@
-import {rack,response} from './dsp.js';
+import {rack,response,compareLevels} from './dsp.js';
 import {flat,frequencies,profiles,validate} from './profiles.js';
 
 const node=(tag,text,cls)=>{
@@ -75,6 +75,46 @@ function tap(line){
   };
 }
 
+
+// Read bounded, clock-aligned history from the input without changing its
+// output. A stalled UI must never fill a missing region with copied samples.
+async function measureInput(line,a,b,valid){
+  const {ctx,source}=line,rate=ctx.sampleRate;
+  if(!Number.isInteger(rate)||rate<8000||rate>192000)throw Error('Unsupported sample rate.');
+  const total=rate*3,n=32768,temp=new Float32Array(n);
+  const channels=[new Float32Array(total),new Float32Array(total)];
+  const stereo=ctx.createGain(),split=ctx.createChannelSplitter(2);
+  stereo.channelCount=2;stereo.channelCountMode='explicit';
+  stereo.connect(split);
+  const analysers=channels.map((_,i)=>{
+    const node=ctx.createAnalyser();
+    node.fftSize=n;split.connect(node,i);
+    return node;
+  });
+  try{
+    source.connect(stereo);
+    let cursor=Math.round(ctx.currentTime*rate),offset=0;
+    const deadline=performance.now()+5500;
+    while(offset<total){
+      await new Promise(resolve=>setTimeout(resolve,50));
+      if(!valid()||performance.now()>deadline||ctx.state!=='running')throw Error('Playback interrupted.');
+      const end=Math.round(ctx.currentTime*rate),delta=end-cursor;
+      if(delta<0||delta>n)throw Error('Playback timing changed. Try again.');
+      if(!delta)continue;
+      const take=Math.min(delta,total-offset);
+      for(let i=0;i<2;i++){
+        analysers[i].getFloatTimeDomainData(temp);
+        channels[i].set(temp.subarray(n-delta,n-delta+take),offset);
+      }
+      cursor=end;offset+=take;
+    }
+  }finally{
+    try{source.disconnect(stereo);}catch{}
+    stereo.disconnect();split.disconnect();
+  }
+  return compareLevels(channels,rate,a,b,valid);
+}
+
 export function listening(audio,report=()=>{}){
   const entry=document.getElementById('settings');
   const storage=profiles(),data=storage.read(),current=()=>data[data.slot];
@@ -118,7 +158,8 @@ export function listening(audio,report=()=>{}){
     info.textContent=line?(line===legacy?'Media':'FLAC')+' · '+hz(line.ctx.sampleRate)+'Hz · '+(current().enabled?'Processing':'Bypass'):
       !audio.paused&&(unavailable||location.protocol==='mpx:')?'System playback · bypass':
       'This player · 48 kHz preview';
-    if((line?.failed||!line&&unavailable)&&current().enabled)info.textContent='Processing unavailable · bypass';
+    if(pairing&&line)info.textContent=(line===legacy?'Media':'FLAC')+' · '+hz(line.ctx.sampleRate)+'Hz · Matched '+data.slot+' '+signed(pairing[data.slot])+' dB';
+    if((line?.failed||!line&&unavailable)&&effective().enabled)info.textContent='Processing unavailable · bypass';
   };
   function stopMeter(){meter?.close();meter=null;hold=0;}
   function watch(){
@@ -143,7 +184,7 @@ export function listening(audio,report=()=>{}){
       line.disconnect();
       line.failed=false;
       try{
-        line.r=rack(ctx,target,current(),fail);
+        line.r=rack(ctx,target,effective(),fail);
         source.connect(line.r.input);
       }catch{
         line.r?.close();line.r=null;
@@ -214,7 +255,7 @@ export function listening(audio,report=()=>{}){
     catch{queueMicrotask(stopped);}
   }
   function media(prepare=false){
-    if(location.protocol==='mpx:'||(!prepare&&!current().enabled&&!legacy))return;
+    if(location.protocol==='mpx:'||(!prepare&&!effective().enabled&&!legacy))return;
     if(typeof AudioContext!=='function'){unavailable=true;refreshPath();return;}
     // Capture and connect before play(), even if resume() is still pending.
     // Never let completion of an old resume re-arm an interrupted source.
@@ -255,16 +296,16 @@ export function listening(audio,report=()=>{}){
   }
   addEventListener('pagehide',()=>{if(writeTimer)persist();stopMeter();silence();});
   function apply(){
-    if(!active&&!audio.paused&&!legacy?.connected)media();
+    if(!active&&!audio.paused&&!legacy?.connected)media(!!pairing);
     for(const line of [active,legacy]){
       if(!line?.r)continue;
-      try{line.r.update(current());line.failed=false;}
+      try{line.r.update(effective());line.failed=false;}
       catch{line.failed=true;try{line.r.update(flat());}catch{line.disconnect();line.source.connect(line.target);}}
     }
     clearTimeout(writeTimer);
     writeTimer=setTimeout(persist,140);
     power.checked=current().enabled;
-    entry.classList.toggle('snd-on',power.checked);
+    entry.classList.toggle('snd-on',power.checked||!!pairing);
     refreshPath();paint();refresh();note();
   }
   const snapshot=()=>JSON.stringify(data);
@@ -275,8 +316,10 @@ export function listening(audio,report=()=>{}){
   }
   function edit(fn,{enable=true,rebuild=false,record=true}={}){
     if(record)remember();
+    const before=pairing&&pairKey();
     fn(current());
     if(enable)current().enabled=true;
+    if(pairing&&before!==pairKey())pairing=null;
     preview=null;
     if(rebuild)render();
     else if(tab==='Presets')body.querySelector('textarea')?.oninput?.();
@@ -285,7 +328,9 @@ export function listening(audio,report=()=>{}){
   function step(from,to){
     if(!from.length)return;
     to.push(snapshot());
+    const before=pairing&&pairKey();
     Object.assign(data,JSON.parse(from.pop()));
+    if(pairing&&before!==pairKey())pairing=null;
     preview=null;
     render();apply();
   }
@@ -501,8 +546,89 @@ export function listening(audio,report=()=>{}){
     });
     body.append(hint('Profiles stay in this player. Review imported settings at a low listening level.'),field,row(review,confirm,out),summary);
   }
-  const sections={Equalizer:eq,Filters:filters,Stereo:stereo,Dynamics:dynamics,Effects:effects,Presets:presets};
+  // Trims stay outside the saved profile format. A matched dry slot uses
+  // only the output trim. Its stored filters are never turned on by matching.
+  let pairing=null,reading=0,suggestion=null;
+  const pairKey=()=>JSON.stringify([data.A,data.B]);
+  function effective(){
+    const p=current(),db=pairing?.[data.slot];
+    return db<0?{...(p.enabled?p:flat()),enabled:true,matchDb:db}:p;
+  }
+  function compare(){
+    const msg=identified(hint(''),'soundMatchResult');
+    msg.setAttribute('role','status');
+    const explain=()=>{
+      if(pairing)return 'Trim active in this window. A '+signed(pairing.A)+' dB · B '+signed(pairing.B)+' dB.';
+      return 'Listen to the same passage through A and B at similar levels.';
+    };
+    const measure=button('Measure 3 seconds',async()=>{
+      if(!active&&!audio.paused&&!legacy&&location.protocol!=='mpx:')media(true);
+      const line=selected();
+      if(!line?.connected||line.failed||line.ctx.state!=='running'||transport.getAttribute('aria-label')!=='Pause'){
+        msg.textContent='Start playback on this device with a supported audio path.';return;
+      }
+      const ticket=++reading,signature=pairKey(),rack=line.r;
+      const valid=()=>ticket===reading&&sheet.open&&msg.isConnected&&line===selected()&&
+        line.connected&&line.r===rack&&!line.failed&&line.ctx.state==='running'&&signature===pairKey()&&
+        transport.getAttribute('aria-label')==='Pause'&&!document.hidden;
+      measure.disabled=true;
+      accept.hidden=true;suggestion=null;
+      msg.textContent='Measuring both profiles on the same passage…';
+      try{
+        const result=await measureInput(line,data.A,data.B,valid);
+        if(!valid())throw Error('Playback interrupted.');
+        const difference=Math.abs(result.A-result.B),louder=result.A<0?'A':'B';
+        if(difference<.05){msg.textContent='Already within 0.05 dB. No adjustment needed.';return;}
+        suggestion={result,signature,rate:line.ctx.sampleRate,valid};
+        msg.textContent=louder+' measured '+signed(difference)+' dB louder. Only '+louder+' will be reduced.';
+        accept.textContent='Match '+louder+' · '+signed(result[louder])+' dB';
+        accept.hidden=false;
+      }catch(e){
+        msg.textContent=e.name==='Error'?e.message:'Measurement unavailable on this audio path.';
+      }finally{measure.disabled=false;}
+    },'soundMeasure');
+    const accept=button('Match',()=>{
+      if(!suggestion?.valid()||suggestion.signature!==pairKey()||selected()?.ctx.sampleRate!==suggestion.rate){
+        accept.hidden=true;msg.textContent='Playback changed. Measure again.';return;
+      }
+      pairing=suggestion.result;
+      suggestion=null;render();apply();
+    },'soundMatch');
+    accept.hidden=true;
+    const clear=button('Clear match',()=>{pairing=null;render();apply();},'soundUnmatch');
+    clear.hidden=!pairing;measure.hidden=!!pairing;
+    msg.textContent=explain();
+    body.append(row(node('strong','Level match'),measure,accept,clear),msg,
+      hint('Pick different profiles in A and B. Measure a steady section, then confirm the trim. The estimate uses K-weighted energy over three seconds, without album loudness gating.'),
+      hint('The trim follows A or B until you edit a profile, clear the match or reload. Lower the volume before clearing a large trim.'));
+  }
+  let deviceObserver;
+  function devices(){
+    deviceObserver=new AbortController();
+    const key='mpx.controls.v1',box=node('label',null,'snd-check'),check=identified(node('input'),'soundCar');
+    check.type='checkbox';
+    const message=hint('');
+    const sync=()=>{
+      try{check.disabled=!navigator.mediaSession;check.checked=localStorage.getItem(key)==='1';}
+      catch{check.disabled=true;check.checked=false;}
+      message.textContent=!navigator.mediaSession?'This player has no browser media session.':
+        check.disabled?'Storage unavailable.':check.checked?'System controls enabled on this device.':'System controls are off.';
+    };
+    window.addEventListener('storage',sync,{signal:deviceObserver.signal});
+    check.onchange=()=>{
+      try{localStorage.setItem(key,check.checked?'1':'0');window.dispatchEvent(new Event('mpxcontrolschange'));sync();}
+      catch{sync();message.textContent='Unable to save this preference.';}
+    };
+    sync();
+    box.append(check,'System playback controls');
+    body.append(row(node('strong','Lock screen and connected audio')),box,message,
+      hint('Let this player share track details and controls with the operating system, including compatible headsets and car displays. Others may see what you play.'),
+      hint('Use the system audio output selector to connect a speaker or car. Available actions depend on the device and browser. Set up before driving.'));
+  }
+  const sections={Equalizer:eq,Filters:filters,Stereo:stereo,Dynamics:dynamics,Effects:effects,Presets:presets,Compare:compare,Devices:devices};
   function render(){
+    deviceObserver?.abort();
+    ++reading;suggestion=null;
     preview=null;
     controls();
     for(const b of tabs.children)b.setAttribute('aria-pressed',String(b.textContent===tab));
@@ -606,6 +732,8 @@ export function listening(audio,report=()=>{}){
   };
   sheet.onclose=()=>{
     if(sheet.open)return;
+    deviceObserver?.abort();
+    ++reading;suggestion=null;
     sheet.remove();
     cancelAnimationFrame(frame);
     stopMeter();

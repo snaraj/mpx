@@ -27,6 +27,29 @@ returns focus to Settings. Closing keeps your edits. Most sound adjustments
 turn Processing on immediately. Built-in presets replace the entire selected
 slot and enable Processing. Save any settings you want to keep first.
 
+## Compare the same passage
+
+Open **Compare** while a track is playing here. Set A and B to different
+profiles first, for example the original and Warm. Select **Measure 3 seconds**
+during a steady passage. MPX measures the same short input through both profiles
+in memory. Review which one measured louder. Choose **Match** to reduce just
+that slot after its effects. Switch A and B on the same recording and listen
+for changes in tone, image and dynamics. Lower your volume before clearing a
+large trim, editing a profile or reloading the player. These actions end the
+temporary match. Preset files stay unchanged.
+
+The method uses ungated K-weighted energy based on
+[ITU-R BS.1770](https://www.itu.int/rec/R-REC-BS.1770-5-202311-I/en).
+It estimates a difference for this excerpt. Silence, unsupported rates,
+interrupted captures and differences over 24 dB cannot qualify. Effect state
+starts fresh for each comparison. Timing and the passage can influence the
+estimate. This measurement does not report an integrated loudness for the
+recording. The source buffers remain on this device. No audio is saved.
+See [iZotope’s gain matching example](https://izotope.com/community/blog/master-faster-tips-learned-from-years-using-ozone)
+for why level differences can affect listening judgments.
+
+Use **Devices** for [optional system playback controls](media-controls.md).
+
 ## 36 ways to use the controls
 
 ### Compare and recover settings

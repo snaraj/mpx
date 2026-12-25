@@ -1450,6 +1450,7 @@ impl Organizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scale_tests::{group, page_start, Benchmark, SAMPLES};
     use std::fs;
     use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
     use std::path::PathBuf;
@@ -1987,14 +1988,9 @@ mod tests {
         assert_eq!(fs::read(&file).unwrap(), b"corrupt");
     }
 
-    #[test]
-    #[ignore = "isolated 100k synthetic metadata benchmark"]
-    fn synthetic_100k() {
-        use std::time::Instant;
-        let dir = Temp::new();
+    fn synthetic_index(rows: usize) -> Result<Organizer> {
         let mut org = Organizer::new();
-        let start = Instant::now();
-        for i in 0..100_000usize {
+        for i in 0..rows {
             let data = object([
                 ("title", format!("item {i:06}").into()),
                 ("artist", format!("a{}", i % 2500).into()),
@@ -2017,45 +2013,128 @@ mod tests {
                 ),
                 ("mood", Value::Array(vec![format!("m{}", i % 20).into()])),
             ]);
-            org.add(&format!("{i:032x}"), &data, &tags).unwrap();
+            org.add(&format!("{i:032x}"), &data, &tags)?;
         }
-        let build = start.elapsed();
-        assert_eq!(org.postings, 1_100_000);
+        Ok(org)
+    }
+
+    fn synthetic_samples(b: &Benchmark, org: &Organizer, dir: &Path) -> Result<()> {
+        const PAGE: usize = 40;
+        // Selection is independent of the facet column. Check every returned
+        // ID and the raw row cursor, including for non-contiguous matches.
+        let check = |page: &Value, total: usize, skip: usize, first: usize, step: usize| {
+            assert_eq!(page.get("total"), Some(&total.into()));
+            let ids = page.get("ids").unwrap().as_array().unwrap();
+            assert_eq!(ids.len(), PAGE);
+            for (i, id) in ids.iter().enumerate() {
+                assert_eq!(id, &Value::from(format!("{:032x}", first + i * step)));
+            }
+            let next = if skip + PAGE == total {
+                Value::Null
+            } else {
+                (first + (PAGE - 1) * step + 1).into()
+            };
+            assert_eq!(page.get("next"), Some(&next));
+        };
+        for sample in 1..=SAMPLES {
+            let start = page_start(sample, b.rows, PAGE);
+            let mut request = view("genre");
+            put(&mut request, "limit", PAGE.into());
+            put(&mut request, "after", start.into());
+            let (genres, _) = b.measure("warm_genre", sample, || org.request(dir, &request))?;
+            check(&genres, b.rows, start, start, 1);
+            assert_eq!(group(&genres, "group")?, b.rows as u64);
+
+            put(&mut request, "field", "title".into());
+            let (titles, _) =
+                b.measure("high_cardinality", sample, || org.request(dir, &request))?;
+            check(&titles, b.rows, start, start, 1);
+            let values = titles.get("values").unwrap().as_array().unwrap();
+            assert_eq!(values.len(), TOP);
+            for (i, value) in values.iter().enumerate() {
+                assert_eq!(text(value, "value")?, format!("item {i:06}"));
+                assert_eq!(value.get("count"), Some(&1usize.into()));
+            }
+
+            // Each genre hits one row in 50, alternating between two moods.
+            let genre = sample * 17 % 50;
+            let total = b.rows / 50;
+            let skip = page_start(sample, total, PAGE);
+            let mut request = with_filter("genre", "is", &format!("g{genre}"));
+            put(&mut request, "field", "mood".into());
+            put(&mut request, "limit", PAGE.into());
+            put(&mut request, "after", (skip * 50).into());
+            let (filtered, _) =
+                b.measure("filtered_facet", sample, || org.request(dir, &request))?;
+            check(&filtered, total, skip, skip * 50 + genre, 50);
+            for mood in [genre % 10, genre % 10 + 10] {
+                assert_eq!(group(&filtered, &format!("m{mood}"))?, (total / 2) as u64);
+            }
+            // Four digits isolate one artist in this genre. The terms must
+            // match across two fields and narrow the filtered selection.
+            let artist = 1000 + sample * 17;
+            put(&mut request, "after", 0usize.into());
+            put(&mut request, "query", format!("group a{artist}").into());
+            let (hits, _) = b.measure("warm_search", sample, || org.request(dir, &request))?;
+            check(&hits, b.rows / 2500, 0, artist, 2500);
+            put(
+                &mut request,
+                "query",
+                format!("group absent{sample}").into(),
+            );
+            let (miss, _) = b.measure("miss", sample, || org.request(dir, &request))?;
+            assert_eq!(miss.get("total"), Some(&0usize.into()));
+            assert_eq!(miss.get("next"), Some(&Value::Null));
+            for key in ["ids", "values"] {
+                assert!(miss.get(key).unwrap().as_array().unwrap().is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "isolated 100k synthetic metadata benchmark"]
+    fn synthetic_100k() -> Result<()> {
+        let b = Benchmark::new();
+        let rows = b.rows;
+        let dir = Temp::new();
+        let (org, build) = b.measure("build", 1, || synthetic_index(rows))?;
+        assert_eq!(org.postings, 11 * rows);
         assert_eq!(org.fields["genre"].labels.len(), 51);
         assert_eq!(std::mem::size_of::<(u32, u32)>(), 8);
-        let start = Instant::now();
         let req = view("genre");
-        let preview = org.request(&dir.0, &req).unwrap();
-        assert_eq!(preview.get("total"), Some(&100000usize.into()));
-        let facet = start.elapsed();
-        let start = Instant::now();
+        let (preview, facet) = b.measure("facet", 1, || org.request(&dir.0, &req))?;
+        assert_eq!(preview.get("total"), Some(&rows.into()));
+        assert_eq!(group(&preview, "group")?, rows as u64);
+        assert_eq!(group(&preview, "g1")?, (rows / 50) as u64);
         let mut search = with_filter("genre", "is", "g1");
         put(&mut search, "query", "group item".into());
-        assert_eq!(
-            org.request(&dir.0, &search).unwrap().get("total"),
-            Some(&2000usize.into())
-        );
-        let search_time = start.elapsed();
-        let top = org.request(&dir.0, &view("title")).unwrap();
+        let (hits, search_time) = b.measure("search", 1, || org.request(&dir.0, &search))?;
+        assert_eq!(hits.get("total"), Some(&(rows / 50).into()));
+        let (top, _) = b.measure("distinct_titles", 1, || org.request(&dir.0, &view("title")))?;
         assert_eq!(top.get("values").unwrap().as_array().unwrap().len(), TOP);
-        let start = Instant::now();
-        org.request(&dir.0, &edit(&req, &preview, "batch", "set", &["checked"]))
-            .unwrap();
-        let bulk = start.elapsed();
+        if b.detailed {
+            synthetic_samples(&b, &org, &dir.0)?;
+        }
+        let command = edit(&req, &preview, "batch", "set", &["checked"]);
+        let (applied, bulk) = b.measure("bulk", 1, || org.request(&dir.0, &command))?;
+        assert_eq!(applied.get("changed_count"), Some(&rows.into()));
+        assert_ne!(applied.get("revision"), preview.get("revision"));
         let size = dir.0.join(OVERLAY).metadata().unwrap().len();
-        assert!(size < 3_400_000);
+        assert!((33 * rows as u64..34 * rows as u64).contains(&size));
         drop(org);
         let mut again = Organizer::new();
-        again
-            .add(&format!("{:032x}", 99999), &object([]), &object([]))
-            .unwrap();
-        assert_eq!(
-            again
-                .request(&dir.0, &with_filter("batch", "is", "checked"))
-                .unwrap()
-                .get("total"),
-            Some(&1usize.into())
-        );
-        println!("100000 rows, build {build:?}, facet {facet:?}, search {search_time:?}, bulk {bulk:?}, overlay {size} bytes");
+        let last = format!("{:032x}", rows - 1);
+        again.add(&last, &object([]), &object([]))?;
+        let filter = with_filter("batch", "is", "checked");
+        let (restored, _) = b.measure("overlay_reload", 1, || again.request(&dir.0, &filter))?;
+        assert_eq!(restored.get("total"), Some(&1usize.into()));
+        assert_eq!(restored.get("ids"), Some(&Value::Array(vec![last.into()])));
+        if b.detailed {
+            println!("scale rows={rows} overlay_bytes={size}");
+        } else {
+            println!("{rows} rows, build {build:?}, facet {facet:?}, search {search_time:?}, bulk {bulk:?}, overlay {size} bytes");
+        }
+        Ok(())
     }
 }
