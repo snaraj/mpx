@@ -187,6 +187,17 @@ async function run(browser){
       await sheet.getByRole('button',{name:'31 bands'}).click();
       await coverage();
       assert.equal(await sheet.locator('[data-band]').count(),31);
+      // The layout switch replaces the focused button. A native Escape
+      // must still dismiss the new tooltip before it closes the dialog.
+      for(const hz of [1000,1250,1600]){
+        await sheet.locator('[data-band="'+hz+'"]').hover();
+        await expectTip(new RegExp(hz+' Hz'));
+        await page.keyboard.press('Escape');
+        await tip.waitFor({state:'hidden'});
+        assert.ok(await sheet.isVisible(),'Escape closed Settings after EQ redraw');
+      }
+      await close(true);
+      await open();
       await sheet.getByRole('button',{name:'10 groups'}).click();
       await page.setViewportSize({width:320,height:500});
       await sheet.evaluate(d=>d.scrollTop=0);

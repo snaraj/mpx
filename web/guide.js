@@ -114,7 +114,12 @@ export function settingsHelp(sheet,open){
     hide();
     if(focus&&sheet.contains(focus))show(focus,true);
   },true);
-  sheet.addEventListener('keydown',e=>{
+  // Rebuilding a section can remove the focused button. Keydown then
+  // targets the body. Repeated native dialog cancels can be noncancelable,
+  // so dismiss the tip before the browser requests a dialog close.
+  document.addEventListener('keydown',e=>{
+    if(!armed||!sheet.open||guide?.open||
+       (e.target!==document.body&&!sheet.contains(e.target)))return;
     if(e.key==='Escape'&&current&&!boxes.get(current).hidden){
       e.preventDefault();
       e.stopPropagation();
