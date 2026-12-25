@@ -1706,6 +1706,18 @@ impl Engine {
                 return Err(BAD);
             }
             let entry = index.raw(row)?;
+            let data = entry.get("data").ok_or(BAD)?;
+            let version = string(data, "version")?;
+            let digest = string(data, "sha256")?;
+            if version != sha256(format!("{}{}", row.id, row.sig).as_bytes())
+                || (!digest.is_empty() && !hex(digest, 64))
+            {
+                return Err(BAD);
+            }
+            // Observe a cached digest if present, without asking for audio.
+            if digest.is_empty() {
+                cached(&self.dir, version)?;
+            }
             // A replacement must never hide a damaged source tag list.
             extra::validate_coverage_tags(entry.get("tags").ok_or(IO)?)?;
             let lyrics = index.track_lyrics(row, &entry, true)?;

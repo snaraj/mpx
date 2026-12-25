@@ -1898,17 +1898,34 @@ fn coverage_rejects_duplicate_paths_and_malformed_tags_despite_valid_checksums()
     let second = first + 68 + len(first);
     let parse =
         |at| json::parse(std::str::from_utf8(&bytes[at + 68..at + 68 + len(at)]).unwrap()).unwrap();
-    for duplicate in [true, false] {
+    for fault in [
+        "path",
+        "tags",
+        "sha256",
+        "version",
+        "wrong_version",
+        "bad_digest",
+    ] {
         let V::Object(mut row) = parse(second) else {
             unreachable!()
         };
-        if duplicate {
+        if fault == "path" {
             row.insert("path".into(), parse(first).get("path").unwrap().clone());
-        } else {
+        } else if fault == "tags" {
             let V::Object(tags) = row.get_mut("tags").unwrap() else {
                 unreachable!()
             };
             tags.insert("title".into(), V::Bool(true));
+        } else {
+            let V::Object(data) = row.get_mut("data").unwrap() else {
+                unreachable!()
+            };
+            match fault {
+                "wrong_version" => data.insert("version".into(), "0".repeat(64).into()),
+                "bad_digest" => data.insert("sha256".into(), "short".into()),
+                field => data.remove(field),
+            }
+            .unwrap();
         }
         let body = V::Object(row).stringify();
         let mut snapshot = bytes[..second].to_vec();
