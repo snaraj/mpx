@@ -186,11 +186,23 @@ def render():
     page = re.sub(r"<!-- library-only -->.*?<!-- /library-only -->", "", page, flags=re.S)
     page = replace(page, r'<button id="artist".*?</button>', '<span id="artist"></span>')
     css = (UI / "style.css").read_text(encoding="utf-8").split("/* Library player */")[0] + EXTRA + MOBILE
+    page = replace(page, r'<link rel="stylesheet" href="/sound.css">', "")
+    css += (UI / "sound.css").read_text(encoding="utf-8")
     # Only the player sees continuous. Keep the decoder's other module bindings
     # private, even when the whole file runs as a single classic script.
     engine = (UI / "gapless.js").read_text(encoding="utf-8")
     engine = re.sub(r"^export ", "", engine, flags=re.M)
-    player = (UI / "portable.js").read_text(encoding="utf-8")
+    def module(name, expose):
+        text = (UI / name).read_text(encoding="utf-8")
+        text = re.sub(r"^export ", "", text, flags=re.M)
+        text = re.sub(r"^import [^\n]+;", "", text, flags=re.M)
+        return "(() => {\n" + text + "\nreturn " + expose + ";\n})()"
+    sound = ("const listening=(() => {\nconst {rack,response}=" +
+             module("dsp.js", "{rack,response}") +
+             ";\nconst {frequencies,flat,profiles,validate}=" +
+             module("profiles.js", "{frequencies,flat,profiles,validate}") +
+             ";\nreturn " + module("sound.js", "listening") + ";\n})();\n")
+    player = sound + (UI / "portable.js").read_text(encoding="utf-8")
     js = ("(() => {\n'use strict';\nconst continuous=(() => {\n" + engine +
           "\nreturn continuous;\n})();\n" + player + "\n})();")
     if re.search(r"</script", js, re.I) or re.search(r"</style|@import|url\s*\(", css, re.I):
@@ -202,7 +214,7 @@ def render():
     page = replace(page, r'<link rel="stylesheet" href="/style.css">',
                    f'<meta http-equiv="Content-Security-Policy" content="{policy}">\n<style>{css}</style>')
     page = replace(page, r'<script type="module" src="/app.js"></script>', "")
-    page = replace(page, r'<nav>.*?</nav>', '<nav id="sources" hidden aria-label="Change music"></nav>')
+    page = replace(page, r'<nav>.*?</nav>', '<button id="settings" aria-haspopup="dialog" aria-controls="soundSheet">Settings</button><nav id="sources" hidden aria-label="Change music"></nav>')
     page = replace(page, r'<label class="search">', '<label id="search" class="search" hidden>')
     page = replace(page, r'<button id="connection".*?</button>',
                    '<span id="status" role="status">Local only</span>')

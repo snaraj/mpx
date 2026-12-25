@@ -38,6 +38,10 @@ pub(super) fn get(
             }
             ("text/html; charset=utf-8", Cow::Owned(html))
         }
+        "sound.css" => (CSS, Cow::Borrowed(include_str!("../../web/sound.css"))),
+        "sound.js" => (JS, Cow::Borrowed(include_str!("../../web/sound.js"))),
+        "profiles.js" => (JS, Cow::Borrowed(include_str!("../../web/profiles.js"))),
+        "dsp.js" => (JS, Cow::Borrowed(include_str!("../../web/dsp.js"))),
         "style.css" => (CSS, Cow::Borrowed(include_str!("../../web/style.css"))),
         "lists.css" => (CSS, Cow::Borrowed(include_str!("../../web/lists.css"))),
         "explore.css" => (CSS, Cow::Borrowed(include_str!("../../web/explore.css"))),
@@ -224,8 +228,8 @@ fn player() -> Result<String> {
             "fallback?.abort();fallback=null;const tick=++loading;",
         )
         .replace("!loadedTurn()||!!preparing", "!loadedTurn()||!!fallback||!!preparing")
-        .replace("if(replace||!ownsTurn()||pendingEnd)audio.pause();",
-            "if(replace||!ownsTurn()||pendingEnd){fallback?.abort();fallback=null;audio.pause();}")
+        .replace("if(replace||!ownsTurn()||pendingEnd)sound.pause();",
+            "if(replace||!ownsTurn()||pendingEnd){fallback?.abort();fallback=null;sound.pause();}")
         // A pause assignment can be a single unbraced branch. Preserve
         // that statement boundary so the following else still binds.
         .replace("pendingPause=state;", "{fallback?.abort();fallback=null;pendingPause=state;}")
@@ -295,6 +299,7 @@ mod tests {
         assert!(POLICY.contains("frame-ancestors 'none'"));
         assert!(!POLICY.contains("unsafe-"));
         for path in [
+            "sound.css",
             "style.css",
             "lists.css",
             "explore.css",
@@ -305,8 +310,14 @@ mod tests {
             assert!(html.contains(&format!("\"/{path}\"")));
             assert!(!get(path, Source::Hosted, false).unwrap().1.is_empty());
         }
+        let sound = get("sound.js", Source::Hosted, false).unwrap().1;
+        for path in ["profiles.js", "dsp.js"] {
+            assert!(sound.contains(&format!("'./{path}'")));
+            assert!(!get(path, Source::Hosted, false).unwrap().1.is_empty());
+        }
         let app = player().unwrap();
         for path in [
+            "sound.js",
             "explore.js",
             "lists.js",
             "local.js",
@@ -322,7 +333,7 @@ mod tests {
         assert!(app.contains("audioUrl,verifiedAudio,save"));
         assert!(app.contains("postMessage('controller')"));
         assert!(!app.contains("window.open("));
-        assert!(app.contains("fallback?.abort()"));
+        assert!(app.contains("if(replace||!ownsTurn()||pendingEnd){fallback?.abort();fallback=null;sound.pause();}"));
         let local = storage();
         assert!(local.contains("export async function verifiedAudio"));
         assert!(local.contains("audioUrl(item)+'/verified'"));

@@ -594,7 +594,7 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
 // One clock per occurrence, even for adjacent copies of the same recording.
 // A prediction may own scheduled audio, but only its actual start can move
 // the cursor. The caller owns queue changes and acknowledges each move.
-export function continuous({next=()=>null,read,warm=()=>{},advance,end,fail,tick=()=>{}}){
+export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fail,tick=()=>{}}){
   let live=null,level=1,expires=Infinity;
 
   function format(item,match){
@@ -663,8 +663,9 @@ export function continuous({next=()=>null,read,warm=()=>{},advance,end,fail,tick
     if(!s)return;
     live=null;
     clearInterval(s.timer);
+    try{s.rack?.close();}catch{}
     try{s.output.disconnect();}catch{}
-    s.current.clock.close();
+    s.current?.clock.close();
     withdraw(s);
     release(s.ctx);
   }
@@ -735,7 +736,7 @@ export function continuous({next=()=>null,read,warm=()=>{},advance,end,fail,tick
       part.error=error||new Failure(unavailable);
       observe(s);
     }
-    part.clock=rolling(s.ctx,layout,s.output,finished,open,failed,()=>{},part);
+    part.clock=rolling(s.ctx,layout,s.rack?.input??s.output,finished,open,failed,()=>{},part);
     part.clock.skip(seconds);
     return part;
   }
@@ -797,8 +798,10 @@ export function continuous({next=()=>null,read,warm=()=>{},advance,end,fail,tick
       const output=ctx.createGain();
       const s={ctx,output,budget:{queued:0},pending:false,
         until:ctx.currentTime+Math.max(0,expires-performance.now()/1000)};
-      s.current=occurrence(s,layout,seconds);
+      // Keep the gain and handoff cutoff downstream of the entire effect tail.
+      s.rack=route?.(ctx,output);
       live=s;
+      s.current=occurrence(s,layout,seconds);
       gain(s);
       output.connect(ctx.destination);
       ctx.onerror=()=>interrupted(s);
@@ -824,6 +827,7 @@ export function continuous({next=()=>null,read,warm=()=>{},advance,end,fail,tick
     observe(s);
     if(live!==s)return;
     s.paused=true;
+    s.rack?.silence();
     s.attempt=null;
     s.current.clock.pause();
     if(!s.current.done)s.current.tail=undefined;
@@ -832,7 +836,7 @@ export function continuous({next=()=>null,read,warm=()=>{},advance,end,fail,tick
   function resume(){
     const s=live;
     if(!s?.paused)return;
-    try{unlock(s);}catch(error){failure(s,error);}
+    try{s.rack?.reset();unlock(s);}catch(error){failure(s,error);}
   }
   function seek(seconds){
     const s=live;
@@ -841,6 +845,7 @@ export function continuous({next=()=>null,read,warm=()=>{},advance,end,fail,tick
     if(live!==s)return;
     s.current.clock.close();
     withdraw(s);
+    if(!s.paused)s.rack?.reset();
     s.current=occurrence(s,s.current.layout,seconds);
     if(!s.paused&&s.ready)play(s);
   }

@@ -1,0 +1,313 @@
+// Exercise Settings in a fresh player, without starting a playback device.
+'use strict';
+const assert=require('node:assert/strict');
+const {isDeepStrictEqual:equal}=require('node:util');
+const {setTimeout:delay}=require('node:timers/promises');
+const {attach,origin}=require('../tools/client.cjs');
+const {fixtures,fixtureBridge}=require('./gapless.cjs');
+
+const tabs=['Equalizer','Filters','Stereo','Dynamics','Effects','Presets'];
+const name='A&<svg onload="__x=1">';
+
+function guardOutput(){
+  // Keep the APIs detectable, but never connect to a real audio destination.
+  const blocked=()=>{
+    window.__audioAttempt=true;
+    throw Error('Settings attempted playback');
+  };
+  HTMLMediaElement.prototype.play=blocked;
+  for(const key of ['AudioContext','webkitAudioContext']){
+    if(window[key])window[key]=new Proxy(window[key],{construct:blocked});
+  }
+  // A blocked injection or cross-origin fetch may never reach Playwright's route.
+  document.addEventListener('securitypolicyviolation',event=>{
+    if(/^(script|connect|img|media)-src/.test(event.effectiveDirective))
+      window.__blockedDirective=event.effectiveDirective;
+  });
+}
+
+// Wait for the actual persisted edit, including debounced slider writes.
+async function stored(page,label,ready){
+  const until=Date.now()+5000;
+  do{
+    const state=await page.evaluate(()=>JSON.parse(localStorage.getItem('mpx.sound.v1')));
+    if(state&&ready(state))return state;
+    await delay(25);
+  }while(Date.now()<until);
+  assert.fail('Settings did not persist: '+label);
+}
+
+async function layout(page,label){
+  const overflow=await page.evaluate(()=>{
+    const width=document.documentElement.clientWidth,errors=[];
+    for(const node of document.querySelectorAll(
+      'html,body,header,header .top,header nav,header button,#settings,#soundSheet[open]')){
+      const box=node.getBoundingClientRect();
+      if(!box.width)continue;
+      if(box.left < -1||box.right>width+1||node.scrollWidth>node.clientWidth+1)
+        errors.push(node.id||node.className||node.tagName);
+    }
+    return errors;
+  });
+  assert.deepEqual(overflow,[],'Horizontal overflow at '+label+': '+overflow.join(', '));
+}
+
+async function run(browser){
+  const bridge=fixtureBridge(fixtures());
+  const [first,second]=bridge.rows;
+  bridge.room.queue.push(second.id,first.id,second.id);
+  const before=structuredClone(bridge.room);
+  const context=await browser.newContext({serviceWorkers:'block',reducedMotion:'reduce'});
+  try{
+    const errors=[];
+    await attach(context,bridge);
+    context.on('request',request=>{
+      if(new URL(request.url()).origin!==origin)errors.push('External request');
+    });
+    await context.addInitScript(guardOutput);
+    const page=await context.newPage();
+    page.setDefaultTimeout(10000);
+    page.on('pageerror',e=>errors.push(e.name));
+    const settings=page.locator('button#settings');
+    const sheet=page.locator('dialog#soundSheet');
+    const power=sheet.locator('input#soundPower[type=checkbox]');
+    const preset=sheet.locator('select#soundPreset');
+    const band=sheet.locator('input[type=range][data-band="1000"]');
+    const preamp=sheet.locator('input#soundPreamp[type=range]');
+    const tab=label=>sheet.locator('#soundTabs button').filter({hasText:new RegExp('^\\s*'+label+'\\s*$')});
+    const values=async()=>[Number(await band.inputValue()),Number(await preamp.inputValue())];
+    async function disabledFlat(){
+      assert.equal(await power.isChecked(),false);
+      assert.deepEqual(await values(),[0,0]);
+      assert.ok(await sheet.locator('input[data-band]').evaluateAll(inputs=>
+        inputs.length>0&&inputs.every(input=>input.valueAsNumber===0)),'Expected flat EQ');
+    }
+    async function open(){
+      await page.waitForSelector('#tracks .track');
+      assert.ok(await settings.evaluate(b=>b.tabIndex>=0),'Settings is outside the tab order');
+      await settings.press('Enter');
+      await sheet.waitFor();
+      assert.ok(await sheet.evaluate(d=>d.matches(':modal')&&d.contains(document.activeElement)),
+        'Settings must open a modal dialog and move focus inside');
+    }
+    async function close(escape=false){
+      if(escape)await page.keyboard.press('Escape');
+      else await sheet.locator('#soundClose').click();
+      await sheet.waitFor({state:'hidden'});
+      await page.waitForSelector('#settings:focus');
+    }
+    async function isolated(){
+      assert.deepEqual(await page.evaluate(()=>[
+        !!window.__audioAttempt,!!window.__x,window.__blockedDirective||'',document.querySelector('#audio').paused
+      ]),[false,false,'',true]);
+      assert.deepEqual(errors,[]);
+      assert.deepEqual(bridge.controls,[]);
+      assert.deepEqual(bridge.unexpected,[]);
+      assert.ok(bridge.reads.every(n=>n===0),'Settings read audio');
+      assert.deepEqual(bridge.room,before,'Settings changed the server room or queue');
+    }
+    async function namedOption(){
+      const options=await preset.evaluate((select,name)=>Array.from(select.options)
+        .filter(o=>o.textContent.includes(name)&&!o.childElementCount).map(o=>o.value),name);
+      assert.equal(options.length,1,'Preset name must appear once as literal text');
+      assert.equal(await page.locator('svg[onload]').count(),0,'Preset parsed as markup');
+      return options[0];
+    }
+
+    await page.goto(origin);
+    await open();
+    await disabledFlat();
+    await layout(page,'desktop');
+    await power.press('Space');
+    assert.ok(await power.isChecked());
+    await band.press('ArrowUp');
+    await preamp.press('ArrowDown');
+    const bounds=await band.boundingBox();
+    assert(bounds.height>80&&bounds.width>=20,'Expected usable vertical travel');
+    const x=bounds.x+bounds.width/2, y=bounds.y+bounds.height/2;
+    await page.mouse.move(x,y);
+    await page.mouse.down();
+    await page.mouse.move(x,y-bounds.height/4,{steps:5});
+    await page.mouse.up();
+    assert(Number(await band.inputValue())>3,'Fader did not follow a vertical drag');
+    const edited=await values();
+    assert.ok(edited[0]>0&&edited[1]<0,'Keyboard did not adjust both ranges');
+    const initial=await stored(page,'custom A',s=>s.slot==='A'&&s.A.enabled&&
+      s.A.preamp!==0&&!equal(s.A.bands,s.B.bands));
+    const {A:custom,B:flat}=initial;
+    assert.equal(flat.enabled,false);
+    assert.equal(flat.preamp,0);
+    await close(true);
+    await isolated();
+
+    await page.reload();
+    await open();
+    assert.ok(await power.isChecked());
+    assert.deepEqual(await values(),edited,'A did not survive reload');
+    await sheet.locator('#soundB').press('Enter');
+    await disabledFlat();
+    await preset.selectOption('warm');
+    assert.ok(await power.isChecked(),'Warm must enable processing');
+    const warmValues=await values();
+    const warm=await stored(page,'Warm in B',s=>s.slot==='B'&&s.B.enabled&&!equal(s.B.bands,flat.bands));
+    assert.deepEqual(warm.A,custom);
+    await tab('Filters').click();
+    await sheet.locator('#soundAdd').click();
+    const filtered=await stored(page,'added filter',s=>!equal(s.B,warm.B));
+    await tab('Presets').click();
+    await sheet.locator('#soundPresetName').fill(name);
+    await sheet.locator('#soundSave').click();
+    const saved=await stored(page,'named preset',s=>s.presets.some(p=>p.name===name));
+    const profile=saved.presets.find(p=>p.name===name).profile;
+    assert.deepEqual(profile,filtered.B,'Saved preset lost the filter or EQ');
+    await tab('Equalizer').click();
+    await namedOption();
+    await sheet.locator('#soundReset').click();
+    await disabledFlat();
+    const reset=await stored(page,'reset B',s=>s.slot==='B'&&!s.B.enabled);
+    assert.deepEqual(reset.B,flat);
+    assert.deepEqual(reset.A,custom,'Reset changed the inactive profile');
+    assert.deepEqual(reset.presets,saved.presets,'Reset erased saved presets');
+    await sheet.locator('#soundA').click();
+    assert.deepEqual(await values(),edited);
+    assert.ok(await power.isChecked());
+    await sheet.locator('#soundB').click();
+    await disabledFlat();
+    await preset.selectOption(await namedOption());
+    await stored(page,'recalled preset',s=>s.slot==='B'&&equal(s.B,profile));
+    await close();
+    await isolated();
+
+    await page.reload();
+    await open();
+    await namedOption();
+    assert.ok(await power.isChecked());
+    assert.deepEqual(await values(),warmValues,'The reloaded player did not restore B');
+    const restored=await stored(page,'restored B',s=>s.slot==='B'&&equal(s.B,profile));
+    assert.deepEqual(restored.A,custom);
+    await close(true);
+    for(const width of [320,360,390,430,768]){
+      await page.setViewportSize({width,height:740});
+      await layout(page,width+'px header');
+      await settings.click();
+      await sheet.waitFor();
+      for(const label of tabs){
+        await tab(label).click();
+        await layout(page,width+'px '+label);
+      }
+      await close();
+    }
+    await isolated();
+  }finally{await context.close();}
+}
+
+// Exercise the ordinary player rather than a second hand-built graph.
+// Keep the silent harness clock at zero during the edit so no fade remains.
+async function processedJoin(browser){
+  const {withPlayer,command,playing,prepareJoin}=require('./gapless.cjs');
+  const files=fixtures(),bridge=fixtureBridge(files);
+  await withPlayer(browser,bridge,async page=>{
+    await command(page,'select','#play');
+    await playing(page,bridge.rows[0].title);
+    const tail=await prepareJoin(page,bridge.rows[0],94);
+    await page.click('#settings');
+    await page.locator('#soundPreamp').evaluate(n=>{
+      n.value='-6';
+      n.dispatchEvent(new Event('input',{bubbles:true}));
+    });
+    await page.click('#soundClose');
+    assert(await page.evaluate(()=>outputs.length===1&&graph.live.includes(join.next)),
+      'Adjustment restarted the decoder or discarded the next track');
+    const end=Math.round(files.tracks[0].audio.duration*44100);
+    const reference=files.pcm.subarray((end-tail)*4,(end+44100)*4);
+    const errors=await page.evaluate(async bytes=>{
+      const start=Math.round(join.first.at*graph.sampleRate);
+      const buffer=await graph.ctx.startRendering();
+      const ref=new DataView(bytes.buffer,bytes.byteOffset,bytes.length);
+      let count=0;
+      for(let c=0;c<2;c++){
+        const channel=buffer.getChannelData(c);
+        for(let i=0;i<bytes.length/4;i++){
+          const input=ref.getInt16(i*4+c*2,true);
+          const difference=Math.abs(input*10**(-6/20)-channel[i+start]*32768);
+          if(!(difference<.01))count++;
+        }
+      }
+      return count;
+    },new Uint8Array(reference));
+    assert.equal(errors,0,'Gain mismatch across a prepared graphical join');
+  });
+}
+
+// Instrument the element boundary independently of real decoders. The
+// processor is deliberately unavailable so the dry failure path is exercised.
+async function mediaContinuity(browser){
+  const bridge=fixtureBridge(fixtures());
+  const ctx=await browser.newContext({serviceWorkers:'block'});
+  try{
+    await attach(ctx,bridge);
+    const page=await ctx.newPage();
+    await page.goto(origin);
+    await page.waitForSelector('#tracks .track');
+    const result=await page.evaluate(async()=>{
+      const {listening}=await import('/sound.js');
+      const {flat}=await import('/profiles.js');
+      const before=flat();
+      const p={...before,enabled:true,crossfeed:30};
+      localStorage.setItem('mpx.sound.v1',JSON.stringify({slot:'A',A:p,B:before,presets:[]}));
+      const created=[],pending=[];
+      const element=Object.assign(new EventTarget(),{src:'blob:private',muted:false,
+        paused:false,ended:false,pause(){this.paused=true;}});
+      class FakeContext{
+        constructor(){
+          created.push(this);
+          this.sampleRate=48000;
+          this.state='running';
+          this.currentTime=1;
+          this.captured=0;
+          this.output={};
+        }
+        createGain(){
+          const gain={events:[],cancelScheduledValues(){this.events=[];},
+            setValueAtTime(level,at){this.events.push({level,at});}};
+          const node={gain,connect(){},disconnect(){}};
+          this.target??=node;
+          return node;
+        }
+        createMediaElementSource(){
+          this.captured++;
+          return this.source={connect(to){this.to=to;},disconnect(){this.to=null;}};
+        }
+        resume(){return new Promise(resolve=>pending.push(resolve));}
+        close(){this.state='closed';return Promise.resolve();}
+      }
+      window.AudioContext=FakeContext;
+      const sound=listening(element);
+      const flush=async()=>{pending.shift()();await Promise.resolve();await Promise.resolve();};
+      sound.media();
+      sound.pause();
+      await flush();
+      element.paused=false;
+      sound.lease(6);
+      sound.media();
+      await flush();
+      const line=created.at(-1);
+      const direct=()=>line.source.to===line.target;
+      const events=()=>line.target.gain.events;
+      const dry=direct(),cutoff=events().at(-1);
+      sound.pause();
+      const silent=!line.source.to&&events()[0]?.level===0;
+      element.paused=false;
+      sound.media();
+      await flush();
+      element.dispatchEvent(new Event('playing'));
+      const resumed=direct()&&events()[0]?.level===1;
+      sound.lease(0);
+      return [created[0].captured,line.captured,dry,cutoff.level===0&&cutoff.at>1&&cutoff.at<=7,
+        silent,resumed,events()[0]?.level===0];
+    });
+    assert.deepEqual(result,[0,1,true,true,true,true,true]);
+  }finally{await ctx.close();}
+}
+
+module.exports={run:async browser=>{await run(browser);await processedJoin(browser);await mediaContinuity(browser);}};

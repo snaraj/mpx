@@ -103,8 +103,13 @@ class Context{
   }
 }
 function rig(continuous){
-  const r={reads:[],hints:[],moves:[],errors:[],ticks:0,ends:0};
+  const r={reads:[],hints:[],moves:[],errors:[],ticks:0,ends:0,routes:[]};
   r.engine=continuous({
+    route(ctx,output){
+      r.routes.push('attach');
+      return {input:output,silence:()=>r.routes.push('mute'),
+        reset:()=>r.routes.push('reset'),close:()=>r.routes.push('close')};
+    },
     next:()=>r.next,
     warm:item=>r.hints.push(item),
     async read(item,signal){
@@ -343,6 +348,7 @@ async function controls(continuous){
   await ctx.to(ctx.nodes[0].at+.25);
   e.pause();
   assert(e.active&&e.paused&&e.seconds===.25);
+  assert.deepEqual(r.routes,['attach','mute']);
   assert.equal(frames(ctx),0);
   assert(r.reads.every(o=>o.signal.aborted));
   assert.equal(r.hints.at(-1),null);
@@ -367,6 +373,7 @@ async function controls(continuous){
   held.release();
   await flush();
   assert.equal(frames(ctx),44100*1.75);
+  assert.deepEqual(r.routes,['attach','mute','reset','reset','reset']);
   const boundary=ctx.live()[2].at;
   await ctx.to(boundary+.12,{ended:false,tick:false});
   // A control beats both the timer and the posted ended callback.

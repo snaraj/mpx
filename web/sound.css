@@ -1,0 +1,99 @@
+/* Listening desk. Keep settings local to the sheet, including narrow portable players. */
+#settings { position:relative; border-radius:0 }
+#settings.snd-on::after { content:""; width:100%; height:2px; background:var(--orange); position:absolute; left:0; bottom:0 }
+#soundSheet { --pad:clamp(16px,3vw,30px); width:min(860px,96vw); max-width:96vw; max-height:94vh; max-height:94dvh; padding:0; border:1px solid var(--line); border-radius:0; box-shadow:0 26px 92px #19170f42; font-size:14px; overscroll-behavior:contain }
+#soundSheet :is(button,textarea,select,input) { margin:0; min-width:0; border-radius:0; min-height:36px; padding:6px 11px; color:var(--ink); font:inherit; border:1px solid #cbc9be; background:transparent; accent-color:var(--orange) }
+#soundSheet :is(button,select):not(:disabled) { cursor:pointer }
+#soundSheet :is(button,select):not(:disabled):hover { border-color:#928e80; color:var(--orange) }
+#soundSheet button[aria-pressed=true],#soundSheet #soundListen,#soundSheet #soundSave { background:var(--ink); color:var(--paper); border-color:var(--ink) }
+#soundSheet button:disabled { opacity:.45 }
+#soundSheet :focus-visible { outline:2px solid var(--orange); outline-offset:2px }
+#soundSheet :is(button,label) { overflow-wrap:anywhere }
+#soundSheet :is(input[type=checkbox],input[type=range]) { padding:0; border:none; cursor:pointer }
+#soundSheet input[type=checkbox] { width:18px; height:18px; min-height:18px; flex:none }
+.snd-head,.snd-tools,.snd-foot,.snd-row,.snd-check,.snd-enable,#soundTabs,.snd-legend { display:flex; align-items:center; gap:10px }
+.snd-head,.snd-tools,.snd-foot,#soundBody,#soundTabs { padding:0 var(--pad) }
+.snd-head { justify-content:space-between; padding-top:16px; padding-bottom:12px; gap:14px }
+#soundSheet h2 { margin:0 auto 0 0; letter-spacing:-.9px; font:normal 32px/1.1 Georgia,serif }
+#soundSheet #soundClose { font-size:25px; line-height:1; border:0; margin-right:-9px }
+.snd-check,.snd-enable { cursor:pointer; min-height:36px; font-weight:550 }
+.snd-tools { display:grid; grid-template-columns:minmax(110px,1fr) repeat(2,42px) repeat(3,auto); gap:7px }
+#soundSheet #soundPreset { width:100% }
+.snd-graph { background:#212620; color:#efecde; margin:18px var(--pad) 0; padding:2px 4px }
+.snd-graph canvas { display:block; width:100%; height:132px }
+.snd-legend { justify-content:space-between; font:11px/1.3 var(--mono); padding:0 9px; flex-wrap:wrap; gap:0; color:#dddccf }
+#soundSheet .snd-legend button { font-size:11px; min-height:30px; border:0; padding:0; color:inherit }
+#soundSheet .snd-legend .over,#soundSheet .snd-legend button:hover { color:#ffae78 }
+#soundTabs { gap:clamp(12px,2.4vw,25px); border-bottom:1px solid var(--line); padding-top:9px }
+#soundSheet #soundTabs button { padding:10px 0 9px; font-size:14px; background:transparent; border:none; border-bottom:2px solid transparent; color:var(--muted) }
+#soundSheet #soundTabs button[aria-pressed=true] { color:var(--ink); font-weight:650; border-bottom-color:var(--orange) }
+#soundBody { padding-block:16px; min-height:227px }
+.snd-row { flex-wrap:wrap; gap:8px; margin-bottom:9px }
+.snd-row>:first-child { margin-right:auto }
+#soundSheet .snd-row input[type=text] { width:auto; flex:1 1 110px; background:#fffefa }
+#soundSheet .snd-row button { max-width:100% }
+.snd-row select { max-width:100% }
+#soundSheet .snd-filter { border-top:1px solid var(--line); padding:14px 0 }
+.snd-filter .snd-row>:first-child { margin-right:0 }
+.snd-filter select { margin-right:auto }
+.snd-filter b { font:12px var(--mono) }
+.snd-slider { display:grid; grid-template-columns:minmax(82px,17%) minmax(40px,1fr) 82px 23px; align-items:center; gap:13px; min-height:45px; font-size:14px }
+.snd-slider small { color:var(--muted) }
+#soundSheet .snd-slider input[type=number] { text-align:right; background:#fffefa; padding-inline:5px; font-variant-numeric:tabular-nums }
+#soundSheet input[type=range] { min-height:28px; width:100%; margin:0 }
+.snd-eq { display:grid; grid-template-columns:repeat(10,minmax(0,1fr)); margin:12px -4px 7px }
+.snd-eq.fine { display:flex; overflow-x:auto; padding-bottom:7px; scrollbar-color:#979586 var(--paper) }
+.snd-band { display:flex; flex-direction:column; gap:6px; align-items:center; font:12px var(--mono); color:var(--muted); min-width:0; flex:1 0 44px }
+.snd-band b { color:var(--ink); font-weight:500 }
+.snd-track { --travel:clamp(95px,15vh,132px); position:relative; width:100%; height:var(--travel); display:block }
+.snd-track::before { content:""; width:70%; height:1px; background:#c7c5ba; position:absolute; top:50%; left:15% }
+#soundSheet .snd-band input[type=range] { position:absolute; top:50%; left:50%; transform:translate(-50%,-50%) rotate(-90deg); height:30px; width:var(--travel); padding:0; max-width:none; touch-action:none; appearance:none; -webkit-appearance:none }
+#soundSheet .snd-band input::-webkit-slider-runnable-track { height:3px; background:#b6b2a6 }
+#soundSheet .snd-band input::-webkit-slider-thumb { -webkit-appearance:none; background:var(--orange); border:1px solid #a23513; width:10px; height:22px; margin-top:-9px; box-shadow:0 1px 4px #2c271b24 }
+#soundSheet select { appearance:none; -webkit-appearance:none; padding-right:25px; background-image:linear-gradient(45deg,transparent 50%,#56564d 50%),linear-gradient(135deg,#56564d 50%,transparent 50%); background-position:right 14px center,right 10px center; background-size:4px 5px; background-repeat:no-repeat }
+#soundSheet #soundPreset { background-color:#fffdf8 }
+@media(max-width:620px){.snd-track { --travel:96px }}
+#soundSheet .snd-hint { color:#625f55; font-size:13px; line-height:1.5; margin:9px 0 0 }
+#soundSheet textarea { width:100%; min-height:96px; resize:vertical; margin:12px 0; background:#fffefa; font:13px/1.45 var(--mono) }
+.snd-foot { position:sticky; bottom:0; border-top:1px solid var(--line); background:var(--paper); padding-block:12px; justify-content:space-between; font-size:13px }
+.snd-info { color:var(--muted) }
+#soundSheet #soundListen { min-width:78px; min-height:40px }
+.snd-message { flex:1; color:#983215; text-align:right }
+@media(max-width:1070px) and (min-width:761px){
+  .top:has(#settings){gap:12px}
+  .top:has(#settings) nav{gap:13px}
+  .top:has(#settings) #connection b{display:none}
+}
+@media(max-width:760px){
+  .top nav:has(#settings){justify-content:space-between;gap:6px;height:40px}
+  .top nav:has(#settings) button{font-size:13px;padding-inline:0}
+  .top>#settings{margin-left:auto}
+}
+@media(max-width:620px){
+  #soundSheet { font-size:13px }
+  #soundSheet h2 { font-size:27px }
+  #soundSheet :is(button,select) { min-height:40px; padding-inline:8px }
+  .snd-tools { grid-template-columns:repeat(6,minmax(0,1fr)); gap:5px }
+  #soundPreset { grid-column:span 4 }
+  #soundSheet .snd-tools button:nth-child(n+4) { grid-column:span 2 }
+  .snd-head { gap:8px; padding-top:9px; padding-bottom:6px }
+  .snd-graph { margin-top:12px }
+  .snd-graph canvas { height:98px }
+  .snd-legend { padding-top:5px }
+  #soundTabs { display:grid;grid-template-columns:repeat(3,1fr);gap:0 6px;padding-top:4px }
+  #soundSheet #soundTabs button { font-size:13px; padding:6px 0 }
+  #soundBody { padding-block:10px }
+  .snd-row { gap:5px }
+  .snd-slider { grid-template-columns:68px 1fr 60px 19px; gap:6px; font-size:13px }
+  .snd-eq { grid-template-columns:repeat(5,minmax(0,1fr)); row-gap:16px }
+  .snd-band { font-size:11px }
+  .snd-foot { flex-wrap:wrap; gap:5px; padding-block:9px }
+  .snd-message:not(:empty){order:-1;flex-basis:100%;text-align:left}
+  .snd-message:empty{display:none}
+  .snd-info { flex:1;font-size:12px }
+}
+@media(max-width:380px){
+  .snd-row .snd-check { flex-basis:100% }
+  .snd-row .snd-check+button { flex:1 }
+  .top nav:has(#settings) button{font-size:12px}
+}

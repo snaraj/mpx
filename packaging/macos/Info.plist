@@ -8,7 +8,7 @@
 <key>CFBundleExecutable</key><string>MPX</string>
 <key>CFBundleIconFile</key><string>Mark.icns</string>
 <key>CFBundleShortVersionString</key><string>0.3.0</string>
-<key>CFBundleVersion</key><string>9</string>
+<key>CFBundleVersion</key><string>10</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
