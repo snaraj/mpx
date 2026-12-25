@@ -30,6 +30,41 @@ const normalized = s => s.trim().normalize('NFC').toLowerCase();
 const distinct = list => new Set(list.map(normalized)).size === list.length;
 const integer = n => Number.isSafeInteger(n) && n >= 0;
 
+const snapshotLimit = 4096;
+const coverageFields = [
+  'tracks','releases','cover_references','missing_title_tag','missing_artist_tag','missing_album_tag',
+  'lyrics_any','lyrics_none','lyrics_embedded','lyrics_sidecar','lyrics_timed',
+  'lyrics_embedded_timed','lyrics_sidecar_timed','releases_with_album_notes',
+  'album_artists','album_artists_with_bio_or_notes','album_artists_without_bio_or_notes'
+];
+const creditFields = ['tracks_with_songwriter','tracks_with_producer'];
+
+// The CLI writes a flat object of unsigned decimal integers. Read that exact
+// subset so duplicate keys and rounded fractions cannot disappear in JSON.parse.
+function parseCoverage(raw) {
+  if (typeof raw !== 'string' || raw.length > snapshotLimit || /[^a-z_0-9":{}, \t\r\n]/.test(raw)) throw Error();
+  const text = raw.trim();
+  if (!text.startsWith('{') || !text.endsWith('}')) throw Error();
+  const data = Object.create(null);
+  for (const entry of text.slice(1,-1).split(',')) {
+    const pair = /^\s*"([a-z_]+)"\s*:\s*(0|[1-9][0-9]*)\s*$/.exec(entry);
+    if (!pair || Object.hasOwn(data,pair[1])) throw Error();
+    data[pair[1]] = Number(pair[2]);
+  }
+  const keys = Object.keys(data);
+  const expected = keys.length === coverageFields.length ? coverageFields : coverageFields.concat(creditFields);
+  const {tracks,releases,album_artists:artists} = data;
+  if (keys.length !== expected.length || !expected.every(k => integer(data[k]) && data[k] <= tracks) ||
+      releases > 1048576 || artists > 1048576 || (tracks > 0 && !releases) ||
+      data.releases_with_album_notes > releases ||
+      data.album_artists_without_bio_or_notes !== artists - data.album_artists_with_bio_or_notes ||
+      data.lyrics_none !== tracks - data.lyrics_any ||
+      data.lyrics_sidecar !== data.lyrics_any - data.lyrics_embedded ||
+      data.lyrics_sidecar_timed !== data.lyrics_timed - data.lyrics_embedded_timed ||
+      data.lyrics_embedded_timed > data.lyrics_embedded || data.lyrics_sidecar_timed > data.lyrics_sidecar) throw Error();
+  return data;
+}
+
 function validView(v) {
   return v && clean(v.name,64) && v.name.trim() && clean(v.query,256) &&
     Array.isArray(v.fields) && v.fields.length === 3 && v.fields.every(validField) && distinct(v.fields) &&
@@ -107,6 +142,119 @@ export function organize({panel,button,el,call,select,items,scope=defaultScope,c
     const l = el('label',null,'org-label');
     l.append(el('span',name),control);
     return l;
+  }
+  function coverageReport(data) {
+    const report = node('report');
+    function group(title,rows) {
+      const section = el('section'), list = el('dl');
+      for (const [label,n,total=data.tracks] of rows) {
+        const value = n === undefined ? 'Not reported' : number(n)+' of '+number(total);
+        list.append(el('dt',label),el('dd',value));
+      }
+      section.append(el('h4',title),list);
+      report.append(section);
+    }
+    group('Recording copies',[
+      ['Missing title tag',data.missing_title_tag],
+      ['Missing artist tag',data.missing_artist_tag],
+      ['Missing album tag',data.missing_album_tag],
+      ['Artwork reference',data.cover_references]
+    ]);
+    group('Lyrics by copy',[
+      ['Any lyrics',data.lyrics_any],
+      ['Timed lyrics',data.lyrics_timed],
+      ['Plain lyrics',data.lyrics_any-data.lyrics_timed],
+      ['No lyrics',data.lyrics_none]
+    ]);
+    group('Explicit credits by copy',[
+      ['Songwriter',data.tracks_with_songwriter],
+      ['Producer',data.tracks_with_producer]
+    ]);
+    group('Selected lyric sources',[
+      ['Embedded',data.lyrics_embedded],
+      ['Timed among embedded',data.lyrics_embedded_timed,data.lyrics_embedded],
+      ['Sidecar',data.lyrics_sidecar],
+      ['Timed among sidecars',data.lyrics_sidecar_timed,data.lyrics_sidecar]
+    ]);
+    group('Release notes',[
+      ['Releases with album notes',data.releases_with_album_notes,data.releases]
+    ]);
+    group('Album artist labels',[
+      ['With a biography or notes',data.album_artists_with_bio_or_notes,data.album_artists],
+      ['Without either',data.album_artists_without_bio_or_notes,data.album_artists]
+    ]);
+    return report;
+  }
+
+  // No bridge, player, storage or saved-view access. Drop both the file
+  // selection and rendered totals when returning to the live workspace.
+  function showCoverage(workspace,trigger,dialog) {
+    const view = el('section',null,'org-coverage');
+    const heading = el('h3','Collection coverage','org-edit-title');
+    heading.id = 'org-coverage-title';
+    view.setAttribute('aria-labelledby',heading.id);
+    const instructions = el('p','Choose JSON from mpx coverage INDEX_DIR (up to 4 KiB). Save it as coverage.txt for the Mac app.');
+    instructions.id = 'org-coverage-instructions';
+    const file = el('input');
+    file.type = 'file';
+    file.accept = '.json,.txt';
+    file.hidden = true;
+    const choose = action('choose-coverage','Choose snapshot',()=>file.click(),'org-primary');
+    choose.setAttribute('aria-describedby',instructions.id);
+    const back = action('close-coverage','Back to filters',()=>{
+      view.remove();
+      workspace.hidden = false;
+      trigger.focus();
+    });
+    const notice = el('p','No snapshot selected.','org-coverage-status');
+    notice.setAttribute('role','status');
+    const output = node('coverage-output');
+    view.append(node('inline',heading,back),instructions,
+      el('p','This is a full collection snapshot. It may be out of date or from another library. Filters do not apply. MPX reads it on this device only, without saving it.','org-help'),
+      node('inline',choose,file,notice),output);
+    let selection = 0;
+    file.onchange = async () => {
+      const snapshot = file.files[0];
+      file.value = '';
+      if (!snapshot) return;
+      const stamp = ++selection;
+      const current = () => stamp === selection && view.isConnected && (!dialog || dialog.open);
+      output.replaceChildren();
+      if (snapshot.size > snapshotLimit) {
+        notice.textContent = 'Snapshot too large. Choose a file up to 4 KiB.';
+        return;
+      }
+      notice.textContent = 'Reading snapshot…';
+      let buffer;
+      try {
+        buffer = await snapshot.slice(0,snapshotLimit+1).arrayBuffer();
+        if (buffer.byteLength !== snapshot.size) throw Error();
+      } catch {
+        if (current()) notice.textContent = 'Could not read this file. Choose the snapshot again.';
+        return;
+      }
+      if (!current()) return;
+      let data;
+      try {
+        data = parseCoverage(new TextDecoder('utf-8',{fatal:true}).decode(buffer));
+      } catch {
+        notice.textContent = 'Invalid snapshot. Choose a complete, unmodified MPX coverage report.';
+        return;
+      }
+      notice.textContent = (data.tracks ? 'Snapshot loaded. '+count(data.tracks)+' in the collection.' : 'Empty collection.') +
+        (data.tracks_with_songwriter === undefined ? ' This older snapshot does not report credits.' : '');
+      output.append(coverageReport(data),
+        el('p','Covers count references only. Artist counts use primary album artist labels. Each copy counts at most once per credit role and uses one lyric source.','org-help'));
+    };
+    view.onkeydown = event => {
+      if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
+      event.preventDefault();
+      back.click();
+    };
+    workspace.hidden = true;
+    workspace.after(view);
+    if (dialog) dialog.scrollTop = 0;
+    choose.focus();
   }
   const enter = (control,apply) => {
     control.onkeydown = event => {
@@ -235,7 +383,8 @@ export function organize({panel,button,el,call,select,items,scope=defaultScope,c
       refresh();
       query.focus();
     },'org-link');
-    const tools = node('tools',node('search',query),filter,clear);
+    const coverage = action('coverage','Coverage',()=>showCoverage(workspace,coverage,dialog));
+    const tools = node('tools',node('search',query),filter,clear,coverage);
     const results = el('section',null,'org-results');
     const total = el('h3','Finding tracks…','org-total');
     total.setAttribute('aria-live','polite');
@@ -577,7 +726,8 @@ export function organize({panel,button,el,call,select,items,scope=defaultScope,c
       drawer.after(status);
       message(note);
       closeDrawer();
-      workspace.hidden = false;
+      // A pending page can refresh underneath an open local snapshot.
+      if (!editor.hidden) workspace.hidden = false;
       editor.hidden = true;
       editor.replaceChildren();
       result = null;

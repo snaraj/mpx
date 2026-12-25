@@ -3,11 +3,131 @@
 // target is a unique test field in the fixture's MPX overlay.
 const assert = require('node:assert/strict');
 const {randomUUID} = require('node:crypto');
-const {chromium} = require('playwright');
+const {readFileSync} = require('node:fs');
 const {Bridge,attach,childEnv,origin,folderOrigin} = require('../tools/client.cjs');
+
+const legacy = {
+  tracks:12,releases:4,cover_references:10,
+  missing_title_tag:1,missing_artist_tag:2,missing_album_tag:3,
+  lyrics_any:9,lyrics_none:3,lyrics_embedded:5,lyrics_sidecar:4,
+  lyrics_timed:4,lyrics_embedded_timed:3,lyrics_sidecar_timed:1,
+  releases_with_album_notes:2,album_artists:3,
+  album_artists_with_bio_or_notes:2,album_artists_without_bio_or_notes:1
+};
+const snapshot = {...legacy,tracks_with_songwriter:7,tracks_with_producer:0};
+const empty = Object.fromEntries(Object.keys(snapshot).map(key=>[key,0]));
+
+async function snapshotChecks() {
+  const source = readFileSync(require.resolve('../web/organize.js'),'utf8')+'\nexport {parseCoverage};';
+  const {parseCoverage} = await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
+  for (const report of [snapshot,legacy,empty]) {
+    assert.deepEqual({...parseCoverage(JSON.stringify(report,null,2)+'\n')},report);
+  }
+  const raw = JSON.stringify(snapshot);
+  assert.deepEqual({...parseCoverage(raw.padEnd(4096))},snapshot);
+  for (const bad of ['', 'null','[]','{}',raw.repeat(2),raw+' '.repeat(4096),
+    raw.replace('{','{"tracks":12,'),raw.replace('{','{"\\u0074racks":12,'),raw.replace('}',',}'),
+    ...['-0','1.0','01','1e0','1.00000000000000001','"1"','null','[]','true'].map(
+      value=>raw.replace('"missing_title_tag":1','"missing_title_tag":'+value))]) {
+    assert.throws(()=>parseCoverage(bad));
+  }
+  for (const patch of [
+    {name:'private'},{tracks_with_producer:undefined},{tracks_with_songwriter:undefined},
+    {cover_references:undefined,other:1},{tracks:2**53},{tracks:1048577,releases:1048577,lyrics_none:1048568},
+    {releases:0,releases_with_album_notes:0},{releases_with_album_notes:5},{album_artists:13,album_artists_without_bio_or_notes:11},
+    {album_artists_with_bio_or_notes:3},{missing_artist_tag:13},{tracks_with_producer:13},
+    {cover_references:13},{lyrics_none:2},{lyrics_embedded:6},{lyrics_timed:3},
+    {lyrics_sidecar_timed:5,lyrics_timed:8},{lyrics_embedded_timed:6,lyrics_timed:7}
+  ]) assert.throws(()=>parseCoverage(JSON.stringify({...snapshot,...patch})));
+}
+
+async function coverageView(p,root,action) {
+  const trigger = action('coverage'), choose = action('choose-coverage');
+  const view = root.locator('.org-coverage');
+  const notice = view.getByRole('status');
+  const selected = async (buffer,status) => {
+    const picker = p.waitForEvent('filechooser');
+    await choose.press('Enter');
+    await (await picker).setFiles({name:'private-marker.txt',mimeType:'text/plain',buffer});
+    await notice.filter({hasText:status}).waitFor();
+    assert.equal(await view.locator('input[type=file]').evaluate(i=>i.files.length),0);
+    assert(!(await root.textContent()).includes('private-marker'));
+  };
+  const check = async (label,value) => {
+    const term = view.getByText(label,{exact:true});
+    assert.equal(await term.evaluate(t=>t.nextElementSibling.textContent),value);
+  };
+  const size = async width => {
+    await p.setViewportSize({width,height:660});
+    assert(await p.locator('#panel').evaluate(d=>d.scrollWidth<=d.clientWidth+1));
+  };
+  const previous = p.viewportSize();
+  await trigger.press('Enter');
+  assert(await choose.evaluate(b=>b===document.activeElement));
+  await notice.filter({hasText:'No snapshot selected'}).waitFor();
+  await selected(Buffer.from(JSON.stringify(snapshot).padEnd(4096)),'Snapshot loaded');
+  for (const [label,value] of Object.entries({
+    'Missing title tag':'1 of 12','Artwork reference':'10 of 12',Songwriter:'7 of 12',Producer:'0 of 12',
+    'Timed lyrics':'4 of 12','Plain lyrics':'5 of 12','No lyrics':'3 of 12',
+    'Timed among embedded':'3 of 5','Timed among sidecars':'1 of 4',
+    'Releases with album notes':'2 of 4','With a biography or notes':'2 of 3'
+  })) await check(label,value);
+  await size(320);
+  await size(760);
+  await selected(Buffer.from(JSON.stringify(legacy)),'older snapshot');
+  await check('Songwriter','Not reported');
+  await check('Producer','Not reported');
+  await selected(Buffer.from(JSON.stringify({...snapshot,name:'private-marker'})),'Invalid snapshot');
+  assert.equal(await view.locator('dd').count(),0);
+  await selected(Buffer.from(JSON.stringify(snapshot).padEnd(4097)),'too large');
+  await selected(Buffer.from([0xff]),'Invalid snapshot');
+  await selected(Buffer.from(JSON.stringify(empty)),'Empty collection');
+  await check('Artwork reference','0 of 0');
+  // Delay the first read past a replacement. A late failure may neither
+  // replace newer totals nor turn a genuinely unreadable file into zeroes.
+  await view.locator('input[type=file]').evaluate(async (file,json)=>{
+    let fail;
+    const delayed = new Promise((_,reject)=>{fail=reject;});
+    const read = blob=>{
+      Object.defineProperty(file,'files',{configurable:true,value:[blob]});
+      const result = file.onchange();
+      delete file.files;
+      return result;
+    };
+    const pending = read({size:1,slice:()=>({arrayBuffer:()=>delayed})});
+    await read(new Blob([json]));
+    fail(new Error());
+    await pending;
+  },JSON.stringify(snapshot));
+  await check('Songwriter','7 of 12');
+  await notice.filter({hasText:'Snapshot loaded'}).waitFor();
+  await view.locator('input[type=file]').evaluate(async file=>{
+    Object.defineProperty(file,'files',{configurable:true,value:[{size:1,slice(){throw Error('private-marker');}}]});
+    await file.onchange();
+    delete file.files;
+  });
+  await notice.filter({hasText:'Could not read'}).waitFor();
+  assert.equal(await view.locator('dd').count(),0);
+  assert(!(await view.textContent()).includes('private-marker'));
+  await selected(Buffer.from(JSON.stringify(snapshot)),'Snapshot loaded');
+  await choose.press('Escape');
+  assert(await trigger.evaluate(b=>b===document.activeElement));
+  await trigger.press('Space');
+  await notice.filter({hasText:'No snapshot selected'}).waitFor();
+  assert.equal(await view.locator('dd').count(),0);
+  await action('close-coverage').click();
+  await p.setViewportSize(previous);
+  assert(await p.locator('audio').evaluate(a=>a.paused));
+}
 
 async function run() {
   const command = process.argv.slice(2);
+  await snapshotChecks();
+  if (command.length===1 && command[0]==='--coverage') {
+    console.log('Coverage snapshot validation passed');
+    return;
+  }
+  const {chromium} = require('playwright');
   assert(command.length, 'A disposable fixture command is required');
   const bridge = new Bridge(command);
   const send = bridge.call.bind(bridge);
@@ -119,6 +239,11 @@ async function run() {
     assert(narrowed.some(r=>r.field==='artist' && !r.filters.length));
     assert(narrowed.some(r=>r.field==='album' && r.filters[0]?.field==='artist' &&
       r.filters[0].value===artist.value && r.filters[0].op==='is'));
+    const beforeCoverage = calls.length;
+    await coverageView(p,root,action);
+    assert.equal(calls.length,beforeCoverage);
+    assert.equal(writes.length,0);
+    await total(artist.count);
     await click('change-filter');
     await root.getByLabel('Match condition').selectOption('has');
     await click('apply-filter');
@@ -236,7 +361,7 @@ async function run() {
       }
     } finally {bridge.close();}
   }
-  console.log('Organize facets, paging, live views, scope and confirmed edits passed');
+  console.log('Organize coverage, facets, paging, live views, scope and confirmed edits passed');
 }
 
 run().catch(()=>{console.error('Organize checks failed');process.exitCode=1;});
