@@ -290,7 +290,24 @@ async function run(browser){
     await sheet.getByRole('button',{name:'Cancel',exact:true}).click();
     assert.ok(await pause.isChecked());
     await sheet.locator('#historyClear').click();
+    // Simulate a crossed preference change before the storage event arrives.
+    const pref='mpx.history.v1';
+    const prior=await page.evaluate(key=>{
+      const previous=localStorage.getItem(key);
+      localStorage.setItem(key,'off:'+crypto.randomUUID());
+      return previous;
+    },pref);
     await sheet.getByRole('button',{name:'Confirm clear'}).click();
+    const warning=sheet.getByText(/Deletion is unconfirmed/);
+    await warning.waitFor();
+    await page.evaluate(([key,value])=>{
+      localStorage.setItem(key,value);
+      window.dispatchEvent(new StorageEvent('storage',{key}));
+    },[pref,prior]);
+    assert.ok(await warning.isVisible(),'Deletion warning lost on preference refresh');
+    await sheet.locator('#historyClear').click();
+    await sheet.getByRole('button',{name:'Confirm clear'}).click();
+    await warning.waitFor({state:'hidden'});
     await sheet.locator('#historyKeep:enabled:not(:checked)').waitFor();
     await sheet.locator('#historyStats').click();
     await sheet.getByText('No recorded listening time to show.').waitFor();

@@ -700,7 +700,9 @@ export function listening(audio,report=()=>{},journal=null,insights=null){
       hint('This player profile keeps one history for all libraries opened at this address. Anyone using the profile can view or export track details and listening times. Nothing syncs.'));
     const keep=check('Keep listening history',on=>on?'on':'off','historyKeep');
     const pause=check('Private session · pause until resumed',on=>on?'paused':'on','historyPause');
-    const message=hint(''),tools=node('div');
+    const message=hint(''),warning=hint(''),tools=node('div');
+    warning.setAttribute('role','alert');
+    warning.hidden=true;
     message.setAttribute('role','status');
     const out=button('Export JSON',()=>confirm(false),'historyExport');
     const clear=button('Clear history',()=>confirm(true),'historyClear');
@@ -769,15 +771,18 @@ export function listening(audio,report=()=>{},journal=null,insights=null){
           explain(button(remove?'Confirm clear':'Confirm export',()=>{
             if(!remove)return void show();
             dismiss();
+            warning.hidden=true;
             journal.change('clear').then(cleared=>{
-              if(!signal.aborted&&!cleared)message.textContent='Deletion is unconfirmed. Check storage and review the current history before confirming again.';
+              if(signal.aborted||cleared)return;
+              warning.textContent='Deletion is unconfirmed. Check storage and review the current history before confirming again.';
+              warning.hidden=false;
             });
           }),remove?'Confirm clear':'Confirm export',remove?
             'Erase history for all libraries opened at this address in this profile. Exported files stay on disk.':
             'Display the first page of private records so you can save or copy them.')));
       guide.index();
     }
-    body.append(message,row(stats,out,clear),tools);
+    body.append(message,warning,row(stats,out,clear),tools);
     journal.watch(()=>{
       dismiss();
       const {on,paused,error,changing}=journal.state;
