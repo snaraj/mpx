@@ -49,10 +49,13 @@ function origin(){
       assert(names.includes(name));
       const page=(after,count,index)=>request(()=>{
         assert.equal(name,'intervals');
-        assert.equal(count,251);
+        assert([251,501].includes(count));
+        if(index===0)(state.pageSizes??=[]).push(count);
         if(after)assert.equal(after.open,true);
-        return Array.from(staged[name],([k,v])=>[JSON.parse(k),v]).sort(([a],[b])=>cmp(a,b))
-          .filter(([k])=>!after||state.repeatPage||cmp(k,after.key)>0).slice(0,count).map(pair=>structuredClone(pair[index]));
+        const rows=Array.from(staged[name],([k,v])=>[JSON.parse(k),v]).sort(([a],[b])=>cmp(a,b))
+          .filter(([k])=>!after||state.repeatPage||cmp(k,after.key)>(state.overlap?-1:0)).slice(0,count);
+        if(state.reversePair)[rows[1],rows[2]]=[rows[2],rows[1]];
+        return rows.map(pair=>structuredClone(pair[index]));
       });
       return {
         get:key=>request(()=>staged[name].get(encode(key))),
@@ -435,7 +438,10 @@ async function retention(){
   assert.equal(pages,17);
   const source=Buffer.from(read('insights.js')).toString('base64');
   const {createInsights}=await import('data:text/javascript;base64,'+source);
+  assert.deepEqual(db.pageSizes,Array(17).fill(251));
+  db.pageSizes=[];
   const report=await q.log.summarize(createInsights,()=>true);
+  assert.deepEqual(db.pageSizes,Array(9).fill(501));
   assert.equal(report.plays,ids.size);
   assert.equal(report.listened_ms,4101000);
   assert.equal(report.repeats,4100);
@@ -452,6 +458,36 @@ async function retention(){
   await assert.rejects(q.log.exportPage());
   await assert.rejects(q.log.summarize(createInsights,()=>true));
   first.start_utc=stamp;
+  const saved=[...db.intervals];
+  db.intervals.clear();
+  // Same timestamp, repeated plays and adjacent interval numbers must
+  // remain correctly ordered across both page sizes.
+  for(const play of ['a','aa','é','🎧']){
+    for(let i=1;i<=501;i++){
+      db.intervals.set(JSON.stringify([stamp,play,i]),{...first,play,interval:i});
+    }
+  }
+  const same=await q.log.summarize(createInsights,()=>true);
+  assert.equal(same.plays,4);
+  assert.equal(same.intervals,2004);
+  const partial=await q.log.exportPage();
+  assert.equal(partial.count,250);
+  const nextPage=await q.log.exportPage(partial.next);
+  assert.equal(JSON.parse(nextPage.text).intervals[0].interval,251);
+  for(const fault of ['overlap','reversePair']){
+    db[fault]=true;
+    await assert.rejects(q.log.exportPage(partial.next));
+    await assert.rejects(q.log.summarize(createInsights,()=>true));
+    db[fault]=false;
+  }
+  for(const wrong of [[stamp,'a',1,0],[stamp,'a'],[stamp,'a','1'],[stamp,'b',1]]){
+    db.intervals.clear();
+    db.intervals.set(JSON.stringify(wrong),{...first,play:'a',interval:1});
+    await assert.rejects(q.log.exportPage());
+    await assert.rejects(q.log.summarize(createInsights,()=>true));
+  }
+  db.intervals.clear();
+  for(const [key,value] of saved)db.intervals.set(key,value);
   await q.log.change('on');
   await assert.rejects(q.log.summarize(createInsights,()=>true));
   db.full=true;

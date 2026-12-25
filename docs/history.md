@@ -96,5 +96,8 @@ Timestamps are estimates from the device clock. The player cannot establish
 hardware volume, physical audibility or whether someone was listening.
 
 The separate portable file player, command-line playback and other devices
-do not contribute. The summary reads local intervals in pages and uses memory
-proportional to distinct plays, ranked items and calendar days.
+do not contribute. Insights reads up to 500 intervals per page and checks
+consent at each boundary. JSON export keeps its 250-interval pages. Each
+read can fetch one extra row to detect another page. The summary still
+scans the full history, with memory proportional to distinct plays, ranked
+items and calendar days.
