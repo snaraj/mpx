@@ -326,10 +326,23 @@ impl<'a, R: BufRead> Frame<'a, R> {
                 };
                 // At most 32 products of a signed 33-bit sample and a signed
                 // 15-bit coefficient fit in i64, including the residual.
-                let mut sum = 0i64;
-                for (j, &factor) in coeff.iter().enumerate() {
-                    sum += factor * samples[pos - 1 - j];
-                }
+                // Check the history once. Short predictors cover all fixed
+                // orders, while longer LPC orders use the same exact dot product.
+                let history = &samples[pos - coeff.len()..pos];
+                let sum = match coeff {
+                    [] => 0,
+                    [a] => a * history[0],
+                    [a, b] => a * history[1] + b * history[0],
+                    [a, b, c] => a * history[2] + b * history[1] + c * history[0],
+                    [a, b, c, d] => {
+                        a * history[3] + b * history[2] + c * history[1] + d * history[0]
+                    }
+                    _ => coeff
+                        .iter()
+                        .zip(history.iter().rev())
+                        .map(|(c, s)| c * s)
+                        .sum(),
+                };
                 let sample = (sum >> shift) + residual;
                 require(fits(sample, width))?;
                 samples[pos] = sample;
@@ -431,6 +444,20 @@ fn stereo(samples: &mut [i64], block: usize, assignment: u8, depth: u32) -> Resu
     Ok(())
 }
 
+#[inline]
+fn interleave_stereo<const N: usize>(samples: &[i64], block: usize, offset: usize, out: &mut [u8]) {
+    let (left, right) = samples.split_at(block);
+    let end = offset + out.len() / (2 * N);
+    for ((l, r), dst) in left[offset..end]
+        .iter()
+        .zip(&right[offset..end])
+        .zip(out.chunks_exact_mut(2 * N))
+    {
+        dst[..N].copy_from_slice(&l.to_le_bytes()[..N]);
+        dst[N..].copy_from_slice(&r.to_le_bytes()[..N]);
+    }
+}
+
 /// Keep the checked metadata and buffered frame bytes on the same open input.
 /// A caller can decide whether the format fits its sink before decoding.
 pub(crate) struct Decoder<R> {
@@ -522,15 +549,22 @@ pub(crate) fn decode_frames(decoder: Decoder<impl Read>, output: &mut dyn Write)
         let mut offset = 0;
         while offset < block {
             let n = (block - offset).min(pcm.len() / stride);
-            let mut pos = 0;
-            for i in offset..offset + n {
-                for channel in 0..info.channels {
-                    let sample = samples[channel * block + i];
-                    pcm[pos..pos + bytes].copy_from_slice(&sample.to_le_bytes()[..bytes]);
-                    pos += bytes;
+            let out = &mut pcm[..n * stride];
+            // Interleave the common stereo layouts with fixed-width stores.
+            // Decoded samples have already passed the signed depth checks.
+            match (info.channels, bytes) {
+                (2, 2) => interleave_stereo::<2>(samples, block, offset, out),
+                (2, 3) => interleave_stereo::<3>(samples, block, offset, out),
+                _ => {
+                    for (i, dest) in out.chunks_exact_mut(stride).enumerate() {
+                        for (channel, slot) in dest.chunks_exact_mut(bytes).enumerate() {
+                            let sample = samples[channel * block + offset + i];
+                            slot.copy_from_slice(&sample.to_le_bytes()[..bytes]);
+                        }
+                    }
                 }
             }
-            output.write_all(&pcm[..pos]).map_err(|_| IO)?;
+            output.write_all(out).map_err(|_| IO)?;
             offset += n;
         }
         decoded = next;
@@ -607,6 +641,32 @@ mod tests {
         let mut pcm = Vec::new();
         assert!(decode(data, &mut pcm).is_err());
         assert!(pcm.is_empty());
+    }
+
+    #[test]
+    fn stereo_packing_keeps_sign_channels_and_partial_buffer_offsets() {
+        for (depth, bytes) in [(16, 2), (20, 3), (24, 3)] {
+            let limit = 1i64 << (depth - 1);
+            let block = 8_193;
+            let values = [-limit, -1, 0, 1, limit - 1];
+            let planes: Vec<_> = (0..block * 2).map(|n| values[n % values.len()]).collect();
+            let mut got = Vec::new();
+            let mut expected = Vec::new();
+            for i in 0..block {
+                for value in [planes[i], planes[block + i]] {
+                    expected.extend_from_slice(&value.to_le_bytes()[..bytes]);
+                }
+            }
+            for offset in (0..block).step_by(1021) {
+                let mut out = vec![0; (block - offset).min(1021) * bytes * 2];
+                match bytes {
+                    2 => interleave_stereo::<2>(&planes, block, offset, &mut out),
+                    _ => interleave_stereo::<3>(&planes, block, offset, &mut out),
+                }
+                got.extend_from_slice(&out);
+            }
+            assert!(expected == got, "incorrect {depth}-bit stereo packing");
+        }
     }
 
     #[test]

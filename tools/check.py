@@ -21,7 +21,7 @@ PUBLIC = {
              "architecture.md", "organizing.md", "portable.md", "storage.md", "ci.md", "listening-research.md",
              "macos.md", "ownership.md", "transfer.md", "verification.md", "cluster.md", "container.md", "threat-model.md"),
     "src": ("version.rs", "continuous.rs", "output.rs", "transport.rs",
-             "catalog.rs", "catalog_tests.rs", "codec.rs", "desktop.rs", "extra.rs", "flac.rs", "json.rs", "mac.rs", "main.rs", "organize.rs", "playlists.rs", "probe.rs", "room.rs", "runtime.rs", "scale_tests.rs", "storage.rs"),
+             "audio_tests.rs", "catalog.rs", "catalog_tests.rs", "codec.rs", "desktop.rs", "extra.rs", "flac.rs", "json.rs", "mac.rs", "main.rs", "organize.rs", "playlists.rs", "probe.rs", "room.rs", "runtime.rs", "scale_tests.rs", "storage.rs"),
     "src/mac": ("intake.rs", "tags.rs", "publish.rs", "choose.rs", "assets.rs", "bridge.rs", "native.rs", "objc.rs", "tasks.rs"),
     "src/probe": ("aac.rs", "aiff.rs", "ape.rs", "asf.rs", "flac.rs", "mp3.rs", "mp4.rs", "ogg.rs", "tests.rs", "wave.rs"),
     "src/runtime": ("activity.rs", "bootstrap.rs", "linux.rs", "proxy.rs", "tests.rs"),
@@ -33,7 +33,7 @@ PUBLIC = {
               "test_transfer.py", "test_runtime.py", "test_reconcile.py", "test_image.py", "recovery.cjs"),
     "tools": ("scale.py", "intake_transfer.py", "distribute.py", "rehearse.py", "recovery.py", "watch.py", "version.py", "preview.py", "flux_plan.py",
              "migrate.py", "portable.py", "bundle.py", "bench.py", "check.py", "delivery.sh", "client.cjs", "demo.py", "play", "play-cluster",
-              "transfer.py", "verify_audio.py"),
+              "transfer.py"),
     "packaging/android": ("AndroidManifest.xml", "PlayerActivity.java", "build.py"),
     "packaging/android/res/drawable": ("record.xml",),
     "packaging/android/res/xml": ("extraction.xml",),
@@ -118,6 +118,14 @@ def native(work, env, test=False):
                 verified.check_returncode()
                 if "1 passed;" not in verified.stdout:
                     raise SystemExit("Missing Mac file import test")
+                if shutil.which("ffmpeg", path=env["PATH"]):
+                    audio = subprocess.run(
+                        [out, "--ignored", "--exact", "--nocapture", "audio_tests::verify_audio"],
+                        cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True, timeout=120)
+                    print(audio.stdout, end="")
+                    audio.check_returncode()
+                    if "1 passed;" not in audio.stdout:
+                        raise SystemExit("Missing native audio verification")
         subprocess.run([out, "--ignored", "--nocapture", "synthetic_100k"], cwd=work, env=env, check=True)
         subprocess.run([out, "--ignored", "--nocapture", "full_catalog_100k"], cwd=work, env=env, check=True)
     return out
