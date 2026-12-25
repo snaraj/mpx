@@ -103,8 +103,9 @@ class Context{
   }
 }
 function rig(continuous){
-  const r={reads:[],hints:[],moves:[],errors:[],ticks:0,ends:0,routes:[]};
+  const r={reads:[],hints:[],moves:[],errors:[],ticks:0,ends:0,routes:[],played:[]};
   r.engine=continuous({
+    played(item,play,span,from,duration,age){r.played.push({item,play,span,from,duration,age});},
     route(ctx,output){
       r.routes.push('attach');
       return {input:output,silence:()=>r.routes.push('mute'),
@@ -167,7 +168,14 @@ async function single(continuous){
   assert.equal(ctx.nodes[0].buffer.channels,1);
   assert.equal(frames(ctx),72000);
   assert.equal(r.reads.length,1);
-  await ctx.to(ctx.nodes[0].at+.125);
+  assert.equal(r.played.length,0,'scheduling is not playback');
+  await ctx.to(ctx.nodes[0].at+.125,{tick:false});
+  e.drain(); // a mode change before the next clock tick
+  assert.equal(r.played.length,1);
+  await ctx.to(ctx.currentTime);
+  assert.equal(r.played.length,1,'the next tick must not recount drained frames');
+  assert.equal(r.played[0].from,.125);
+  assert.equal(r.played[0].duration,.125);
   assert.equal(r.ticks,1);
   assert.equal(e.seconds,.25);
   await ctx.to(ctx.nodes[0].end);
@@ -204,6 +212,8 @@ async function joins(continuous,rate,bits,middle=bits){
   assert.equal(r.reads.length,2);
   assert.equal(ctx.nodes.length,5);
   const before=e.seconds;
+  assert.equal(r.played.at(-1).item,b,'audible before the join reply');
+  assert(Math.abs(r.played.at(-1).duration-.125)<=1/rate);
   assert(e.adopt({...b}));
   assert(!e.transitioning&&!e.adopt(b));
   await flush();
@@ -228,6 +238,13 @@ async function joins(continuous,rate,bits,middle=bits){
   assert(!e.transitioning);
   contiguous(ctx.nodes,rate);
   await ctx.to(ctx.nodes.at(-1).end+1e-10);
+  const totals=new Map();
+  for(const {play,duration,from} of r.played){
+    const frames=totals.get(play)||0;
+    assert.equal(Math.round(from*rate),frames);
+    totals.set(play,frames+Math.round(duration*rate));
+  }
+  assert.deepEqual([...totals.values()],[rate+13,rate-17,rate+37,rate+37]);
   assert.equal(r.ends,1);
   assert.deepEqual(r.errors,[]);
   assert(!e.active);
@@ -381,6 +398,11 @@ async function controls(continuous){
   e.pause();
   assert.deepEqual(r.moves,[c]);
   assert(e.active&&e.paused&&e.transitioning&&e.seconds===.12);
+  assert.deepEqual(r.played.map(p=>[p.item.id,p.from,p.duration]),[
+    ['a',0,.25],['a',.25,.75],['c',0,.12]
+  ],'seeks, held reads and paused time must not advance history');
+  assert.equal(r.played[0].play,r.played[1].play);
+  assert.notEqual(r.played[0].play,r.played[2].play);
   e.seek(.5);
   r.next=b;
   e.resume();
@@ -423,6 +445,8 @@ async function loss(continuous){
   e.lease(Infinity);
   await flush();
   assert.deepEqual(r.moves,[],'renewal must not count a muted track');
+  assert.equal(r.played.length,1,'no rendered intervals beyond lease');
+  assert(Math.abs(r.played[0].duration-(.25-ctx.nodes[0].at))<=1/44100);
   assert(ctx.live()[0].at>3);
   await ctx.to(ctx.live()[0].at);
   assert.deepEqual(r.moves,[b]);

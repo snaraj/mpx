@@ -446,6 +446,21 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
     const elapsed=Math.max(0,Math.round((now-when)*rate));
     return Math.min(frames-1,tail,origin+elapsed);
   }
+  // Report only frames the context clock has crossed. The display cursor
+  // clamps to frames-1 and the next occurrence can already be running before
+  // its queue acknowledgement. Neither is a reliable measure of output.
+  function rendered(now,emit){
+    if(!run)return;
+    function sample(r){
+      const from=r.seen??r.origin;
+      const to=Math.min(r.tail,r.origin+Math.round((now-r.when)*rate));
+      if(to<=from)return;
+      r.seen=to;
+      emit(from/rate,(to-from)/rate,r.when+(from-r.origin)/rate,r.when);
+    }
+    if(run.previous)sample(run.previous);
+    sample(run);
+  }
   function location(){
     const frame=position();
     let index=0;
@@ -478,6 +493,7 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
     // A temporarily empty queue is not EOF. Require both the decoder's
     // successful return and the last source's natural completion.
     if(run!==r||r.nodes.size)return;
+    link?.drain?.();
     if(r.failure){
       closed=true;
       pause();
@@ -514,7 +530,9 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
       if(r.waiting||at<now+headroom){
         if(r.tail!==r.origin)waiting(r,true);
         if(run!==r){node.disconnect();return;}
-        r.previous=at>now?{origin:r.origin,when:r.when,tail:r.tail}:null;
+        if(r.tail!==r.origin)link?.drain?.();
+        r.previous=at>now?{origin:r.origin,when:r.when,tail:r.tail,seen:r.seen}:null;
+        r.seen=r.tail;
         r.origin=r.tail;
         at=r.when=anchor();
       }
@@ -575,7 +593,7 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
     if(resume)play();
   }
   return {
-    location,play,pause,get paused(){return !run;},
+    location,play,pause,rendered,get paused(){return !run;},
     get supplying(){
       return !!run&&!run.waiting&&run.nodes.size>0&&context.currentTime>=run.when&&context.currentTime<tailTime(run);
     },
@@ -597,7 +615,7 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
 // One clock per occurrence, even for adjacent copies of the same recording.
 // A prediction may own scheduled audio, but only its actual start can move
 // the cursor. The caller owns queue changes and acknowledges each move.
-export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fail,tick=()=>{}}){
+export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fail,tick=()=>{},played}){
   let live=null,level=1,expires=Infinity;
 
   function format(item,match){
@@ -626,8 +644,24 @@ export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fai
     param.setValueAtTime(now<s.until?level:0,now);
     if(s.until>now&&s.until<Infinity)param.setValueAtTime(0,s.until);
   }
+  // Drain both clocks in order before changing the gate or discarding
+  // sources. Never backfill time behind a muted or expired gain cutoff.
+  function drain(s){
+    if(!played||!s?.ready||s.paused)return;
+    const now=s.ctx.currentTime;
+    function sample(part){
+      part?.clock.rendered(now,(from,seconds,at,span)=>{
+        const duration=Math.min(seconds,s.until-at);
+        if(!level||duration<=0||s.ctx.state!=='running')return;
+        try{played(part.item,part.play,span,from,duration,now-at);}catch{}
+      });
+    }
+    sample(s.current);
+    sample(s.future);
+  }
   function volume(value){
     if(!Number.isFinite(value))return;
+    drain(live);
     level=Math.min(1,Math.max(0,value));
     if(live)gain(live);
   }
@@ -639,6 +673,7 @@ export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fai
     const now=s.ctx.currentTime;
     // The gain cutoff runs even with JS suspended. A successor starting
     // behind that cutoff was never heard. Requeue it before unmuting.
+    drain(s);
     const missed=span>0&&s.future?.at>=s.until&&s.future.at<=now;
     if(missed)withdraw(s);
     s.until=span>0?now+span:Math.min(s.until,now);
@@ -664,6 +699,7 @@ export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fai
   function stop(){
     const s=live;
     if(!s)return;
+    drain(s);
     live=null;
     clearInterval(s.timer);
     try{s.rack?.close();}catch{}
@@ -688,6 +724,7 @@ export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fai
   function observe(s){
     if(live!==s||s.paused||!s.ready)return;
     if(s.ctx.state&&s.ctx.state!=='running')return interrupted(s);
+    drain(s);
     if(s.ctx.currentTime>=s.until)return;
     const part=heard(s);
     if(part!==s.current){
@@ -717,8 +754,9 @@ export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fai
   function scheduleNext(s){
     if(s.future&&s.current.tail!==undefined)s.future.clock.play(s.current.tail);
   }
-  function occurrence(s,layout,seconds=0){
+  function occurrence(s,layout,seconds=0,play={}){
     const part={
+      play,drain:played?()=>drain(s):null,
       layout,budget:s.budget,
       get item(){return layout.entries[0].item;},
       scheduled(tail){
@@ -851,11 +889,12 @@ export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fai
     s.current.clock.close();
     withdraw(s);
     if(!s.paused)s.rack?.reset();
-    s.current=occurrence(s,s.current.layout,seconds);
+    s.current=occurrence(s,s.current.layout,seconds,s.current.play);
     if(!s.paused&&s.ready)play(s);
   }
   return {
     start,pause,resume,seek,stop,refresh,adopt,volume,lease,
+    drain:()=>drain(live),
     get active(){return !!live;},
     get paused(){return !live||live.paused;},
     get item(){return live?heard(live).item:null;},

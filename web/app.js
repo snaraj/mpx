@@ -1,4 +1,6 @@
 import {listening} from './sound.js';
+import {createInsights,renderInsights} from './insights.js';
+import {listeningHistory} from './history.js';
 import {continuous,queuePlan} from './gapless.js';
 import {savedItems,savedVersions,localAudio,localCover,audioUrl,save,rename,offlineControls,playbackCache,openPlaylistCopy} from './local.js';
 import {sleeve,dropSleeve,resetSleeves,labels,restored,saveLabels,shelfHint,primeShelf} from './visual.js';
@@ -142,9 +144,19 @@ const collection=lists({saveList:transfers.batch,call,panel,button,el,notify,com
 // acknowledgement is in flight. No third track is admitted before that ack.
 const temporary=playbackCache(queueDetail);
 let joining=null,nativeOnly=false,lastSeconds=0;
-const sound=listening(audio,notify);
+window.addEventListener('pagehide',()=>{copyRequest=null;stopOutput();temporary.clear();sound.pause();});
+// Selection and room position are never evidence of playback. The FLAC
+// scheduler supplies its own occurrence and applies its exact gain cutoff.
+const journal=listeningHistory(audio,path=>{
+  if(!current||(!isLocal&&(!ownsSource()||!state.playing||preparing)))return;
+  if(path==='media'&&(!nativeOnly||output.active||alignment||!audio.hasAttribute('src')||
+      !sound.mediaReady()||(!isLocal&&(!outputLease||remaining(outputLease)<=0))))return;
+  return {item:current,occurrence:loading,local:isLocal,repeat,shuffle,
+    playlist:isLocal?!!playingCopy:!!state.playlist};
+},notify);
+const sound=listening(audio,notify,journal,{createInsights,renderInsights});
 const output=continuous({
-  route:sound.route,
+  route:sound.route,played:journal.played,
   read:temporary.read,warm:temporary.warm,next:successor,
   tick(){
     checkOutput();
@@ -166,6 +178,7 @@ const output=continuous({
     updateControls();
   },
   fail(error,seconds,cursor){
+    journal.cut('interrupted');
     // A stream admitted for checked playback may have failed a CRC or
     // digest. Never reopen it via unchecked native playback. Device errors
     // also require an explicit retry against the confirmed occurrence.
@@ -184,15 +197,17 @@ const output=continuous({
 });
 const platform=mediaControls();
 function stopped(){return output.active?output.paused:audio.paused;}
-function stopOutput(){
+function stopOutput(reason='unknown'){
   platform.reset();
   joining=null;
   output.stop();
+  journal.stop(reason);
   temporary.warm(null);
 }
 function pauseOutput(){
   if(output.transitioning)stopOutput();
   else if(output.active)output.pause();
+  journal.stop('paused');
   temporary.warm(null);
   sound.pause();
 }
@@ -202,7 +217,6 @@ function outputSettings(){
   output.lease(seconds);
   sound.lease(seconds);
 }
-window.addEventListener('pagehide',()=>{copyRequest=null;stopOutput();temporary.clear();sound.pause();});
 const lyricClock={
   get currentTime(){return playhead();},
   set currentTime(value){seekTo(value);},
@@ -283,6 +297,7 @@ async function settleJoin(job){
     reconcileAfter=requestNumber;
     job.uncertain=true;
     output.stop();
+    journal.cut('interrupted');
     temporary.warm(null);
   }
 }
@@ -824,7 +839,7 @@ async function nativeSource(t,local,tick){
   return true;
 }
 async function load(t,local) {
-  stopOutput();
+  stopOutput('skipped');
   playingCopy=copyRequest=null;
   const tick=++loading;
   alignment=null;alignedSource='';cancelScrub();
@@ -984,6 +999,7 @@ function mediaControls(){
   });
   function seek(seconds){
     output.seek(seconds);
+    journal.cut('seek');
     // A seek can move the cursor while a decoder is still waiting for data.
     if(clock&&!clock.started)clock.initial=output.seconds;
   }
@@ -1014,6 +1030,7 @@ function alignPosition(){
   // engines need a second assignment once the time range becomes available.
   alignment=audio.readyState?null:{tick:loading,turn:state};
   if(seconds||audio.currentTime){
+    journal.beforeSeek();
     try{audio.currentTime=seconds;}
     catch{if(audio.readyState)notify('Seeking is unavailable for this recording.');}
   }
@@ -1080,7 +1097,7 @@ function seekTo(seconds){
     if(isLocal||ownsSource()){
       if(output.active)platform.seek(seconds);
       else if(!nativeOnly)lastSeconds=seconds;
-      else audio.currentTime=seconds;
+      else {journal.beforeSeek();audio.currentTime=seconds;}
       paintPosition();
     }
     else notify('Seek on the playing device with this server.');
@@ -1146,6 +1163,11 @@ async function apply(nextState,stamp,force=false,explicitPlay=false){
   if(stamp.number<=reconcileAfter||nextState.rev<state.rev||
      (nextState.rev===state.rev&&(nextState.position_seq??0)<(state.position_seq??0)))return;
   if(remaining(stamp)<=0){checkOutput();return;}
+  // Take the final media sample before releasing the old owner's lease.
+  if(!isLocal&&ownsSource()&&nativeOnly&&(!sameTurn(state,nextState)||!nextState.playing)){
+    journal.stop(audio.ended?'ended':nextState.owner&&nextState.owner!==id?'handoff':
+      !nextState.playing?'paused':'skipped');
+  }
   if(!isLocal||force)confirmOutput(nextState,stamp);
   if(!isLocal||force)outputSettings();
   if(joining?.uncertain&&sameTurn(nextState,joining.turn)){
@@ -1205,7 +1227,7 @@ async function apply(nextState,stamp,force=false,explicitPlay=false){
   const replace=force||isLocal||!loadedTurn();
   if(replace||!ownsTurn()||pendingEnd)sound.pause();
   if(replace||state.owner!==id||pendingEnd){
-    stopOutput();
+    stopOutput(pendingEnd?'ended':isLocal?'skipped':state.owner!==id?'handoff':'skipped');
     if(state.owner!==id)temporary.clear();
   }else if(!ownsTurn())pauseOutput();
   else if(output.active&&!joining)output.refresh();
@@ -1345,6 +1367,7 @@ async function toggle(session=null){
   if(joining){
     joining.pause=true;
     output.stop();
+    journal.cut('paused');
     temporary.warm(null);
     updateControls();
     return;
@@ -1549,7 +1572,14 @@ const openOrganizer=organize({panel,button,el,call,select,notify,items:()=>items
     return items;
   }});
 $('organize').onclick=()=>view==='saved'?notify('Choose Collection to organize the full library.'):openOrganizer();
+// Attribute all output through the click to the old mode. This samples
+// the clocks without changing the scheduled successor or play identity.
+function splitMode(){
+  output.drain();
+  journal.splitMode();
+}
 $('shuffle').onclick=()=>{
+  splitMode();
   shuffle=!shuffle;
   shuffled=[];
   output.refresh();
@@ -1557,6 +1587,7 @@ $('shuffle').onclick=()=>{
   notify(shuffle?'Shuffle album on':'Shuffle off');
 };
 $('repeat').onclick=()=>{
+  splitMode();
   repeat=repeat==='off'?'album':repeat==='album'?'one':'off';
   const label={off:'Repeat off',album:'Repeat album',one:'Repeat one'}[repeat];
   output.refresh();
@@ -1578,6 +1609,7 @@ $('mute').onclick=()=>{
 };
 audio.onvolumechange=()=>{
   outputSettings();
+  if(output.active&&(audio.muted||!audio.volume))journal.cut('interrupted');
   const quiet=audio.muted||!audio.volume;
   icon($('mute'),quiet?'muted':'volume');
   attr($('mute'),'label',quiet?'Unmute':'Mute');

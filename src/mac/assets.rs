@@ -38,8 +38,11 @@ pub(super) fn get(
             }
             ("text/html; charset=utf-8", Cow::Owned(html))
         }
+        "insights.css" => (CSS, Cow::Borrowed(include_str!("../../web/insights.css"))),
         "sound.css" => (CSS, Cow::Borrowed(include_str!("../../web/sound.css"))),
         "guide.js" => (JS, Cow::Borrowed(include_str!("../../web/guide.js"))),
+        "history.js" => (JS, Cow::Borrowed(include_str!("../../web/history.js"))),
+        "insights.js" => (JS, Cow::Borrowed(include_str!("../../web/insights.js"))),
         "sound.js" => (JS, Cow::Borrowed(include_str!("../../web/sound.js"))),
         "profiles.js" => (JS, Cow::Borrowed(include_str!("../../web/profiles.js"))),
         "dsp.js" => (JS, Cow::Borrowed(include_str!("../../web/dsp.js"))),
@@ -252,6 +255,8 @@ mod tests {
 
         for (name, source, both) in [
             ("app.js", Source::Hosted, true),
+            ("history.js", Source::Folder, true),
+            ("insights.js", Source::Folder, true),
             ("local.js", Source::Folder, true),
             ("bridge.js", Source::Hosted, true),
             ("sources.js", Source::Hosted, true),
@@ -304,6 +309,7 @@ mod tests {
         assert!(POLICY.contains("frame-ancestors 'none'"));
         assert!(!POLICY.contains("unsafe-"));
         for path in [
+            "insights.css",
             "sound.css",
             "style.css",
             "lists.css",
@@ -329,6 +335,8 @@ mod tests {
         let app = player().unwrap();
         for path in [
             "sound.js",
+            "history.js",
+            "insights.js",
             "explore.js",
             "lists.js",
             "local.js",
