@@ -89,7 +89,7 @@ fn execute() -> Result<()> {
             Ok(())
         }
         "-h" | "--help" => {
-            println!("MPX {VERSION}\n  decode-flac      stdin FLAC to stdout integer PCM\n  join-flac FILE...    matching FLAC files to continuous stdout PCM\n  index MEDIA DIRECTORY [--defer-hash]\n  serve DIRECTORY\n  open [DIRECTORY]     macOS\n  start | check | health | scan | proxy     Linux container");
+            println!("MPX {VERSION}\n  decode-flac      stdin FLAC to stdout integer PCM\n  join-flac FILE...    matching FLAC files to continuous stdout PCM\n  index MEDIA DIRECTORY [--defer-hash]\n  coverage INDEX_DIR   aggregate catalog counts only\n  serve DIRECTORY\n  open [DIRECTORY]     macOS\n  start | check | health | scan | proxy     Linux container");
             #[cfg(target_os = "macos")]
             println!("  output-info     current output formats and rates\n  play-native FILE...     same-format local FLAC on current output");
             Ok(())
@@ -109,6 +109,11 @@ fn execute() -> Result<()> {
             let dir = parent.join(path.file_name().ok_or("invalid")?);
             storage::state_dir(&dir)?;
             scan(&dir, &source, args.len() == 4)?;
+            Ok(())
+        }
+        "coverage" if args.len() == 2 => {
+            let counts = extra::coverage(Path::new(&args[1]))?;
+            println!("{}", counts.stringify());
             Ok(())
         }
         "serve" if args.len() == 2 => runtime::run(

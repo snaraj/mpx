@@ -62,6 +62,23 @@ The connected recording view also looks for album notes on up to 32 other tracks
 
 LRC line timestamps support offsets, repeated times and simultaneous lines. Enhanced LRC markers such as `<00:12.50>` can highlight individual words where the file supplies their times. Select a line to seek when the same recording is playing on this device. Plain text remains readable without timing.
 
+## Check collection coverage locally
+
+Run `mpx coverage INDEX_DIR` with the existing private index directory and its media root available. The command prints one JSON object of integer counts after the whole catalog passes. It does not print names, paths, text or identifiers. Keep even these totals private. It reads catalog metadata, Organize edits and eligible local lyric files without preparing audio, writing hashes or changing the collection.
+
+| Counts | Meaning |
+| --- | --- |
+| `tracks`, `releases`, `cover_references` | Published copies, distinct catalog releases and copies referencing artwork. Shared artwork counts once per copy. The image bytes are not checked. |
+| `missing_title_tag`, `missing_artist_tag`, `missing_album_tag` | Copies without a nonblank value in that tag after Organize edits. A filename, folder, performer or inherited display label cannot fill a missing tag. |
+| `lyrics_any`, `lyrics_none`, `lyrics_embedded`, `lyrics_sidecar` | One result per copy using the connected view’s preference above, excluding device imports. A timed sidecar can win over plain embedded text. |
+| `lyrics_timed`, `lyrics_embedded_timed`, `lyrics_sidecar_timed` | Subsets of the selected lyrics with a recognized LRC line time and lyric text. Headers and empty cues alone do not count. |
+| `releases_with_album_notes` | Distinct releases with recognized album notes on any indexed copy, including copies beyond the recording view’s sibling window. |
+| `album_artists`, `album_artists_with_bio_or_notes`, `album_artists_without_bio_or_notes` | Distinct nonblank primary album artist labels after edits and fallbacks, trimmed and lowercased. A label qualifies if any copy carrying it has a recognized artist biography or note. These labels can include “Unknown artist” and do not identify unique people. |
+
+Run after indexing finishes and keep the source stable. Coverage measures the published catalog only. It cannot reconstruct files skipped during indexing or verify the source tree. Sibling lyrics are read live using the player’s size, decoding and fallback rules. There is no collection-wide snapshot of those files.
+
+The command reads 32 summaries at a time and one copy’s detail and lyric result at a time alongside the normal in-memory index. It allows up to 1,048,576 distinct keys each for releases and album artists, with 64 MiB of key text combined. A failed catalog read, incomplete traversal, pending bootstrap, damaged edits, detected catalog or edit change, or exceeded limit returns a nonzero exit with no partial report.
+
 ## Limits
 
 - The interface shows 40 tracks per page and accepts up to 24 filters, 32 saved views per source and 32 values per edit. The service returns up to 200 facet entries. Use the column's Find box to surface less frequent values.

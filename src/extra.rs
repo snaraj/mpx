@@ -1,8 +1,10 @@
 //! Read-only metadata operations. Links are returned as text, never resolved.
+use crate::catalog::{string, Engine};
 use crate::json::{object, Value};
-use crate::Result;
-use std::collections::{BTreeSet, HashSet};
+use crate::{storage, Result};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::Ipv6Addr;
+use std::path::Path;
 use std::rc::Rc;
 
 const MAX_LYRICS: usize = 256 * 1024;
@@ -344,6 +346,16 @@ fn credit(key: &str) -> Option<&'static str> {
     })
 }
 
+fn biography(key: &str) -> bool {
+    matches!(key, "artistbio" | "artistbiography" | "biography" | "bio")
+}
+
+fn artist_note(key: &str, value: &str) -> bool {
+    matches!(key, "artistnotes" | "artistdescription" | "artistcomment")
+        && value.len() <= 8192
+        && !value.contains('\0')
+}
+
 pub fn artist(name: &str, records: impl Iterator<Item = Value>) -> Result<Value> {
     if name.chars().nth(1024).is_some() || name.contains('\0') {
         return Err("invalid");
@@ -408,14 +420,12 @@ pub fn artist(name: &str, records: impl Iterator<Item = Value>) -> Result<Value>
                 at.tag += 1;
                 let value = raw.trim_matches(space);
                 match key.as_str() {
-                    "artistbio" | "artistbiography" | "biography" | "bio" => {
+                    key if biography(key) => {
                         if bio.as_ref().is_none_or(|(p, _)| &at < p) {
                             bio = Some((at.clone(), value.chars().take(8192).collect()));
                         }
                     }
-                    "artistnotes" | "artistdescription" | "artistcomment"
-                        if value.len() <= 8192 && !value.contains('\0') =>
-                    {
+                    key if artist_note(key, value) => {
                         notes.add(&at, value);
                     }
                     "artisturl" | "artistwebsite" | "website" | "url" | "woar" | "www" => {
@@ -468,9 +478,406 @@ pub fn artist(name: &str, records: impl Iterator<Item = Value>) -> Result<Value>
     Ok(result)
 }
 
+// The engine can reload snapshots between requests. Pin both files even for
+// metadata-only edits that leave the search labels and row count unchanged.
+fn coverage_stamp(dir: &Path) -> Result<(String, Option<String>)> {
+    match dir.join(".mpx-bootstrap").symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err(storage::CHANGED),
+    }
+    let stamp = |name: &str| {
+        let file = storage::private_file(&dir.join(name))?;
+        Ok(storage::signature(
+            &file.metadata().map_err(|_| storage::IO)?,
+        ))
+    };
+    let edits = match stamp("organize.mpx") {
+        Err("missing") => None,
+        other => Some(other?),
+    };
+    Ok((stamp("library.mpx")?, edits))
+}
+
+#[derive(Default)]
+struct Coverage {
+    tracks: usize,
+    covers: usize,
+    embedded: usize,
+    sidecar: usize,
+    embedded_timed: usize,
+    sidecar_timed: usize,
+    missing_title: usize,
+    missing_artist: usize,
+    missing_album: usize,
+    releases: HashMap<String, bool>,
+    artists: HashMap<String, bool>,
+    key_bytes: usize,
+}
+
+impl Coverage {
+    fn mark(
+        map: &mut HashMap<String, bool>,
+        bytes: &mut usize,
+        key: &str,
+        found: bool,
+    ) -> Result<()> {
+        if let Some(flag) = map.get_mut(key) {
+            *flag |= found;
+        } else {
+            *bytes = bytes.checked_add(key.len()).ok_or("range")?;
+            if map.len() >= MAX_RELEASES || *bytes > 64 << 20 {
+                return Err("range");
+            }
+            map.try_reserve(1).map_err(|_| storage::IO)?;
+            map.insert(key.to_owned(), found);
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, detail: &Value, lyrics: &Value) -> Result<()> {
+        let tags = detail.get("tags").ok_or(storage::IO)?;
+        match tags {
+            Value::Null => {}
+            Value::Object(map) => {
+                for values in map.values() {
+                    let values = values.as_array().ok_or(storage::IO)?;
+                    if values.iter().any(|v| v.as_str().is_none()) {
+                        return Err(storage::IO);
+                    }
+                }
+            }
+            _ => return Err(storage::IO),
+        }
+        // Summary labels may come from a file name, parent folder or another tag.
+        let missing = |key| {
+            !tags
+                .get(key)
+                .and_then(Value::as_array)
+                .is_some_and(|a| strings(a).next().is_some())
+        };
+        self.missing_title += missing("title") as usize;
+        self.missing_artist += missing("artist") as usize;
+        self.missing_album += missing("album") as usize;
+        self.covers += match detail.get("cover") {
+            Some(Value::Str(_)) => 1,
+            Some(Value::Null) => 0,
+            _ => return Err(storage::IO),
+        };
+        let mut notes = Vec::new();
+        album_notes(tags, &mut notes);
+        let release = string(detail, "release")?;
+        if release.is_empty() || release.len() > 64 {
+            return Err(storage::IO);
+        }
+        Self::mark(
+            &mut self.releases,
+            &mut self.key_bytes,
+            release,
+            !notes.is_empty(),
+        )?;
+        let artist = string(detail, "album_artist")?.trim().to_lowercase();
+        if !artist.is_empty() {
+            let info = fields(tags).any(|(key, values)| {
+                strings(values).any(|v| biography(&key) || artist_note(&key, v.trim_matches(space)))
+            });
+            Self::mark(&mut self.artists, &mut self.key_bytes, &artist, info)?;
+        }
+        let text = string(lyrics, "text")?;
+        match string(lyrics, "source")? {
+            "embedded" => {
+                self.embedded += 1;
+                self.embedded_timed += timed(text) as usize;
+            }
+            "sidecar" => {
+                self.sidecar += 1;
+                self.sidecar_timed += timed(text) as usize;
+            }
+            "none" if text.is_empty() => {}
+            _ => return Err(storage::IO),
+        }
+        self.tracks += 1;
+        Ok(())
+    }
+
+    fn counts(self) -> Value {
+        let noted = self.releases.values().filter(|&&v| v).count();
+        let described = self.artists.values().filter(|&&v| v).count();
+        let any = self.embedded + self.sidecar;
+        object([
+            ("tracks", self.tracks.into()),
+            ("releases", self.releases.len().into()),
+            ("cover_references", self.covers.into()),
+            ("lyrics_any", any.into()),
+            ("lyrics_none", (self.tracks - any).into()),
+            ("lyrics_embedded", self.embedded.into()),
+            ("lyrics_sidecar", self.sidecar.into()),
+            (
+                "lyrics_timed",
+                (self.embedded_timed + self.sidecar_timed).into(),
+            ),
+            ("lyrics_embedded_timed", self.embedded_timed.into()),
+            ("lyrics_sidecar_timed", self.sidecar_timed.into()),
+            ("missing_title_tag", self.missing_title.into()),
+            ("missing_artist_tag", self.missing_artist.into()),
+            ("missing_album_tag", self.missing_album.into()),
+            ("releases_with_album_notes", noted.into()),
+            ("album_artists", self.artists.len().into()),
+            ("album_artists_with_bio_or_notes", described.into()),
+            (
+                "album_artists_without_bio_or_notes",
+                (self.artists.len() - described).into(),
+            ),
+        ])
+    }
+}
+
+/// Local CLI only. Do not prepare audio, request contextual siblings, build
+/// facets or emit any result before checking the entire traversal.
+pub fn coverage(path: &Path) -> Result<Value> {
+    let dir = path.canonicalize().map_err(|_| storage::IO)?;
+    let stamp = coverage_stamp(&dir)?;
+    let engine = Engine::open(&dir)?;
+    engine.source()?;
+    let expected = engine.count();
+    if expected == 0 {
+        // Empty search replies cannot signal a failed overlay read.
+        crate::organize::Overlay::load(&std::sync::Mutex::default(), &dir, |_| None)?;
+    }
+    let totals = read_coverage(expected, |req| engine.request(req))?;
+    engine.source()?;
+    if engine.count() != expected || coverage_stamp(&dir)? != stamp {
+        return Err(storage::CHANGED);
+    }
+    Ok(totals.counts())
+}
+
+fn read_coverage(
+    expected: usize,
+    mut request: impl FnMut(&Value) -> Result<Value>,
+) -> Result<Coverage> {
+    let mut totals = Coverage::default();
+    let mut generation = None;
+    let mut after = 0u64;
+    loop {
+        let page = request(&object([
+            ("op", "search".into()),
+            ("after", after.into()),
+            ("limit", 32usize.into()),
+        ]))?;
+        let rows = page
+            .get("items")
+            .and_then(Value::as_array)
+            .ok_or(storage::IO)?;
+        for row in rows {
+            let seq = row.get("seq").and_then(Value::as_u64).ok_or(storage::IO)?;
+            let revision = (
+                string(row, "catalog_generation")?,
+                page.get("display_generation"),
+            );
+            let pinned =
+                generation.get_or_insert_with(|| (revision.0.to_owned(), revision.1.cloned()));
+            if seq <= after
+                || totals.tracks >= expected
+                || row.get("source_tags_only").is_some()
+                || pinned.0 != revision.0
+                || pinned.1.as_ref() != revision.1
+            {
+                return Err(storage::CHANGED);
+            }
+            let id = string(row, "id")?;
+            let detail = request(&object([("op", "detail".into()), ("track", id.into())]))?;
+            if detail.get("source_tags_only").is_some()
+                || ["id", "seq", "version", "release", "album_artist", "cover"]
+                    .iter()
+                    .any(|k| row.get(k) != detail.get(k))
+            {
+                return Err(storage::CHANGED);
+            }
+            let lyrics = request(&object([
+                ("op", "lyrics".into()),
+                ("track", id.into()),
+                ("version", string(row, "version")?.into()),
+                ("prefer_timed", true.into()),
+            ]))?;
+            totals.add(&detail, &lyrics)?;
+            after = seq;
+        }
+        match page.get("next") {
+            Some(Value::Null) => break,
+            Some(v) if !rows.is_empty() && v.as_u64() == Some(after) => {}
+            _ => return Err(storage::CHANGED),
+        }
+    }
+    if totals.tracks != expected {
+        return Err(storage::CHANGED);
+    }
+    Ok(totals)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Library(std::path::PathBuf);
+
+    impl Library {
+        fn new() -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let path =
+                std::env::temp_dir().join(format!("mpx-coverage-{}", storage::nonce().unwrap()));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .unwrap();
+            let root = path.canonicalize().unwrap();
+            storage::subdir(&root.join("source")).unwrap();
+            storage::subdir(&root.join("index")).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for Library {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn coverage_counts_only_and_does_not_prepare_deferred_tracks() {
+        use crate::catalog_tests::flac;
+        use std::fs;
+        let library = Library::new();
+        let dir = library.0.join("index");
+        let media = library.0.join("source");
+        for i in 0..34 {
+            let mut tags = vec![
+                "ALBUM=Private",
+                "ARTIST=Credit",
+                "ALBUMARTIST=Group",
+                "TITLE=Song",
+            ];
+            match i {
+                0 => tags.push("LYRICS=[00:02.00]Cue"),
+                1 => tags.push("LYRICS=Plain"),
+                2 => tags.push("LYRICS=[ar:Credit]\nUntimed"),
+                32 | 33 => tags.extend(["LINER_NOTES=Text", "ARTIST_BIO=Story"]),
+                _ => {}
+            }
+            fs::write(media.join(format!("{i:02}.flac")), flac(&tags, i < 2)).unwrap();
+        }
+        fs::write(media.join("01.lrc"), "[00:01]Sibling").unwrap();
+        fs::write(media.join("03.LRC"), "Plain").unwrap();
+        fs::write(
+            media.join("inferred.flac"),
+            flac(&["PERFORMER=Other", "COMMENT=Text"], false),
+        )
+        .unwrap();
+        assert_eq!(crate::catalog::scan(&dir, &media, true), Ok(35));
+        let before = coverage_stamp(&dir).unwrap();
+        let expected = crate::json::parse(
+            r#"{
+            "tracks":35,"releases":2,"cover_references":2,
+            "lyrics_any":4,"lyrics_none":31,"lyrics_embedded":2,"lyrics_sidecar":2,
+            "lyrics_timed":2,"lyrics_embedded_timed":1,"lyrics_sidecar_timed":1,
+            "missing_title_tag":1,"missing_artist_tag":1,"missing_album_tag":1,
+            "releases_with_album_notes":1,"album_artists":2,
+            "album_artists_with_bio_or_notes":1,"album_artists_without_bio_or_notes":1
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(coverage(&dir), Ok(expected));
+        assert_eq!(coverage_stamp(&dir).unwrap(), before);
+        assert!(fs::read_dir(dir.join("verified")).unwrap().next().is_none());
+        // Simulate a short last page and a revision switch without a racy writer.
+        let engine = Engine::open(&dir).unwrap();
+        for truncate in [true, false] {
+            let result = read_coverage(engine.count(), |req| {
+                let mut page = engine.request(req)?;
+                if string(req, "op")? == "search"
+                    && req.get("after").and_then(Value::as_u64) != Some(0)
+                {
+                    let Value::Object(ref mut fields) = page else {
+                        unreachable!()
+                    };
+                    if truncate {
+                        fields.insert("items".into(), Value::Array(Vec::new()));
+                    } else {
+                        fields.insert("display_generation".into(), "changed".into());
+                    }
+                }
+                Ok(page)
+            });
+            assert!(matches!(result, Err(storage::CHANGED)));
+        }
+        fs::remove_file(media.join("inferred.flac")).unwrap();
+        assert!(coverage(&dir).is_err());
+    }
+
+    #[test]
+    fn coverage_distinguishes_empty_catalog_from_missing_or_unreadable_state() {
+        let library = Library::new();
+        let dir = library.0.join("index");
+        assert!(coverage(&dir).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        assert_eq!(
+            crate::catalog::scan(&dir, &library.0.join("source"), true),
+            Ok(0)
+        );
+        assert_eq!(coverage(&dir), Ok(Coverage::default().counts()));
+        storage::store(&dir.join("organize.mpx"), b"bad edits").unwrap();
+        assert!(coverage(&dir).is_err());
+    }
+
+    #[test]
+    fn coverage_respects_edits_and_rejects_partial_or_damaged_state() {
+        let library = Library::new();
+        let dir = library.0.join("index");
+        let media = library.0.join("source");
+        let data = crate::catalog_tests::flac(&["ARTIST_NOTES=Text", "ARTIST=Group"], false);
+        std::fs::write(media.join("name.flac"), data).unwrap();
+        assert_eq!(crate::catalog::scan(&dir, &media, true), Ok(1));
+        let initial = coverage(&dir).unwrap();
+        assert_eq!(initial.get("missing_title_tag"), Some(&1usize.into()));
+        assert_eq!(
+            initial.get("album_artists_with_bio_or_notes"),
+            Some(&1usize.into())
+        );
+
+        let engine = Engine::open(&dir).unwrap();
+        let preview = engine
+            .request(&object([
+                ("op", "organize".into()),
+                ("field", "title".into()),
+            ]))
+            .unwrap();
+        let edit = object([
+            ("field", "title".into()),
+            ("mode", "set".into()),
+            ("values", list(&["Private"])),
+            ("revision", preview.get("revision").unwrap().clone()),
+            ("total", 1usize.into()),
+        ]);
+        engine
+            .request(&object([
+                ("op", "organize".into()),
+                ("field", "title".into()),
+                ("edit", edit),
+            ]))
+            .unwrap();
+        assert_eq!(
+            coverage(&dir).unwrap().get("missing_title_tag"),
+            Some(&0usize.into())
+        );
+
+        storage::store(&dir.join(".mpx-bootstrap"), b"pending").unwrap();
+        assert_eq!(coverage(&dir), Err(storage::CHANGED));
+        std::fs::remove_file(dir.join(".mpx-bootstrap")).unwrap();
+        storage::store(&dir.join("organize.mpx"), b"bad edits").unwrap();
+        assert!(coverage(&dir).is_err());
+        std::fs::remove_file(dir.join("organize.mpx")).unwrap();
+        storage::store(&dir.join("library.mpx"), b"truncated").unwrap();
+        assert!(coverage(&dir).is_err());
+    }
 
     fn list(items: &[&str]) -> Value {
         Value::Array(items.iter().copied().map(Value::from).collect())

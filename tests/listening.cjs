@@ -391,6 +391,12 @@ async function compareProfiles(browser){
         raw.getInt16(4*i+channel,true)/32768));
       const A=flat(),B={...flat(),enabled:true,preamp:-6};
       const match=await compareLevels(channels,rate,A,B);
+      // Check trims before a bad value can reach the offline graph.
+      if(!Number.isFinite(match?.A))throw Error('Level match A trim is not finite');
+      if(Math.abs(match.A+6)>=1e-5)
+        throw Error('Level match A trim '+match.A+' dB, expected -6 dB with absolute error < 1e-5 dB');
+      if(!Number.isFinite(match.B))throw Error('Level match B trim is not finite');
+      if(match.B!==0)throw Error('Level match B trim '+match.B+' dB, expected unchanged (0 dB)');
       const ctx=new OfflineAudioContext(2,frames,rate);
       const graph=rack(ctx,ctx.destination,{...A,enabled:true,matchDb:match.A});
       const input=ctx.createBufferSource();
@@ -400,11 +406,21 @@ async function compareProfiles(browser){
       input.start();
       const rendered=await ctx.startRendering();
       graph.close();
-      let max=0;
-      for(let c=0;c<2;c++){
-        const out=rendered.getChannelData(c);
-        channels[c].forEach((v,i)=>{max=Math.max(max,Math.abs(out[i]-v*10**(-6/20)));});
+      // Scan in frame order. Report only error magnitude and zero-based location.
+      const output=channels.map((_,c)=>rendered.getChannelData(c));
+      const gain=10**(-6/20),limit=1e-6;
+      let peak=0,firstChannel=-1,firstIndex=-1;
+      for(let i=0;i<frames;i++){
+        for(let c=0;c<2;c++){
+          const error=Math.abs(output[c][i]-channels[c][i]*gain);
+          if(!Number.isFinite(error))
+            throw Error('Level match nonfinite sample error at channel '+c+', index '+i);
+          if(error>=limit&&firstIndex===-1){firstChannel=c;firstIndex=i;}
+          peak=Math.max(peak,error);
+        }
       }
+      if(peak>=limit)throw Error('Level match peak absolute sample error '+peak+' must be < '+limit+
+        ', first mismatch at channel '+firstChannel+', index '+firstIndex);
       const silent=channels.map(()=>new Float32Array(frames));
       const refused=await compareLevels(silent,rate,A,B).then(()=>false,()=>true);
       const stopped=await compareLevels(channels,rate,A,B,()=>false).then(()=>false,()=>true);
@@ -452,8 +468,7 @@ async function compareProfiles(browser){
       click('soundPower');
       const restored=!sheet.textContent.includes('Trim active')&&!sheet.querySelector('#soundPower').checked;
       line.close();sheet.close();
-      return {correct:Math.abs(match.A+6)<1e-5&&match.B===0&&max<1e-6,
-        stopped,refused,rejected,proposal,applied,switched,restored,interrupted,cleared};
+      return {stopped,refused,rejected,proposal,applied,switched,restored,interrupted,cleared};
     },new Uint8Array(files.pcm.subarray(0,44100*3*4)));
     for(const [name,value] of Object.entries(checks))assert.ok(value,'Level match '+name);
   }finally{await context.close();}

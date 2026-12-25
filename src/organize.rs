@@ -517,8 +517,21 @@ impl Inheritance {
     }
 }
 
+// Cache only the displayed buckets. Selection revision already binds the
+// snapshot, overlay, filter intent and exact row membership. The page cursor
+// and page size change IDs, never bucket counts. Four pages cost at most
+// 4 * TOP bounded labels plus their counts and object overhead.
+struct Buckets {
+    revision: String,
+    field: String,
+    find: String,
+    values: Value,
+}
+
 #[derive(Default)]
 pub struct Organizer {
+    snapshot_generation: Option<String>,
+    buckets: Mutex<Vec<Buckets>>,
     ids: Pool,
     inheritance: Vec<Inheritance>,
     fields: BTreeMap<String, Column>,
@@ -533,6 +546,16 @@ impl Organizer {
         Self::default()
     }
 
+    // The immutable catalog already verifies every frame and computes a
+    // generation over the ordered frame checksums. Standalone organizers
+    // have no such authority and must fingerprint every addition themselves.
+    pub(crate) fn for_snapshot(generation: &str) -> Self {
+        Self {
+            snapshot_generation: Some(generation.into()),
+            ..Self::new()
+        }
+    }
+
     // Attach only after the catalog and facet rows are in the same ID order.
     pub(crate) fn share_cache(&mut self, cache: &Arc<Mutex<Cache>>) {
         self.cache = Arc::clone(cache);
@@ -541,6 +564,9 @@ impl Organizer {
     // A bounded hash chain ties previews to this catalog even in standalone
     // use without a library file. Component lengths prevent ambiguous joins.
     fn fingerprint(&mut self, value: &str) {
+        if self.snapshot_generation.is_some() {
+            return;
+        }
         self.fingerprint
             .extend_from_slice(&(value.len() as u32).to_le_bytes());
         self.fingerprint.extend_from_slice(value.as_bytes());
@@ -1129,7 +1155,13 @@ impl Organizer {
         // facet find are presentation controls, not part of the selection.
         let mut binding = object([
             ("catalog", catalog.into()),
-            ("index", sha256(&self.fingerprint).into()),
+            (
+                "index",
+                self.snapshot_generation
+                    .clone()
+                    .unwrap_or_else(|| sha256(&self.fingerprint))
+                    .into(),
+            ),
             ("overlay", state.revision.as_str().into()),
             ("query", query.into()),
             ("filters", Value::Array(filters.to_vec())),
@@ -1151,6 +1183,35 @@ impl Organizer {
     }
 
     fn facet(&self, state: &Overlay, selection: &Selection, view: &View) -> Value {
+        let hit = |b: &Buckets| {
+            b.revision == selection.revision && b.field == view.field && b.find == view.find
+        };
+        if let Ok(mut cache) = self.buckets.lock() {
+            if let Some(i) = cache.iter().position(hit) {
+                let values = cache[i].values.clone();
+                cache[i..].rotate_left(1);
+                return values;
+            }
+        }
+        // Never hold the mutex while folding or ranking a large column.
+        let values = self.rank(state, selection, view);
+        if let Ok(mut cache) = self.buckets.lock() {
+            if !cache.iter().any(hit) {
+                if cache.len() == 4 {
+                    cache.remove(0);
+                }
+                cache.push(Buckets {
+                    revision: selection.revision.clone(),
+                    field: view.field.clone(),
+                    find: view.find.clone(),
+                    values: values.clone(),
+                });
+            }
+        }
+        values
+    }
+
+    fn rank(&self, state: &Overlay, selection: &Selection, view: &View) -> Value {
         // Count a folded label at most once per selected track, even when
         // aliases or multiple original spellings produce distinct postings.
         let mut folded = Pool::default();
@@ -1534,6 +1595,40 @@ mod tests {
             ]),
         );
         command
+    }
+
+    #[test]
+    fn facet_cache_reuses_pages_and_expires_on_edits_and_eviction() {
+        let dir = Temp::new();
+        let org = index();
+        let req = view("title");
+        let preview = org.request(&dir.0, &req).unwrap();
+        let mut second = req.clone();
+        put(&mut second, "after", 1usize.into());
+        for field in ["album_artist", "artist", "year", "genre", "sample_rate"] {
+            org.request(&dir.0, &view(field)).unwrap();
+            let page = org.request(&dir.0, &second).unwrap();
+            assert_eq!(page.get("values"), preview.get("values"));
+            assert_ne!(page.get("ids"), preview.get("ids"));
+            let cache = org.buckets.lock().unwrap();
+            assert!(cache.len() <= 4);
+            assert_eq!(cache.last().unwrap().field, "title");
+        }
+        let mut filtered = with_filter("artist", "is", "Ada");
+        put(&mut filtered, "field", "title".into());
+        let slice = org.request(&dir.0, &filtered).unwrap();
+        assert_ne!(slice.get("values"), preview.get("values"));
+        let command = edit(&req, &preview, "title", "set", &["Changed"]);
+        let edited = org.request(&dir.0, &command).unwrap();
+        assert_eq!(
+            edited.get("values"),
+            Some(&parse(r#"[{"value":"Changed","count":3}]"#))
+        );
+        assert_eq!(
+            edited.get("values"),
+            org.request(&dir.0, &req).unwrap().get("values")
+        );
+        assert!(org.request(&dir.0, &command).is_err());
     }
 
     #[test]
