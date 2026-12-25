@@ -481,7 +481,7 @@ impl<'a, R: Read> Frame<'a, R> {
 
     fn finish(&mut self, info: &Info) -> Result<()> {
         // Whole unread bytes belong to the footer or a later frame. Leave
-        // them in the reader and include only the final padding in the CRC.
+        // them in the reader. Only final padding contributes to this CRC.
         let unread = self.left / 8;
         self.pending -= unread as usize;
         self.cache >>= 8 * unread;
