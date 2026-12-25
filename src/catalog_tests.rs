@@ -1396,6 +1396,83 @@ fn artist_info(db: &Engine, name: &str) -> V {
 }
 
 #[test]
+fn explicit_credits_follow_edits_and_count_each_copy_once_per_role() {
+    let f = Fixture::new();
+    let chosen = flac(
+        &[
+            "TEST_GROUP=chosen",
+            "ARTIST=Group",
+            "SONGWRITER=One",
+            "SONGWRITER=Two",
+            "PRODUCER=One",
+            "COMPOSER=Music",
+            "LYRICIST=Words",
+            "VOCALIST=Voice",
+            "WRITER=Other",
+        ],
+        false,
+    );
+    f.put("one.flac", &chosen);
+    f.put(
+        "two.flac",
+        &flac(
+            &[
+                "ARTIST=Group",
+                "SONG_WRITER= Two ",
+                "Song-Writers=Two",
+                "PRODUCERS=Team & Co",
+                "PRODUCER=Team & Co",
+                "VOCALS=Voice",
+            ],
+            false,
+        ),
+    );
+    f.put(
+        "three.flac",
+        &flac(
+            &[
+                "ARTIST=Solo",
+                "SONGWRITER= ",
+                "PRODUCERS= ",
+                "WRITER=Other",
+                "LYRICIST=Words",
+                "COMPOSER=Music",
+                "VOCALIST=Voice",
+                "CREDITS=Other",
+            ],
+            false,
+        ),
+    );
+    let db = f.index(true, 3);
+    let check = |written: usize, produced: usize| {
+        let counts = crate::extra::coverage(&f.state).unwrap();
+        assert_eq!(counts.get("tracks_with_songwriter"), Some(&written.into()));
+        assert_eq!(counts.get("tracks_with_producer"), Some(&produced.into()));
+    };
+    check(2, 2);
+    let expected = json::parse(
+        r#"["Composer — Music","Lyricist — Words","Producer — One","Producer — Team & Co",
+            "Songwriter — One","Songwriter — Two","Vocalist — Voice","Writer — Other"]"#,
+    )
+    .unwrap();
+    assert_eq!(artist_info(&db, "Group").get("credits"), Some(&expected));
+    edit_copy(&db, "songwriter", "remove", &["One", "Two"]);
+    check(1, 2);
+    edit_copy(&db, "producer", "remove", &["One"]);
+    check(1, 1);
+    edit_copy(&db, "songwriter", "set", &["Revised"]);
+    check(2, 1);
+    let artist = artist_info(&f.open(), "Group");
+    let credits = artist.get("credits").unwrap().as_array().unwrap();
+    assert!(credits.contains(&"Songwriter — Revised".into()));
+    assert!(!credits.contains(&"Songwriter — One".into()));
+    assert!(!credits.contains(&"Producer — One".into()));
+    edit_copy(&db, "producer", "reset", &[]);
+    check(2, 2);
+    assert_eq!(fs::read(f.media.join("one.flac")).unwrap(), chosen);
+}
+
+#[test]
 fn projected_edits_follow_copy_ids_across_search_shelf_detail_artists_and_reload() {
     let f = Fixture::new();
     let bytes = flac(

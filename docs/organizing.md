@@ -44,6 +44,14 @@ Choose **Collection** again to refresh a previously loaded view. Open **Recordin
 
 If an edit file cannot be verified, MPX shows source data and flags the fallback in details. It leaves the damaged file untouched and refuses organizer writes. Preparing a recording for playback still uses its original bytes.
 
+## Songwriter and producer credits
+
+Open **Recording details** to see the selected copy’s **Songwriter** and **Producer** under **Credits & release**. The artist page combines credits from matching recordings under **Collection credits**. A name can appear in both roles. Repeated names within a role appear once. **Vocalist** (including `vocals`), **Composers**, **Lyricist** and **Writer** stay separate. MPX never infers songwriting or production from another role.
+
+Use **Organize** to add `songwriter` or `producer` to the library, one name per value. To change an existing credit, choose its actual field. The display recognizes singular and plural tags and ignores case, spaces, hyphens and underscores. Organize keeps distinct source fields separate. Artist replies still use the existing list of labeled credit strings, so older controllers can show the roles under **Credits**. The library artist summary includes up to 64 distinct credits with values up to 256 characters.
+
+On this device, **Offline** uses the tags saved with each copy and combines only the available saved recordings for an artist. Library edits do not rewrite saved copies. The standalone player labels explicit credits in **Recording details** when its local tag reader can read them. Neither view needs an external lookup.
+
 ## Local notes and lyrics
 
 Enter short text through **Other field…** or use existing tags. To change a source entry, select the field listed in its tags. The following fields have dedicated places in the recording and artist views.
@@ -70,6 +78,7 @@ Run `mpx coverage INDEX_DIR` with the existing private index directory and its m
 | --- | --- |
 | `tracks`, `releases`, `cover_references` | Published copies, distinct catalog releases and copies referencing artwork. Shared artwork counts once per copy. The image bytes are not checked. |
 | `missing_title_tag`, `missing_artist_tag`, `missing_album_tag` | Copies without a nonblank value in that tag after Organize edits. A filename, folder, performer or inherited display label cannot fill a missing tag. |
+| `tracks_with_songwriter`, `tracks_with_producer` | Library copies with a nonblank explicit tag for each role after Organize edits. A copy counts once per role across people and spellings, even beyond the artist summary limit. Free-form credits and device-only copies do not contribute. |
 | `lyrics_any`, `lyrics_none`, `lyrics_embedded`, `lyrics_sidecar` | One result per copy using the connected view’s preference above, excluding device imports. A timed sidecar can win over plain embedded text. |
 | `lyrics_timed`, `lyrics_embedded_timed`, `lyrics_sidecar_timed` | Subsets of the selected lyrics with a recognized LRC line time and lyric text. Headers and empty cues alone do not count. |
 | `releases_with_album_notes` | Distinct releases with recognized album notes on any indexed copy, including copies beyond the recording view’s sibling window. |

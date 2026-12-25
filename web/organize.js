@@ -1,7 +1,8 @@
 // The server owns membership and counts. Keep only the visible pages here.
 // A saved view contains criteria, never track IDs, edits or write authority.
 const PAGE = 40, MAX_RULES = 24, MAX_VIEWS = 32, MAX_VALUES = 32;
-const common = ['genre','subgenre','artist','album','album_artist','year','title','composer','edition','codec'];
+const common = ['genre','subgenre','artist','album','album_artist','year','title',
+  'songwriter','producer','composer','lyricist','writer','vocalist','edition','codec'];
 const technical = new Set(['codec','size','mime','bits','bit_rate','sample_rate','channels','duration','track_no','disc_no']);
 const byName = new Intl.Collator(undefined,{sensitivity:'base',numeric:true});
 const operators = new Map([['is','is'],['has','contains'],['missing','is missing'],

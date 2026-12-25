@@ -219,10 +219,12 @@ def _lyrics(db, track):
 
 
 _CREDITS = {
-    'composer': 'Composer', 'lyricist': 'Lyricist', 'writer': 'Writer',
-    'performer': 'Performer', 'conductor': 'Conductor', 'producer': 'Producer',
-    'engineer': 'Engineer', 'arranger': 'Arranger', 'remixer': 'Remixer',
+    spelling: role
+    for role in ('Songwriter', 'Producer', 'Vocalist', 'Composer', 'Lyricist', 'Writer',
+                 'Performer', 'Conductor', 'Engineer', 'Arranger', 'Remixer')
+    for spelling in (role.lower(), role.lower() + 's')
 }
+_CREDITS['vocals'] = 'Vocalist'
 
 
 def _web_link(value):

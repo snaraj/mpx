@@ -333,15 +333,17 @@ impl<const N: usize> First<N> {
 
 fn credit(key: &str) -> Option<&'static str> {
     Some(match key {
-        "composer" => "Composer",
-        "lyricist" => "Lyricist",
-        "writer" => "Writer",
-        "performer" => "Performer",
-        "conductor" => "Conductor",
-        "producer" => "Producer",
-        "engineer" => "Engineer",
-        "arranger" => "Arranger",
-        "remixer" => "Remixer",
+        "songwriter" | "songwriters" => "Songwriter",
+        "producer" | "producers" => "Producer",
+        "vocalist" | "vocalists" | "vocals" => "Vocalist",
+        "composer" | "composers" => "Composer",
+        "lyricist" | "lyricists" => "Lyricist",
+        "writer" | "writers" => "Writer",
+        "performer" | "performers" => "Performer",
+        "conductor" | "conductors" => "Conductor",
+        "engineer" | "engineers" => "Engineer",
+        "arranger" | "arrangers" => "Arranger",
+        "remixer" | "remixers" => "Remixer",
         _ => return None,
     })
 }
@@ -502,6 +504,8 @@ fn coverage_stamp(dir: &Path) -> Result<(String, Option<String>)> {
 struct Coverage {
     tracks: usize,
     covers: usize,
+    songwriters: usize,
+    producers: usize,
     embedded: usize,
     sidecar: usize,
     embedded_timed: usize,
@@ -581,10 +585,22 @@ impl Coverage {
             !notes.is_empty(),
         )?;
         let artist = string(detail, "album_artist")?.trim().to_lowercase();
+        // Count explicit roles once per copy, independent of the artist page cap.
+        let (mut songwriter, mut producer, mut info) = (false, false, false);
+        for (key, values) in fields(tags) {
+            match credit(&key) {
+                Some("Songwriter") => songwriter |= strings(values).next().is_some(),
+                Some("Producer") => producer |= strings(values).next().is_some(),
+                _ if !info => {
+                    info = strings(values)
+                        .any(|v| biography(&key) || artist_note(&key, v.trim_matches(space)));
+                }
+                _ => {}
+            }
+        }
+        self.songwriters += songwriter as usize;
+        self.producers += producer as usize;
         if !artist.is_empty() {
-            let info = fields(tags).any(|(key, values)| {
-                strings(values).any(|v| biography(&key) || artist_note(&key, v.trim_matches(space)))
-            });
             Self::mark(&mut self.artists, &mut self.key_bytes, &artist, info)?;
         }
         let text = string(lyrics, "text")?;
@@ -612,6 +628,8 @@ impl Coverage {
             ("tracks", self.tracks.into()),
             ("releases", self.releases.len().into()),
             ("cover_references", self.covers.into()),
+            ("tracks_with_songwriter", self.songwriters.into()),
+            ("tracks_with_producer", self.producers.into()),
             ("lyrics_any", any.into()),
             ("lyrics_none", (self.tracks - any).into()),
             ("lyrics_embedded", self.embedded.into()),
@@ -713,6 +731,7 @@ mod tests {
         let expected = crate::json::parse(
             r#"{
             "tracks":35,"releases":2,"cover_references":2,
+            "tracks_with_songwriter":0,"tracks_with_producer":0,
             "lyrics_any":4,"lyrics_none":31,"lyrics_embedded":2,"lyrics_sidecar":2,
             "lyrics_timed":2,"lyrics_embedded_timed":1,"lyrics_sidecar_timed":1,
             "missing_title_tag":1,"missing_artist_tag":1,"missing_album_tag":1,
