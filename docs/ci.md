@@ -71,8 +71,11 @@ prerequisites as `make ci`. Set these inputs outside the repository.
 Run `make delivery`. This requires signed outgoing commits, a redacted
 history scan, clean tracked inputs, all three Kubernetes schemas, source
 and player tests, then a fresh verified Git archive on a private ARM64 builder.
-The builder checks the source checksum before extraction. It runs the Rust unit, scale and resident lifecycle tests plus Python reference
-tests, creates a local OCI archive, verifies the layer and collects a private
+The builder checks the source checksum before extraction. It runs Rust unit,
+scale and resident lifecycle tests. A separate command-line build in that
+same staging directory gives the import, migration and recovery suites the
+native executable they need. The builder runs the Python reference suite,
+creates a local OCI archive, verifies the layer and collects a private
 inventory before importing into a dedicated containerd test namespace. This
 requires a pre-authorized noninteractive containerd operator. The smoke test
 checks the UID, effective capabilities, missing catalog handling and a real

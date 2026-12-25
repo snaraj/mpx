@@ -44,7 +44,10 @@ git archive --format=tar "$MPX_HEAD" | "$MPX_TRANSPORT" run "
   ./native-tests --ignored --nocapture synthetic_100k
   ./native-tests --ignored --nocapture full_catalog_100k
   ./native-tests --ignored --nocapture resident_lifecycle
-  /usr/bin/python3 -B -m unittest discover -q
+  # Compile the CLI as well as the Rust unit harness. Native transfer,
+  # migration and recovery tests need the path of the trusted staged player.
+  rustc --edition=2021 -C opt-level=1 src/main.rs -o mpx-player
+  MPX_TEST_BINARY=\"\$PWD/mpx-player\" /usr/bin/python3 -B -m unittest discover -q
   /usr/bin/python3 -IB packaging/build.py image.tar '$MPX_HEAD'
   /bin/sh packaging/smoke.sh '$MPX_HEAD' '$checksum'
   printf 'Verified staging directory %s\n' \"\$stage\"
