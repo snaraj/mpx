@@ -27,7 +27,7 @@ PUBLIC = {
     "src/runtime": ("activity.rs", "bootstrap.rs", "linux.rs", "proxy.rs", "tests.rs"),
     "mpx": ("__init__.py", "__main__.py", "catalog.py", "probe.py",
             "service.py", "sleeves.py", "runtime.py"),
-    "tests": ("weight.cjs", "listening.cjs", "dsp.cjs", "profiles.cjs", "sound-check.cjs", "test_intake_transfer.py", "intake.cjs", "toolbar.cjs", "test_distribution.py", "test_android.py", "test_rehearse.py", "automatic.cjs", "normal-play.cjs", "blocks.cjs", "rolling.cjs", "queue-store.cjs", "copy-isolation.cjs", "queue-player.cjs",
+    "tests": ("test_scale.py", "weight.cjs", "listening.cjs", "dsp.cjs", "profiles.cjs", "sound-check.cjs", "test_intake_transfer.py", "intake.cjs", "toolbar.cjs", "test_distribution.py", "test_android.py", "test_rehearse.py", "automatic.cjs", "normal-play.cjs", "blocks.cjs", "rolling.cjs", "queue-store.cjs", "copy-isolation.cjs", "queue-player.cjs",
               "test_recovery.py", "gapless.cjs", "offline.cjs", "test_watch.py", "stress.py", "join.py", "test_flux_plan.py",
              "__init__.py", "visual.cjs", "large.cjs", "organize.cjs", "test_folder.py", "test_migration.py", "collection.cjs", "slow.cjs", "lyric-versions.cjs", "portable.cjs", "test_portable.py", "player.cjs", "test_probe.py", "test_server.py",
               "test_transfer.py", "test_runtime.py", "test_reconcile.py", "test_image.py", "recovery.cjs"),

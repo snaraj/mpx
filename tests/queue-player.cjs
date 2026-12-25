@@ -408,6 +408,16 @@ async function mediaControls(browser,fixture){
     await empty();
     await page.evaluate(()=>changeElsewhere('1'));
     await active(a);
+    // Revoke without an event in the gap before the deferred seek commits.
+    await page.evaluate(()=>{
+      deviceSession.handlers.seekto({seekTime:7});
+      localStorage.setItem('mpx.controls.v1','0');
+    });
+    await delay(220);
+    await empty();
+    assert.equal(controls.filter(r=>r.action==='seek').length,0);
+    await page.evaluate(()=>changeElsewhere('1'));
+    await active(a);
     await send('play'); // play while playing must not pause
     await command(page,'pause',()=>send('pause'));
     await poll();

@@ -933,6 +933,7 @@ function mediaControls(){
     const playing=!stopped()&&(isLocal||ownsTurn());
     if(playing&&(output.active?output.seconds>clock.initial:nativeStarted&&audio.readyState>=2))clock.started=true;
     if(!enabled||!clock.started)return;
+    if(!allowed())return clear();
     if(!active){
       const media=attempt(()=>navigator.mediaSession);
       if(!media||!allowed())return;
@@ -984,7 +985,10 @@ function mediaControls(){
     // A seek can move the cursor while a decoder is still waiting for data.
     if(clock&&!clock.started)clock.initial=output.seconds;
   }
-  return {sync,reset,seek};
+  function accepts(session){
+    return active===session&&enabled&&session.tick===loading&&eligible()&&allowed();
+  }
+  return {sync,reset,seek,accepts};
 }
 
 function alignPosition(){
@@ -1046,6 +1050,11 @@ function cancelScrub(){
 function commitSeek(){
   const target=scrub;
   cancelScrub();
+  if(target?.session&&!platform.accepts(target.session)){
+    platform.reset();
+    paintPosition();
+    return;
+  }
   if(!target||isLocal||!loadedTurn()||!sameTurn(target.turn,state)||target.turn.rev!==state.rev)return;
   if(!online||changing){
     paintPosition();

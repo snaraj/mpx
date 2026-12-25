@@ -431,6 +431,10 @@ async function compareProfiles(browser){
       [...sheet.querySelectorAll('#soundTabs button')].find(b=>b.textContent==='Compare').click();
       const click=id=>document.getElementById(id).click();
       transport.setAttribute('aria-label','Pause');
+      click('soundMeasure');
+      line.interrupted();
+      await new Promise(resolve=>setTimeout(resolve,130));
+      const interrupted=document.getElementById('soundMatch').hidden&&sheet.textContent.includes('interrupted');
       const timer=setInterval(()=>{clock=Math.min(frames,clock+4410);},50);
       click('soundMeasure');
       for(let i=0;i<90&&document.getElementById('soundMeasure').disabled;i++)
@@ -443,11 +447,13 @@ async function compareProfiles(browser){
       click('soundB');
       const switched=sheet.textContent.includes('Matched B');
       click('soundA');
-      click('soundUnmatch');
+      click('soundPower');
+      const cleared=document.getElementById('soundUnmatch').hidden&&!sheet.textContent.includes('Trim active');
+      click('soundPower');
       const restored=!sheet.textContent.includes('Trim active')&&!sheet.querySelector('#soundPower').checked;
       line.close();sheet.close();
       return {correct:Math.abs(match.A+6)<1e-5&&match.B===0&&max<1e-6,
-        stopped,refused,rejected,proposal,applied,switched,restored};
+        stopped,refused,rejected,proposal,applied,switched,restored,interrupted,cleared};
     },new Uint8Array(files.pcm.subarray(0,44100*3*4)));
     for(const [name,value] of Object.entries(checks))assert.ok(value,'Level match '+name);
   }finally{await context.close();}

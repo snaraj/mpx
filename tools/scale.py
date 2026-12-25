@@ -61,6 +61,33 @@ def available_mib():
     raise RuntimeError("requires Darwin or Linux")
 
 
+REPEATED = {
+    "catalog": {"first_browse", "random_page", "warm_prefix", "broad_prefix"},
+    "organize": {"warm_search"},
+}
+SHARED = {"warm_genre", "miss", "filtered_facet", "high_cardinality"}
+SINGLE = {
+    "catalog": {"setup", "load", "first_shelf", "browse_all", "search_prefix",
+                "first_facet", "distinct_titles", "replace", "reload", "facet_after_reload"},
+    "organize": {"build", "facet", "search", "distinct_titles", "bulk", "overlay_reload"},
+}
+
+
+def qualify(result):
+    """Recheck the OS high-water mark even if polling missed the peak."""
+    if result["peak_rss_bytes"] > result["cap_mib"] * MIB:
+        return dict(result, status="memory_budget")
+    lane = result["lane"]
+    phases = result["ms"]
+    expected = {k: 31 for k in SHARED | REPEATED[lane]}
+    expected.update({k: 1 for k in SINGLE[lane]})
+    if (set(phases) != set(expected)
+            or any(phases[k]["count"] != n or len(phases[k]["values"]) != n
+                   for k, n in expected.items())):
+        return dict(result, status="missing_measurement")
+    return dict(result, status="ok")
+
+
 def trial(binary, rows, lane, iteration, cap, root):
     budget = min(cap, available_mib() - 1400)
     result = dict(schema=1, platform=sys.platform, arch=platform.machine(),
@@ -120,12 +147,7 @@ def trial(binary, rows, lane, iteration, cap, root):
         return result
     if size_key not in result:
         raise ValueError("dataset size not confirmed")
-    phases = summarize(output)
-    common = {"warm_genre", "miss", "filtered_facet", "high_cardinality"}
-    expected = {"first_browse", "random_page", "warm_prefix", "broad_prefix"} if lane == "catalog" else {"warm_search"}
-    if any(phases.get(p, {}).get("count") != 31 for p in common | expected):
-        raise ValueError("workload incomplete")
-    return dict(result, status="ok", ms=phases)
+    return qualify(dict(result, ms=summarize(output)))
 
 
 def main():

@@ -195,10 +195,12 @@ export function listening(audio,report=()=>{}){
     line.reset();
     return line;
   }
-  function route(ctx,target){
+  function route(ctx,target,supplying=()=>true){
     const line=active=create(ctx,target);
+    line.supplying=supplying;
     watch();
     return {input:line.source,
+      interrupted(){if(active===line)++reading;},
       reset(){line.reset();watch();},
       silence(){line.disconnect();},
       close(){line.disconnect();if(active===line){active=null;watch();}}
@@ -288,6 +290,7 @@ export function listening(audio,report=()=>{}){
   });
   audio.addEventListener('seeking',()=>{if(legacy&&!audio.paused){legacy.reset();gate();watch();}});
   audio.addEventListener('volumechange',gate);
+  audio.addEventListener('waiting',()=>{if(selected()===legacy)++reading;});
   function persist(){
     clearTimeout(writeTimer);
     writeTimer=null;
@@ -321,7 +324,7 @@ export function listening(audio,report=()=>{}){
     if(enable)current().enabled=true;
     if(pairing&&before!==pairKey())pairing=null;
     preview=null;
-    if(rebuild)render();
+    if(rebuild||tab==='Compare')render();
     else if(tab==='Presets')body.querySelector('textarea')?.oninput?.();
     apply();
   }
@@ -569,6 +572,7 @@ export function listening(audio,report=()=>{}){
       }
       const ticket=++reading,signature=pairKey(),rack=line.r;
       const valid=()=>ticket===reading&&sheet.open&&msg.isConnected&&line===selected()&&
+        (line===legacy?!audio.seeking&&audio.readyState>=2:line.supplying())&&
         line.connected&&line.r===rack&&!line.failed&&line.ctx.state==='running'&&signature===pairKey()&&
         transport.getAttribute('aria-label')==='Pause'&&!document.hidden;
       measure.disabled=true;
