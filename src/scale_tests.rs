@@ -1,5 +1,6 @@
 //! Measure a whole catalog process, including overlap of the old facet index
-//! with a newly loaded snapshot. No media files are created or opened.
+//! with a newly loaded snapshot. The full_catalog_100k lane is metadata only.
+//! The opt-in cold_facet_with_audio test uses an existing local FLAC fixture.
 //!
 //! Run from the repository root. Time the test executable, never rustc.
 //! ```sh
@@ -569,5 +570,162 @@ fn incremental_scan_100k() -> Result<()> {
     assert_eq!(before[0].get("cover"), after[0].get("cover"));
     assert_ne!(before[2].get("cover"), after[2].get("cover"));
     assert_eq!(before[102].get("cover"), after[102].get("cover"));
+    Ok(())
+}
+
+// Measure delivery of the first decoded PCM while the *same* engine builds
+// its cold facet index. Reuse the local integration fixture without opening
+// a sound device. Keep this run separate from the metadata-only scale lane.
+#[test]
+#[ignore = "requires the existing private integration fixture and an idle machine"]
+fn cold_facet_with_audio() -> Result<()> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let root = storage::Root::bind(&std::env::current_dir().map_err(|_| IO)?, None)?;
+    let rel = Path::new(".local/demo/WFT-001 - Iona Lume - Soft Meridian (Day Edition)/01 - Light Between Islands.flac");
+    let meta = root.access(rel)?.metadata().map_err(|_| IO)?;
+    if meta.nlink() != 1 || !(1..=16 << 20).contains(&meta.len()) {
+        return Err(IO);
+    }
+    let bytes = root.snapshot(rel, &storage::signature(&meta), |file| {
+        let mut bytes = Vec::new();
+        file.take(meta.len())
+            .read_to_end(&mut bytes)
+            .map_err(|_| IO)?;
+        if bytes.len() as u64 != meta.len() {
+            return Err(IO);
+        }
+        Ok(bytes)
+    })?;
+    let tmp = Temp::new()?;
+    let dir = tmp.0.join("index");
+    let media = tmp.0.join("media");
+    storage::subdir(&dir)?;
+    storage::subdir(&media)?;
+    fs::write(media.join("sample.flac"), &bytes).map_err(|_| IO)?;
+    assert_eq!(crate::scan(&dir, &media, false)?, 1);
+
+    // The scanner supplies the real track's copy identity, path, signature
+    // and version. Retain its header and first frame verbatim, then extend
+    // the disposable snapshot with unique synthetic rows in sequence order.
+    let path = dir.join("library.mpx");
+    let mut single = fs::read(&path).map_err(|_| IO)?;
+    assert_eq!(&single[..8], b"MPXIDX02");
+    let count = 8 + 68 + u32::from_le_bytes(single[8..12].try_into().unwrap()) as usize;
+    assert_eq!(&single[count..count + 8], &1u64.to_le_bytes());
+    single[count..count + 8].copy_from_slice(&(ROWS as u64).to_le_bytes());
+    assert_eq!(&single[single.len() - 8..], &[0; 8]);
+    single.truncate(single.len() - 8);
+    storage::publish(&path, |file| {
+        let mut out = BufWriter::new(file);
+        out.write_all(&single).map_err(|_| IO)?;
+        for i in 1..ROWS {
+            frame(&mut out, &record(i, false))?;
+        }
+        out.write_all(&0u64.to_le_bytes()).map_err(|_| IO)?;
+        out.flush().map_err(|_| IO)
+    })?;
+    let db = timed("playback_open", || Engine::open(&dir))?;
+    let page = search(&db, "", 0)?;
+    let track = array(&page, "items")?.first().ok_or(IO)?;
+    let id = track.get("id").ok_or(IO)?;
+    let hash = sha256(&bytes);
+    assert_eq!(
+        track.get("sha256").and_then(Value::as_str),
+        Some(hash.as_str())
+    );
+
+    struct Source<'a> {
+        engine: &'a Engine,
+        track: &'a Value,
+        hash: &'a str,
+        bytes: &'a [u8],
+        offset: usize,
+    }
+    impl Read for Source<'_> {
+        fn read(&mut self, dest: &mut [u8]) -> io::Result<usize> {
+            let n = dest.len().min(self.bytes.len() - self.offset);
+            if n == 0 {
+                return Ok(0);
+            }
+            let block = self
+                .engine
+                .audio(&object([
+                    ("track", self.track.clone()),
+                    ("sha256", self.hash.into()),
+                    ("offset", self.offset.into()),
+                    ("count", n.into()),
+                ]))
+                .map_err(io::Error::other)?;
+            let end = self.offset + n;
+            assert_eq!(block.bytes, self.bytes[self.offset..end]);
+            dest[..n].copy_from_slice(&block.bytes);
+            self.offset = end;
+            Ok(n)
+        }
+    }
+    struct Capture {
+        first: Option<Instant>,
+        digest: crate::codec::Sha256,
+    }
+    impl Capture {
+        fn new() -> Self {
+            Self {
+                first: None,
+                digest: crate::codec::Sha256::new(),
+            }
+        }
+    }
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if !bytes.is_empty() {
+                self.first.get_or_insert_with(Instant::now);
+            }
+            self.digest.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut input = Source {
+        engine: &db,
+        track: id,
+        hash: &hash,
+        bytes: &bytes,
+        offset: 0,
+    };
+    let mut output = Capture::new();
+    let (frames, start, (begin, end)) = std::thread::scope(|scope| -> Result<_> {
+        let (go, ready) = std::sync::mpsc::sync_channel(0);
+        let engine = &db;
+        let worker = scope.spawn(move || -> Result<_> {
+            let request = facet("genre", Vec::new(), 0);
+            go.send(()).map_err(|_| IO)?;
+            let begin = Instant::now();
+            let result = engine.request(&request)?;
+            let end = Instant::now();
+            assert_eq!(number(&result, "total")?, ROWS as u64);
+            Ok((begin, end))
+        });
+        ready.recv().map_err(|_| IO)?;
+        let start = Instant::now();
+        let frames = crate::flac::decode(&mut input, &mut output)?;
+        Ok((frames, start, worker.join().map_err(|_| IO)??))
+    })?;
+    let first = output.first.ok_or(IO)?;
+    assert!(
+        begin <= first && first < end,
+        "first PCM did not overlap the cold filter request"
+    );
+    assert_eq!(input.offset, bytes.len());
+    let mut reference = Capture::new();
+    assert_eq!(crate::flac::decode(&bytes[..], &mut reference)?, frames);
+    assert_eq!(output.digest.finish(), reference.digest.finish());
+    println!(
+        "first PCM {:.3} ms, cold filter {:.3} ms, verified frames {frames}",
+        (first - start).as_secs_f64() * 1000.,
+        (end - begin).as_secs_f64() * 1000.
+    );
     Ok(())
 }
