@@ -74,6 +74,17 @@ LRC line timestamps support offsets, repeated times and simultaneous lines. Enha
 
 Run `mpx coverage INDEX_DIR` with the existing private index directory and its media root available. The command prints one JSON object of integer counts after the whole catalog passes. It does not print names, paths, text or identifiers. Keep even these totals private. It reads catalog metadata, Organize edits and eligible local lyric files without preparing audio, writing hashes or changing the collection.
 
+### View a snapshot on this device
+
+1. In a private directory outside the media tree, choose a new filename. Run `mpx coverage INDEX_DIR > coverage.txt` and check that the command succeeds. The file contains JSON. The Mac app’s text picker accepts `.txt` and the browser also accepts `.json`.
+2. Open **Collection → Organize → Coverage**. Select **Choose snapshot** and open the file you saved. MPX reads up to 4 KiB locally. It does not upload the file, save a copy or scan the library when you open this view.
+3. Read the totals for the whole catalog at the time of the report. They are independent of your filters. The file has no source identifier or timestamp, so MPX cannot tell whether it belongs to the current collection or is up to date. Regenerate the file after changes.
+4. Use **Back to filters** or press **Escape** in Coverage to discard the displayed totals and return to your selection. Closing Organize also discards them. The original file remains on your device.
+
+Counts use recording copies unless the row refers to releases, album artist labels or a particular lyric source. Plain lyrics are selected lyrics without recognized timing. A zero denominator means there were no items in that group. An older snapshot without either credit count shows **Not reported** for both roles. Invalid, incomplete, oversized and unreadable reports show an error and clear previous results. Only the complete counts below or the earlier format omitting both credit counts are accepted.
+
+### What the counts mean
+
 | Counts | Meaning |
 | --- | --- |
 | `tracks`, `releases`, `cover_references` | Published copies, distinct catalog releases and copies referencing artwork. Shared artwork counts once per copy. The image bytes are not checked. |

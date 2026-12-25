@@ -8,6 +8,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
@@ -23,12 +24,13 @@ MIME = {".flac": "audio/flac", ".wav": "audio/wav", ".mp3": "audio/mpeg"}
 CLIENT = "stress"
 MAX_FRAME = 6 << 20
 CHUNK = 512 << 10
+MIXED = (64 << 10, 256 << 10, 1 << 20) * 24
 # Fractions of the file length in sixteenths. The end means its final byte.
 SEEKS = (0, 16, 1, 14, 4, 12, 8, 0, 15, 2, 13, 8)
 
 
 class Failure(Exception):
-    """Only constant diagnostics are safe for the public log."""
+    """Only fixed labels and bounded test measurements are safe for the public log."""
 
 
 def require(condition, message):
@@ -148,20 +150,65 @@ def send(proc, request):
     proc.stdin.flush()
 
 
-def binary_length(proc, request):
-    header = proc.stdout.read(8)
-    require(len(header) == 8 and header[:4] == b"\0MPX", "invalid binary header")
+def exact(stream, size, failure, prefix=b""):
+    data = bytearray(prefix)
+    while len(data) < size:
+        chunk = stream.read(size - len(data))
+        if not chunk:
+            raise Failure(f"{failure} ({len(data)} bytes received)")
+        if len(chunk) == size:
+            return chunk
+        data.extend(chunk)
+    return bytes(data)
+
+
+def binary_json(stream, prefix=b""):
+    line = prefix + stream.readline(512 - len(prefix))
+    require(line.endswith(b"\n"), "incomplete binary error" if prefix else
+            "missing or incomplete binary trailer")
+    try:
+        reply = json.loads(line)
+    except (ValueError, RecursionError):
+        raise Failure("invalid binary JSON") from None
+    require(isinstance(reply, dict), "invalid binary JSON")
+    if reply.get("ok") is False:
+        code = reply.get("error")
+        if code not in ("invalid", "missing", "changed", "range", "unavailable"):
+            code = "unknown"
+        raise Failure(f"binary JSON error ({code})")
+    require(not prefix, "expected binary payload before JSON")
+    require(reply.get("ok") is True and isinstance(reply.get("result"), dict),
+            "invalid binary trailer")
+    return reply["result"]
+
+
+def binary_length(stream, request):
+    # A rejected read is a JSON line with no MPX header or payload.
+    first = exact(stream, 1, "missing binary header")
+    if first == b"{":
+        binary_json(stream, first)
+    header = exact(stream, 8, "truncated binary header", first)
+    require(header[:4] == b"\0MPX", "invalid binary header")
     length = int.from_bytes(header[4:], "big")
-    require(0 < length <= request["count"] <= 1048576, "invalid binary length")
+    require(0 < length <= request["count"] <= 1 << 20, "invalid binary length")
     return length
 
 
+def binary_reply(stream, request):
+    length = binary_length(stream, request)
+    payload = exact(stream, length, "truncated binary payload")
+    result = binary_json(stream)
+    require(result.get("track") == request["track"], "binary track mismatch")
+    require(type(result.get("offset")) is int and result["offset"] == request["offset"],
+            "binary offset mismatch")
+    require("data" not in result, "duplicate binary payload")
+    result["data"] = payload
+    return result
+
+
 def receive(proc, error=None, request=None):
-    payload = None
     if request is not None and request["op"] == "read_binary":
-        length = binary_length(proc, request)
-        payload = proc.stdout.read(length)
-        require(len(payload) == length, "truncated binary payload")
+        return binary_reply(proc.stdout, request)
     line = proc.stdout.readline(MAX_FRAME)
     require(line.endswith(b"\n"), "short or oversized reply")
     response = json.loads(line)
@@ -169,13 +216,7 @@ def receive(proc, error=None, request=None):
         require(response == {"ok": False, "error": error}, "wrong rejection")
         return None
     require(response.get("ok") is True and "result" in response, "engine rejected request")
-    result = response["result"]
-    if payload is not None:
-        require(result["track"] == request["track"] and type(result["offset"]) is int
-                and result["offset"] == request["offset"] and "data" not in result,
-                "binary trailer does not match request")
-        result["data"] = payload
-    return result
+    return response["result"]
 
 
 def call(proc, op, **fields):
@@ -193,11 +234,92 @@ def verify_range(reply, row, request, source):
     if request["op"] == "read":
         data = base64.b64decode(data, validate=True)
     start = request["offset"]
-    require(type(reply["size"]) is int and reply["size"] == len(source)
-            and reply["sha256"] == row["sha256"] and reply["mime"] == row["mime"]
-            and data == source[start:start + request["count"]],
-            "incorrect range or version")
+    expected = min(request["count"], len(source) - start)
+    if len(data) != expected:
+        raise Failure(f"range length mismatch (expected {expected}, received {len(data)})")
+    require(data == source[start:start + expected], "range payload mismatch")
+    require(type(reply.get("size")) is int and reply["size"] == len(source), "range size mismatch")
+    require(reply.get("mime") == row["mime"], "range MIME mismatch")
+    require(reply.get("sha256"), "missing range digest")
+    require(reply["sha256"] == row["sha256"], "range digest mismatch")
     return data
+
+
+def check_binary_reader():
+    # Force short reads even when the whole frame is available. Include
+    # embedded delimiters and a short final range followed by another frame.
+    class Fragmented(io.RawIOBase):
+        def __init__(self, wire):
+            self.wire = io.BytesIO(wire)
+
+        def read(self, size):
+            return self.wire.read(min(size, 3))
+
+    source = b"x\n\0MPX\xff\r\n"
+    row = dict(id="fixture", sha256=sha256(source).hexdigest(), mime="audio/flac")
+    req = read_request(row, 1, MIXED[0], "read_binary")
+    payload = source[1:]
+    header = b"\0MPX" + len(payload).to_bytes(4, "big")
+    meta = dict(track=row["id"], offset=1, size=len(source), mime=row["mime"])
+
+    def trailer(**changes):
+        return json.dumps(dict(ok=True, result=dict(meta, **changes))).encode() + b"\n"
+
+    def check(stream):
+        return verify_range(binary_reply(stream, req), row, req, source)
+
+    body = header + payload
+    missing_digest = trailer()
+    meta["sha256"] = row["sha256"]
+    good = trailer()
+    stream = Fragmented((body + good) * 2)
+    require(check(stream) == check(stream) == payload and not stream.read(1),
+            "fragmented binary replies lost alignment")
+    for wire, expected in [
+        (b'{"ok":false,"error":"changed"}\n', "binary JSON error (changed)"),
+        (b'{"ok":false,"error":"never echo this"}\n', "binary JSON error (unknown)"),
+        (header[:6], "truncated binary header (6 bytes received)"),
+        (b"!" + header[1:], "invalid binary header"),
+        (b"\0MPX\0\x01\0\x01", "invalid binary length"),
+        (body[:-1], "truncated binary payload (7 bytes received)"),
+        (b"\0MPX\0\0\0\x01x" + good, "range length mismatch (expected 8, received 1)"),
+        (body[:-1] + b"!" + good, "range payload mismatch"),
+        (body, "missing or incomplete binary trailer"),
+        (body + b"{bad}\n", "invalid binary JSON"),
+        (body + missing_digest, "missing range digest"),
+        (body + trailer(sha256="wrong"), "range digest mismatch"),
+        (body + trailer(track="wrong"), "binary track mismatch"),
+        (body + trailer(offset=True), "binary offset mismatch"),
+        (body + trailer(data="wrong"), "duplicate binary payload"),
+        (body + trailer(size=len(payload)), "range size mismatch"),
+        (body + trailer(mime="wrong"), "range MIME mismatch"),
+    ]:
+        try:
+            check(Fragmented(wire))
+        except Failure as error:
+            require(str(error) == expected, f"wrong diagnostic for {expected}")
+        else:
+            raise Failure(f"accepted invalid reply for {expected}")
+
+
+def mixed_reads(player, rows, audio):
+    # One uninterrupted pipe, with full-sized requests outside the seek timings.
+    row = max(rows, key=lambda r: r["size"])
+    source = audio[row["sha256"]][0]
+    require(len(source) >= max(MIXED), "no full-sized mixed read fixture")
+    offset = 0
+    for number, count in enumerate(MIXED, 1):
+        if offset + count > len(source):
+            offset = 0
+        req = read_request(row, offset, count, "read_binary")
+        label = f"mixed read {number}/{len(MIXED)} ({count >> 10} KiB)"
+        try:
+            verify_range(call(player, **req), row, req, source)
+        except Failure as error:
+            raise Failure(f"{label}: {error}") from None
+        except OSError:
+            raise Failure(f"{label}: pipe error") from None
+        offset += count
 
 
 def stream_all(player, audio):
@@ -308,11 +430,10 @@ def interrupt(player, row):
     # Cut the connection after a fixed prefix instead of racing a sleep.
     req = read_request(row, row["size"] // 3, 1048576, "read_binary")
     send(player, req)
-    length = binary_length(player, req)
+    length = binary_length(player.stdout, req)
     require(length == min(req["count"], row["size"] - req["offset"]) and length > 4096,
             "expected a large binary range")
-    prefix = player.stdout.read(4096)
-    require(len(prefix) == 4096, "expected partial binary payload")
+    prefix = exact(player.stdout, 4096, "expected partial binary payload")
     kill_player(player)
     return req, prefix
 
@@ -361,6 +482,7 @@ def stats(values):
 
 
 def run(binary, demo, work):
+    check_binary_reader()
     audio, art = fixtures(demo)
     media = work / "media"
     stage(media, audio, art)
@@ -372,6 +494,7 @@ def run(binary, demo, work):
     samples = {"read": [], "read_binary": [], "cover": [], "search": []}
     with ThreadPoolExecutor(max_workers=3) as pool, serve(binary, state, env) as player:
         rows = stream_all(player, audio)
+        mixed_reads(player, rows, audio)
         with serve(binary, state, env) as browser, serve(binary, state, env) as covers:
             saved = load((player, browser, covers), pool, rows, audio, art, samples)
             interrupted = interrupt(player, rows[-1])
@@ -386,7 +509,7 @@ def run(binary, demo, work):
         require(call(final, "state") == saved, "queue changed after malformed frame")
     samples["seek"] = samples["read"] + samples["read_binary"]
     return dict(tracks=len(rows), covers=len(art), stream_bytes=sum(r["size"] for r in rows),
-                stream_formats=["read", "read_binary"],
+                stream_formats=["read", "read_binary"], mixed_binary_reads=len(MIXED),
                 queue_recovered=True, rejections=rejected,
                 latency={key: stats(values) for key, values in samples.items()})
 
