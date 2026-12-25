@@ -88,6 +88,12 @@ def qualify(result):
     return dict(result, status="ok")
 
 
+def address_limit(budget, inherited):
+    soft, hard = inherited
+    cap = min([budget * MIB] + [n for n in (soft, hard) if n != resource.RLIM_INFINITY])
+    return cap, hard
+
+
 def trial(binary, rows, lane, iteration, cap, root):
     budget = min(cap, available_mib() - 1400)
     result = dict(schema=1, platform=sys.platform, arch=platform.machine(),
@@ -102,9 +108,8 @@ def trial(binary, rows, lane, iteration, cap, root):
             os.nice(10)
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
             if sys.platform == "linux":
-                hard = resource.getrlimit(resource.RLIMIT_AS)[1]
-                limit = budget * MIB if hard < 0 else min(hard, budget * MIB)
-                resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+                inherited = resource.getrlimit(resource.RLIMIT_AS)
+                resource.setrlimit(resource.RLIMIT_AS, address_limit(budget, inherited))
         start = time.monotonic()
         with subprocess.Popen([binary, "--exact", TESTS[lane], "--ignored", "--test-threads=1",
                                "--nocapture"], stdin=subprocess.DEVNULL, stdout=log,

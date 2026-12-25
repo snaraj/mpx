@@ -10,6 +10,13 @@ class Benchmark(unittest.TestCase):
                        for k in scale.SHARED | scale.REPEATED[lane]})
         return dict(lane=lane, ms=phases, peak_rss_bytes=scale.MIB, cap_mib=1)
 
+    def test_inherited_limits(self):
+        infinity = scale.resource.RLIM_INFINITY
+        gib = scale.MIB * 1024
+        for soft, hard, cap in [(gib, 5*gib, gib), (gib, infinity, gib),
+                                (infinity, infinity, 4*gib), (2*gib, 2*gib, 2*gib)]:
+            self.assertEqual(scale.address_limit(4096, (soft, hard)), (cap, hard))
+
     def test_high_water(self):
         report = self.result("organize")
         self.assertEqual(scale.qualify(report)["status"], "ok")

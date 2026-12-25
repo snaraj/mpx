@@ -868,7 +868,7 @@ function paintPosition(){
 function mediaControls(){
   const key='mpx.controls.v1';
   const actions=['play','pause','stop','previoustrack','nexttrack','seekto','seekbackward','seekforward'];
-  let enabled=allowed(),away=false,active=null,clock=null;
+  let enabled=allowed(),away=false,active=null,clock=null,epoch=0;
   function allowed(){
     try{return localStorage.getItem(key)==='1';}catch{return false;}
   }
@@ -907,10 +907,10 @@ function mediaControls(){
     }
     if(!isLocal&&(!online||pendingPause||changing))return;
     if(action==='play'){
-      if(stopped()&&!copyRequest&&!awaitingStart())void toggle();
+      if(stopped()&&!copyRequest&&!awaitingStart())return toggle(session);
       return;
     }
-    if(action==='previoustrack'||action==='nexttrack')return adjacent(action==='nexttrack'?1:-1);
+    if(action==='previoustrack'||action==='nexttrack')return adjacent(action==='nexttrack'?1:-1,false,session);
     let seconds=event?.seekTime;
     if(action!=='seekto'){
       const offset=event?.seekOffset??10;
@@ -937,7 +937,7 @@ function mediaControls(){
     if(!active){
       const media=attempt(()=>navigator.mediaSession);
       if(!media||!allowed())return;
-      const session=active={media,tick:loading};
+      const session=active={media,tick:loading,epoch};
       for(const action of actions){
         attempt(()=>media.setActionHandler(action,event=>dispatch(session,action,event)));
       }
@@ -967,13 +967,15 @@ function mediaControls(){
     }
   }
   function preference(){
+    ++epoch;
     enabled=allowed();
+    if(enabled&&active)clear();
     if(enabled)sync();
     else clear();
   }
   window.addEventListener('mpxcontrolschange',preference);
   window.addEventListener('storage',event=>{if(event.key===key||event.key===null)preference();});
-  window.addEventListener('pagehide',()=>{away=true;reset();});
+  window.addEventListener('pagehide',()=>{away=true;++epoch;reset();});
   window.addEventListener('pageshow',()=>{away=false;preference();});
   audio.addEventListener('playing',()=>sync(true));
   audio.addEventListener('ratechange',()=>sync());
@@ -985,10 +987,15 @@ function mediaControls(){
     // A seek can move the cursor while a decoder is still waiting for data.
     if(clock&&!clock.started)clock.initial=output.seconds;
   }
-  function accepts(session){
-    return active===session&&enabled&&session.tick===loading&&eligible()&&allowed();
+  // A verified offline selection deliberately releases the old session
+  // during load. Consent must still belong to the same uninterrupted grant.
+  function consent(session){
+    return !session||(!away&&enabled&&session.epoch===epoch&&allowed());
   }
-  return {sync,reset,seek,accepts};
+  function accepts(session){
+    return !session||(active===session&&session.tick===loading&&eligible()&&consent(session));
+  }
+  return {sync,reset,seek,accepts,consent};
 }
 
 function alignPosition(){
@@ -1087,7 +1094,7 @@ function seekTo(seconds){
   clearTimeout(scrubTimer);
   scrubTimer=setTimeout(commitSeek,140);
 }
-async function nativePlay(seconds){
+async function nativePlay(seconds,session){
   const tick=loading;
   try{
     if(!audio.hasAttribute('src')){
@@ -1101,12 +1108,13 @@ async function nativePlay(seconds){
     }
     updateControls();
     outputSettings();
+    if(!platform.consent(session))return;
     sound.media();
     await audio.play();
   }catch(e){if(e.name!=='AbortError')notify('Press Play here to enable audio, or check codec support.');}
 }
-async function play(){
-  if(!current)return;
+async function play(session){
+  if(!current||!platform.consent(session))return;
   if(!isLocal){
     checkOutput();
     if(!outputLease||!ownsTurn()||!loadedTurn()||pendingEnd)return;
@@ -1121,7 +1129,7 @@ async function play(){
     }
     nativeOnly=true;
   }
-  return nativePlay(isLocal?lastSeconds:checkpoint()/1000);
+  return nativePlay(isLocal?lastSeconds:checkpoint()/1000,session);
 }
 function rememberEnd(){
   // The media can already be ended when a control reply arrives, even before
@@ -1309,7 +1317,7 @@ function playSelected(){
   const copy=shownCopy;
   return copy?showCopy(copy.list,true,()=>shownCopy===copy,copy.index):start(selected);
 }
-async function start(t,local=view==='saved',copy=null) {
+async function start(t,local=view==='saved',copy=null,session=null) {
   if(!t)return;
   copyRequest=null;
   if(local) {
@@ -1320,15 +1328,17 @@ async function start(t,local=view==='saved',copy=null) {
       return notify('Choose a saved recording in Offline.');
     recoverLibrary=false;
     if(online&&state.owner===id&&state.playing)await command('pause');
-    try{if(await load(t,true)){playingCopy=copy;void play();updateControls();}}
+    if(!platform.accepts(session))return updateControls();
+    try{if(await load(t,true)){playingCopy=copy;void play(session);updateControls();}}
     catch{notify('Offline copy unavailable. Reopen Offline to refresh.');}
   }else return command('select',{track:t.id,here:!remote()});
 }
 function syncBoundary(){
   if(!joining&&output.transitioning)output.refresh();
 }
-async function toggle(){
+async function toggle(session=null){
   syncBoundary();
+  if(!platform.accepts(session))return;
   const cancelResume=copyRequest?.resuming;
   copyRequest=null;
   if(cancelResume){updateControls();return;}
@@ -1342,8 +1352,9 @@ async function toggle(){
   if(remote()&&!online)return notify('Reconnect to control the other player.');
   if(!current&&(isLocal||!state.track))return playSelected();
   if(isLocal){
-    if(stopped()&&playingCopy)return checkedCopy(playingCopy.list,stopped,play,true);
-    if(stopped())await play();else pauseOutput();
+    if(stopped()&&playingCopy)return checkedCopy(playingCopy.list,
+      ()=>stopped()&&platform.accepts(session),()=>play(session),true);
+    if(stopped())await play(session);else pauseOutput();
     updateControls();
   }else if(state.owner===id&&(!stopped()||awaitingStart())){
     // Stop buffered sound even if the network fails before the next poll.
@@ -1370,9 +1381,10 @@ function albumSequence(){
   const byId=new Map(tracks.map(t=>[t.id,t]));
   return shuffled.map(key=>byId.get(key)).filter(Boolean);
 }
-function adjacent(step,ended=false){
+function adjacent(step,ended=false,session=null){
   if(!ended){
     syncBoundary();
+    if(!platform.accepts(session))return;
     if(joining){joining.skip=step;return;}
   }
   if(step===1&&!isLocal&&state.queue.length&&!(ended&&repeat==='one'))return command('next');
@@ -1387,10 +1399,10 @@ function adjacent(step,ended=false){
       }
       const copy={...next,rows},t=rows[copy.index];
       if(view==='saved'&&shown===shownCopy&&(!ended||followsCopy()))select(t,copy);
-      return start(t,true,copy);
+      return start(t,true,copy,session);
     };
     if(ended)return advance(playingCopy.rows);
-    return checkedCopy(playingCopy.list,()=>isLocal,advance,!!next&&stopped());
+    return checkedCopy(playingCopy.list,()=>isLocal&&platform.accepts(session),advance,!!next&&stopped());
   }
   if(ended&&repeat==='one')return start(current,isLocal);
   // Explicit queue edits take priority over implicit album order. Never seed
@@ -1410,7 +1422,7 @@ function adjacent(step,ended=false){
     t=all[(i+step+all.length)%all.length];
   }
   if(isLocal===(view==='saved')&&(!ended||selected?.id===current.id))select(t);
-  return start(t,isLocal);
+  return start(t,isLocal,null,session);
 }
 async function sync(){
   checkOutput();
@@ -1603,7 +1615,7 @@ document.addEventListener('keydown',event=>{
   event.preventDefault();
 });
 $('shortcuts').onclick=shortcuts;
-$('toggle').onclick=toggle;
+$('toggle').onclick=()=>toggle();
 $('play').onclick=()=>followsCopy()&&current?.id===selected?.id&&isLocal===(view==='saved')?toggle():playSelected();
 $('prev').onclick=()=>adjacent(-1);
 $('next').onclick=()=>adjacent(1);

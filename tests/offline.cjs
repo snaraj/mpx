@@ -276,6 +276,39 @@ async function disconnected(page,[a,b]){
   await page.keyboard.press('Escape');
   await page.click('#next');
   await position(2);
+  // A pending system action may outlive its permission while the playlist
+  // is being verified in IndexedDB, even if permission is immediately restored.
+  await page.evaluate(()=>{
+    const handlers=window.systemCallbacks={};
+    Object.defineProperty(navigator,'mediaSession',{configurable:true,value:{
+      setActionHandler(name,action){handlers[name]=action;},
+      setPositionState(){}
+    }});
+    window.setControls=enabled=>{
+      localStorage.setItem('mpx.controls.v1',enabled?'1':'0');
+      dispatchEvent(new Event('mpxcontrolschange'));
+    };
+    setControls(true);
+    graph.advance(.4);
+  });
+  await page.waitForFunction(()=>!!systemCallbacks.nexttrack);
+  await page.evaluate(async()=>{
+    const original=graph;
+    for(const name of ['nexttrack','play']){
+      if(name==='play')await document.getElementById('toggle').onclick();
+      const action=systemCallbacks[name]();
+      setControls(false);
+      setControls(true);
+      await action;
+      if(graph!==original||!document.getElementById('edition').textContent.endsWith('2 of 3'))
+        throw Error('Revoked system command changed offline occurrence');
+      if(name==='play'&&(graph.frames||document.getElementById('toggle').ariaLabel!=='Play'))
+        throw Error('Revoked system Play resumed a playlist');
+    }
+    setControls(false);
+    await document.getElementById('toggle').onclick();
+  });
+  await position(2);
   // Issue both commands in one turn, before IndexedDB can finish the first.
   await page.evaluate(async()=>{
     const press=id=>document.getElementById(id).onclick();
