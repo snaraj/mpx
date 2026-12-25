@@ -45,7 +45,7 @@ PUBLIC = {
     "deploy/mpx-storage/templates": ("_helpers.tpl", "claims.yaml"),
     "deploy/mpx": ("values.schema.json", "Chart.yaml", "values.yaml"),
     "deploy/mpx/templates": ("_helpers.tpl", "deployment.yaml", "networkpolicy.yaml"),
-    "web": ("sound.js", "sound.css", "dsp.js", "profiles.js", "intake.js", "intake.css", "gapless.js", "app.js", "visual.js", "organize.js", "organize.css", "lists.js", "lists.css", "explore.js", "explore.css", "sources.js", "portable.js", "index.html", "local.js", "style.css"),
+    "web": ("sound.js", "guide.js", "sound.css", "dsp.js", "profiles.js", "intake.js", "intake.css", "gapless.js", "app.js", "visual.js", "organize.js", "organize.css", "lists.js", "lists.css", "explore.js", "explore.css", "sources.js", "portable.js", "index.html", "local.js", "style.css"),
 }
 
 

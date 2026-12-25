@@ -39,6 +39,7 @@ pub(super) fn get(
             ("text/html; charset=utf-8", Cow::Owned(html))
         }
         "sound.css" => (CSS, Cow::Borrowed(include_str!("../../web/sound.css"))),
+        "guide.js" => (JS, Cow::Borrowed(include_str!("../../web/guide.js"))),
         "sound.js" => (JS, Cow::Borrowed(include_str!("../../web/sound.js"))),
         "profiles.js" => (JS, Cow::Borrowed(include_str!("../../web/profiles.js"))),
         "dsp.js" => (JS, Cow::Borrowed(include_str!("../../web/dsp.js"))),
@@ -54,8 +55,8 @@ pub(super) fn get(
         "app.js" => (JS, Cow::Owned(player()?)),
         "visual.js" => (JS, Cow::Borrowed(include_str!("../../web/visual.js"))),
         "local.js" => (JS, Cow::Owned(storage())),
-        "intake.js" if sources => (JS,Cow::Borrowed(include_str!("../../web/intake.js"))),
-        "intake.css" if sources => (CSS,Cow::Borrowed(include_str!("../../web/intake.css"))),
+        "intake.js" if sources => (JS, Cow::Borrowed(include_str!("../../web/intake.js"))),
+        "intake.css" if sources => (CSS, Cow::Borrowed(include_str!("../../web/intake.css"))),
         "sources.js" if sources => {
             let mut script = SOURCES
                 .replace(
@@ -264,7 +265,11 @@ mod tests {
                 .stdin(Stdio::piped())
                 .spawn()
                 .expect("Node is required for the Mac player syntax check");
-            node.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+            node.stdin
+                .take()
+                .unwrap()
+                .write_all(body.as_bytes())
+                .unwrap();
             assert!(node.wait().unwrap().success(), "invalid embedded {name}");
         }
     }
@@ -311,9 +316,15 @@ mod tests {
             assert!(!get(path, Source::Hosted, false).unwrap().1.is_empty());
         }
         let sound = get("sound.js", Source::Hosted, false).unwrap().1;
-        for path in ["profiles.js", "dsp.js"] {
+        for path in ["profiles.js", "dsp.js", "guide.js"] {
             assert!(sound.contains(&format!("'./{path}'")));
-            assert!(!get(path, Source::Hosted, false).unwrap().1.is_empty());
+            for source in [Source::Hosted, Source::Folder] {
+                let url = format!("{}{path}", source.document());
+                let routed = source.path(&url).expect("native settings module URL");
+                let (mime, script) = get(routed, source, false).unwrap();
+                assert_eq!(mime, JS);
+                assert!(!script.is_empty());
+            }
         }
         let app = player().unwrap();
         for path in [
@@ -333,7 +344,9 @@ mod tests {
         assert!(app.contains("audioUrl,verifiedAudio,save"));
         assert!(app.contains("postMessage('controller')"));
         assert!(!app.contains("window.open("));
-        assert!(app.contains("if(replace||!ownsTurn()||pendingEnd){fallback?.abort();fallback=null;sound.pause();}"));
+        assert!(app.contains(
+            "if(replace||!ownsTurn()||pendingEnd){fallback?.abort();fallback=null;sound.pause();}"
+        ));
         let local = storage();
         assert!(local.contains("export async function verifiedAudio"));
         assert!(local.contains("audioUrl(item)+'/verified'"));
@@ -380,7 +393,13 @@ mod tests {
         assert!(folder.contains("fetch('/rescan'"));
         assert!(folder.contains("installIntake("));
         assert!(!folder.contains("Windows"));
-        assert!(get("intake.js", Source::Folder, false).unwrap().1.contains("installIntake"));
-        assert!(get("intake.css", Source::Hosted, true).unwrap().1.contains(".mpx-intake"));
+        assert!(get("intake.js", Source::Folder, false)
+            .unwrap()
+            .1
+            .contains("installIntake"));
+        assert!(get("intake.css", Source::Hosted, true)
+            .unwrap()
+            .1
+            .contains(".mpx-intake"));
     }
 }

@@ -24,7 +24,7 @@ resources="$app/Contents/Resources"
 mkdir -p "$resources/web" "$resources/tools" "$app/Contents/MacOS" "$staging/Mark.iconset" "$PWD/.local/profiles"
 cp packaging/macos/Info.plist "$app/Contents/"
 cp packaging/macos/desktop.cjs "$resources/"
-cp web/index.html web/intake.js web/intake.css web/sound.css web/sound.js web/dsp.js web/profiles.js web/style.css web/app.js web/gapless.js web/local.js web/explore.js web/lists.js \
+cp web/index.html web/intake.js web/intake.css web/sound.css web/sound.js web/guide.js web/dsp.js web/profiles.js web/style.css web/app.js web/gapless.js web/local.js web/explore.js web/lists.js \
    web/explore.css web/lists.css web/sources.js web/visual.js web/organize.js web/organize.css "$resources/web/"
 if [ -n "${MPX_FOLDER_INDEX:-}" ]; then
     mkdir "$resources/mpx"

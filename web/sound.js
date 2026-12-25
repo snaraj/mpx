@@ -1,3 +1,4 @@
+import {explain,settingsHelp,sectionsHelp,tuningHelp,bandHelp} from './guide.js';
 import {rack,response,compareLevels} from './dsp.js';
 import {flat,frequencies,profiles,validate} from './profiles.js';
 
@@ -133,7 +134,13 @@ export function listening(audio,report=()=>{}){
   enable.append(power,'Processing');
   const close=button('×',()=>sheet.close(),'soundClose');
   close.setAttribute('aria-label','Close settings');
-  head.append(title,enable,close);
+  const help=button('Help',null,'soundHelp');
+  help.setAttribute('aria-haspopup','dialog');
+  explain(help,'Settings help','Read about every control on this tab without making any changes.');
+  explain(enable,'Processing','Apply this profile to supported playback on this device. Most sound adjustments turn this on.',
+    'Bypass the profile and keep your settings for later. The graph still previews the EQ.');
+  explain(close,'Close settings','Return to the player and keep your changes.');
+  head.append(title,enable,help,close);
   const tabs=identified(node('div'),'soundTabs'),body=identified(node('div'),'soundBody');
   const foot=node('div',null,'snd-foot'),status=node('div',null,'snd-message');
   status.setAttribute('role','status');
@@ -142,10 +149,14 @@ export function listening(audio,report=()=>{}){
   const graph=node('div',null,'snd-graph');
   const legend=node('div',null,'snd-legend');
   const caption=node('span'),levels=button('',()=>{hold=0;});
-  levels.title='Sample peak hold, RMS and stereo correlation. Click to reset peak.';
+  explain(chart,'EQ preview','The line shows gain by frequency, from bass on the left to treble on the right. Bars show live left-channel energy. The line excludes effects and compression.');
+  explain(caption,'EQ level','Shows the effective preamp and estimated EQ peak. Corrections above half the playback sample rate are skipped.');
+  explain(levels,'Output meters','Peak holds the highest sampled level. RMS shows average signal strength. The r value measures how closely the channels match, from −1 for opposite to +1 for identical. Select to reset Peak.');
+  explain(info,'Playback path','Check which signal path and sample rate are in use. Bypass means the profile is inactive. A preview uses an estimated rate until playback starts.');
   legend.append(caption,levels);
   graph.append(chart,legend);
   sheet.append(head,toolbar,graph,tabs,body,foot);
+  const guide=settingsHelp(sheet,help);
   const selected=()=>active||(!audio.paused?legacy:null);
   const rate=()=>selected()?.ctx.sampleRate||48000;
   const note=(message='')=>{
@@ -351,6 +362,7 @@ export function listening(audio,report=()=>{}){
         replace({...flat(),...t[2],enabled:true});
       }
     }),'soundPreset');
+    explain(preset,'Listening preset','Replace the active A or B profile. Built-in presets turn processing on. A saved preset restores its own processing state. Undo restores the previous sound.');
     function chosenPreset(){
       const same=p=>JSON.stringify(validate(p))===JSON.stringify(validate(current()));
       const k=data.presets.findIndex(item=>same(item.profile));
@@ -362,12 +374,15 @@ export function listening(audio,report=()=>{}){
         if(data.slot!==slot)edit(()=>{data.slot=slot;},{enable:false,rebuild:true});
         document.getElementById('sound'+slot).focus({preventScroll:true});
       },'sound'+slot);
-      b.title='Listen to profile '+slot;b.setAttribute('aria-pressed',String(slot===data.slot));
+      explain(b,'Profile '+slot,'Switch to '+slot+' and hear its settings. The other profile stays unchanged, so you can compare the two.');
+      b.setAttribute('aria-pressed',String(slot===data.slot));
       return b;
     });
     const back=button('Undo',()=>step(undo,redo)),ahead=button('Redo',()=>step(redo,undo));
     const reset=button('Reset',()=>replace(flat()),'soundReset');
-    reset.title='Return this slot to unprocessed playback';
+    explain(back,'Undo','Reverse the last settings change in this window. Available after your first edit.');
+    explain(ahead,'Redo','Restore a change you just undid. A new edit clears the redo list.');
+    explain(reset,'Reset profile','Clear the active profile and turn processing off. Your other profile and saved presets stay intact.');
     refresh=()=>{
       back.disabled=!undo.length;ahead.disabled=!redo.length;
       preset.value=chosenPreset();
@@ -400,14 +415,16 @@ export function listening(audio,report=()=>{}){
     return box;
   }
   function property(key,title,min,max,step,unit='',id=''){
-    return slider(title,current()[key],min,max,step,(v,p)=>p[key]=v,unit,id);
+    const box=slider(title,current()[key],min,max,step,(v,p)=>p[key]=v,unit,id);
+    const name=({chorus:'Chorus mix',echo:'Echo mix',speed:'Chorus rate',delay:'Echo delay'})[key]||title;
+    return explain(box,name,...tuningHelp[key]);
   }
   function checkbox(title,key,rerender=false){
     const label=node('label',null,'snd-check'),check=node('input');
     check.type='checkbox';check.checked=current()[key];
     check.onchange=()=>edit(p=>p[key]=check.checked,{rebuild:rerender});
     label.append(check,title);
-    return label;
+    return explain(label,title,...tuningHelp[key]);
   }
   function row(...children){
     const line=node('div',null,'snd-row');line.append(...children);return line;
@@ -417,6 +434,10 @@ export function listening(audio,report=()=>{}){
     const group=node('div',null,'snd-eq'+(fine?' fine':''));
     const pick=button(fine?'10 groups':'31 bands',()=>{fine=!fine;render();});
     const clear=button('Flatten EQ',()=>edit(p=>p.bands.fill(0),{rebuild:true}));
+    explain(pick,fine?'10 groups':'31 bands',fine?
+      'Show ten broad faders. Switching keeps your edits. Moving a group sets every band in that group to the same gain.':
+      'Adjust each of 31 frequencies independently. Switching views keeps your existing settings.');
+    explain(clear,'Flatten EQ','Set every graphic EQ band to 0 dB. The preamp, parametric filters and effects keep their settings.');
     body.append(row(checkbox('Auto headroom','auto'),pick,clear),
       property('preamp','Preamp',-24,12,0.1,'dB','soundPreamp'));
     const ids=fine?frequencies.map((_,i)=>i):[2,5,8,11,14,17,20,23,26,29];
@@ -428,7 +449,7 @@ export function listening(audio,report=()=>{}){
       range.setAttribute('aria-label',(fine?'Band ':'Group ')+f+' Hz gain in dB');
       const start=fine?i:i===2?0:i-1,end=fine?i:i+1;
       const freq=node('b',hz(f));
-      label.title=(fine?String(f):frequencies[start]+' – '+frequencies[end])+' Hz · double-click to zero';
+      explain(label,(fine?String(f):frequencies[start]+'–'+frequencies[end])+' Hz'+(fine?'':' group'),bandHelp(f));
       function set(v,save=true){
         value.textContent=signed(v);
         edit(p=>p.bands.fill(v,start,end+1),{record:save});
@@ -449,6 +470,7 @@ export function listening(audio,report=()=>{}){
       edit(p=>p.filters.push(param('peaking',1000,0,1)),{rebuild:true});
       body.querySelector('.snd-filter:last-child select')?.focus();
     },'soundAdd');
+    explain(add,'Add filter','Start with a neutral bell at 1 kHz. Adjust its frequency, gain and width. Each profile can use up to 12 filters.');
     add.disabled=current().filters.length>=12;
     body.append(row(node('strong','Parametric EQ'),add),
       hint('Set the frequency, gain and width of each filter. A higher Q narrows a bell or notch and adds resonance to shelves.'));
@@ -459,16 +481,30 @@ export function listening(audio,report=()=>{}){
       toggle.onchange=()=>edit(()=>f.active=toggle.checked);
       const type=select('Filter '+(i+1)+' type',types,f.type,v=>edit(()=>f.type=v,{rebuild:true}));
       const remove=button('Remove',()=>edit(p=>p.filters.splice(i,1),{rebuild:true}));
+      const prefix='Filter '+(i+1)+' · ';
+      const shape=types.find(([key])=>key===f.type)[1];
+      const shelf=f.type.endsWith('shelf'),narrow=f.type==='notch'||f.type==='peaking';
+      explain(toggle,'Filter '+(i+1),'Include this '+shape.toLowerCase()+' filter in the profile.','Skip this filter and keep its settings.');
+      explain(type,prefix+shape,'A bell shapes one region. Shelves change bass or treble. High pass cuts lows, low pass cuts highs and a notch removes a narrow band.');
+      explain(remove,prefix+'Remove','Delete this filter from the active profile. Turn it off instead to keep its settings.');
+      const tune=(box,title,description)=>explain(box,prefix+title,description);
       section.append(row(toggle,node('b',String(i+1)),type,remove),
-        slider('Frequency',f.hz,10,22000,1,v=>f.hz=v,'Hz'));
+        tune(slider('Frequency',f.hz,10,22000,1,v=>f.hz=v,'Hz'),'Frequency',narrow?
+          'Move the center of the affected region. Lower frequencies target bass and higher ones target treble.':
+          'Set the transition frequency where the '+shape.toLowerCase()+' starts changing the level.'));
       if(['peaking','lowshelf','highshelf'].includes(f.type))
-        section.append(slider('Gain',f.gain,-18,18,0.1,v=>f.gain=v,'dB'));
-      section.append(slider('Q',f.q,0.1,18,0.01,v=>f.q=v));
+        section.append(tune(slider('Gain',f.gain,-18,18,0.1,v=>f.gain=v,'dB'),'Gain',
+          'Boost or cut the selected frequencies. At 0 dB this filter leaves the signal unchanged.'));
+      section.append(tune(slider('Q',f.q,0.1,18,0.01,v=>f.q=v),'Q',narrow?
+        'Higher Q targets a narrower range. Lower Q spreads the change over more frequencies.':
+        'Higher Q adds resonance near the '+(shelf?'shelf transition':'cutoff')+'. Lower Q smooths the transition.'));
       body.append(section);
     });
   }
   function stereo(){
-    body.append(row(node('strong','Monitor'),select('Channel mode',modes,current().mode,v=>edit(p=>p.mode=v))),
+    const mode=select('Channel mode',modes,current().mode,v=>edit(p=>p.mode=v));
+    explain(mode,'Channel mode','Stereo preserves left and right. Mono combines them. Swap reverses them. Left or Right sends one channel to both ears. Side isolates the difference.');
+    body.append(row(node('strong','Monitor'),mode),
       property('balance','Balance',-100,100,1,'%'),property('width','Stereo width',0,200,1,'%'),
       property('crossfeed','Crossfeed',0,100,1,'%'),
       hint('Use mono to check a mix on a single speaker. Side isolates differences between channels. Crossfeed blends filtered sound from the opposite ear for headphones.'));
@@ -499,10 +535,15 @@ export function listening(audio,report=()=>{}){
     },'soundSave');
     const other=data.slot==='A'?'B':'A';
     const copy=button('Copy '+data.slot+' to '+other,()=>edit(()=>data[other]=validate(current()),{enable:false}));
+    explain(name,'Preset name','Give this sound a unique name of up to 64 characters so you can find it in the preset menu.');
+    explain(save,'Save preset','Save a copy of this profile under its new name on this device. There is room for 16 presets.');
+    explain(copy,'Copy profile','Replace '+other+' with the current settings from '+data.slot+'. You can then edit either profile independently.');
     body.append(row(name,save),row(node('strong','Compare profiles'),copy));
     for(const [i,v] of data.presets.entries()){
-      body.append(row(button(v.name,()=>replace(v.profile)),
-        button('Remove',()=>edit(()=>data.presets.splice(i,1),{enable:false,rebuild:true}))));
+      const load=button(v.name,()=>replace(v.profile));
+      const remove=button('Remove',()=>edit(()=>data.presets.splice(i,1),{enable:false,rebuild:true}));
+      body.append(row(explain(load,'Load preset','Replace the active profile with “'+v.name+'”. The saved copy stays unchanged.'),
+        explain(remove,'Remove preset','Delete “'+v.name+'” from this device’s saved presets. Your A and B settings stay intact.')));
     }
     const field=node('textarea');
     field.placeholder='Paste MPX JSON or Equalizer APO filter text';
@@ -547,6 +588,10 @@ export function listening(audio,report=()=>{}){
       cancel();field.value=storage.encode(current());field.focus();field.select();
       summary.textContent='Selected the current profile. Copy this text to keep or transfer it.';
     });
+    explain(field,'Preset text','Paste MPX profile text or supported Equalizer APO filters here. Pasting alone leaves your sound unchanged.');
+    explain(review,'Review import','Check the text and preview the expected EQ peak before changing this profile.');
+    explain(confirm,'Apply to '+data.slot,'Replace profile '+data.slot+' with the reviewed settings. Review valid text first and start at low volume.');
+    explain(out,'Export text','Replace the text in the box with your active profile and select it so you can copy it.');
     body.append(hint('Profiles stay in this player. Review imported settings at a low listening level.'),field,row(review,confirm,out),summary);
   }
   // Trims stay outside the saved profile format. A matched dry slot uses
@@ -560,7 +605,7 @@ export function listening(audio,report=()=>{}){
   function compare(){
     const msg=identified(hint(''),'soundMatchResult');
     msg.setAttribute('role','status');
-    const explain=()=>{
+    const comparisonStatus=()=>{
       if(pairing)return 'Trim active in this window. A '+signed(pairing.A)+' dB · B '+signed(pairing.B)+' dB.';
       return 'Listen to the same passage through A and B at similar levels.';
     };
@@ -600,8 +645,11 @@ export function listening(audio,report=()=>{}){
     },'soundMatch');
     accept.hidden=true;
     const clear=button('Clear match',()=>{pairing=null;render();apply();},'soundUnmatch');
+    explain(measure,'Measure 3 seconds','Compare both profiles using the same three seconds of local playback. You can review the suggested level change before applying it.');
+    explain(accept,'Match levels','Temporarily lower the louder profile so you can compare tone at similar volumes. Saved settings stay unchanged.');
+    explain(clear,'Clear match','Remove the temporary reduction. Lower your volume first because the louder profile will return to its original level.');
     clear.hidden=!pairing;measure.hidden=!!pairing;
-    msg.textContent=explain();
+    msg.textContent=comparisonStatus();
     body.append(row(node('strong','Level match'),measure,accept,clear),msg,
       hint('Pick different profiles in A and B. Measure a steady section, then confirm the trim. The estimate uses K-weighted energy over three seconds, without album loudness gating.'),
       hint('The trim follows A or B until you edit a profile, clear the match or reload. Lower the volume before clearing a large trim.'));
@@ -625,6 +673,8 @@ export function listening(audio,report=()=>{}){
     };
     sync();
     box.append(check,'System playback controls');
+    explain(box,'System playback controls','Share track details and controls with the operating system, including supported car and lock screens. Others may see your music.',
+      'Stop MPX from sending these controls and details. Availability depends on browser support and local storage.');
     body.append(row(node('strong','Lock screen and connected audio')),box,message,
       hint('Let this player share track details and controls with the operating system, including compatible headsets and car displays. Others may see what you play.'),
       hint('Use the system audio output selector to connect a speaker or car. Available actions depend on the device and browser. Set up before driving.'));
@@ -638,10 +688,11 @@ export function listening(audio,report=()=>{}){
     for(const b of tabs.children)b.setAttribute('aria-pressed',String(b.textContent===tab));
     body.replaceChildren();
     sections[tab]();
+    guide.index();
     power.checked=current().enabled;
   }
   for(const title of Object.keys(sections)){
-    tabs.append(button(title,()=>{tab=title;render();note();}));
+    tabs.append(explain(button(title,()=>{tab=title;render();note();}),title,sectionsHelp[title]));
   }
 
   function skipped(p){
@@ -715,6 +766,7 @@ export function listening(audio,report=()=>{}){
     frame=requestAnimationFrame(animate);
   }
   const play=button('Play',()=>transport.click(),'soundListen');
+  explain(play,'Play or pause','Use the main player without leaving Settings. Start a track in the library first if playback is unavailable.');
   const transport=document.getElementById('toggle');
   function playing(){
     play.textContent=transport.getAttribute('aria-label')==='Pause'?'Pause':'Play';
@@ -730,6 +782,7 @@ export function listening(audio,report=()=>{}){
     observer.observe(transport,{attributes:true,attributeFilter:['aria-label','disabled']});
     document.body.append(sheet);
     sheet.showModal();
+    guide.activate();
     sheet.scrollTop=0;
     watch();
     frame=requestAnimationFrame(animate);
@@ -738,6 +791,7 @@ export function listening(audio,report=()=>{}){
     if(sheet.open)return;
     deviceObserver?.abort();
     ++reading;suggestion=null;
+    guide.close();
     sheet.remove();
     cancelAnimationFrame(frame);
     stopMeter();
@@ -745,6 +799,6 @@ export function listening(audio,report=()=>{}){
     if(writeTimer)persist();
     entry.focus({preventScroll:true});
   };
-  addEventListener('resize',()=>{if(sheet.open)paint();});
+  addEventListener('resize',()=>{if(sheet.open){guide.resize();paint();}});
   return {route,media,lease,pause,volume:gate};
 }

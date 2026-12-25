@@ -4,6 +4,16 @@ Open **Settings** in the player that is producing sound. Start with a familiar
 recording at a low volume. Changes affect playback on this player. The source
 files, saved audio, tags and shared queue stay intact.
 
+## Explore a control
+
+Hover over a control or move to it with Tab to read its help. Switches describe
+both On and Off. Move the pointer onto the help box to keep reading. Press
+Escape to dismiss a visible tip, then Escape again to close Settings.
+
+On touch screens, choose **Help** at the top of Settings. The guide starts
+with your current tab, followed by the common player controls. Use **Done**
+to return. Reading the guide leaves the sound and undo history unchanged.
+
 ## Start with a comparison
 
 The [Mac app](macos.md) and the browser player include the controls. For a
@@ -22,7 +32,7 @@ Check the footer for **FLAC** or **Media** with **Processing** in B and
 see a different status.
 
 Use Tab to reach controls, Enter to open Settings, Space to toggle a checkbox
-and arrow keys to move a focused slider. Escape or **×** closes the dialog and
+and arrow keys to move a focused slider. **×** closes the dialog and
 returns focus to Settings. Closing keeps your edits. Most sound adjustments
 turn Processing on immediately. Built-in presets replace the entire selected
 slot and enable Processing. Save any settings you want to keep first.
