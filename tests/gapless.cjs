@@ -409,7 +409,16 @@ async function prepareJoin(page,item,percent){
 // neither consume a queue entry early nor restart after its acknowledgement.
 async function crossJoin(page,bridge,action,item){
   const {room}=bridge,prior=structuredClone(room);
-  await page.evaluate(()=>graph.advance(join.next.at-1/graph.sampleRate));
+  // The frozen PCM comparison isolates the scheduler. Here the connected
+  // production callbacks must release every consumed source at the join.
+  await page.evaluate(()=>{
+    const scheduled=graph.live,index=scheduled.indexOf(join.next);
+    join.consumed=scheduled.slice(0,index);
+    if(index<1||join.consumed[0]!==join.first||
+       join.consumed.some(n=>typeof n.source.onended!=='function'))
+      throw Error('Missing source or completion callback before join');
+    graph.advance(join.next.at-1/graph.sampleRate);
+  });
   await page.waitForResponse(r=>r.url()===origin+'/api'&&r.request().postDataJSON().op==='state');
   assert.equal(room.occurrence,prior.occurrence);
   assert.deepEqual(room.queue,prior.queue);
@@ -420,6 +429,8 @@ async function crossJoin(page,bridge,action,item){
   assert.deepEqual(state.queue,action==='next'?prior.queue.slice(1):prior.queue);
   await page.waitForFunction(()=>document.getElementById('elapsed').textContent==='0:00');
   await playing(page,item.title);
+  assert(await page.evaluate(()=>join.consumed.every(n=>n.ended&&n.disconnected&&!n.stopped)),
+    'Source completion failed to release the previous track');
   assert(await page.evaluate(()=>graph.live[0]===join.next),'Prepared successor restarted');
 }
 

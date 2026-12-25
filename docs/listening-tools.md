@@ -45,7 +45,12 @@ slot and enable Processing. Save any settings you want to keep first.
 Open **Compare** while a track is playing here. Set A and B to different
 profiles first, for example the original and Warm. Select **Measure 3 seconds**
 during a steady passage. MPX measures the same short input through both profiles
-in memory. Review which one measured louder. Choose **Match** to reduce just
+in memory. For level changes alone it measures the passage once and applies
+each gain mathematically. With effects it records a separate unprocessed
+stereo pair in memory and checks the input sample by sample. If the browser
+skips samples, MPX discards the comparison and asks you to measure again.
+
+Review which one measured louder. Choose **Match** to reduce just
 that slot after its effects. Switch A and B on the same recording and listen
 for changes in tone, image and dynamics. Lower your volume before clearing a
 large trim, editing a profile or reloading the player. These actions end the

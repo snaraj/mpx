@@ -439,22 +439,45 @@ async function processedJoin(browser){
       'Adjustment restarted the decoder or discarded the next track');
     const end=Math.round(files.tracks[0].audio.duration*44100);
     const reference=files.pcm.subarray((end-tail)*4,(end+44100)*4);
+    assert.equal(reference.length,(tail+44100)*4,'Incomplete join reference');
     const errors=await page.evaluate(async bytes=>{
       const start=Math.round(join.first.at*graph.sampleRate);
+      // Render only the already prepared schedule. The harness clock stays
+      // at zero, so offline completion must not drive the rolling scheduler.
+      // Even an empty native ended listener can make WebKit drop a 128-frame
+      // quantum and resume that source late during accelerated rendering.
+      const prepared=graph.live;
+      if(graph.currentTime!==0||prepared[0]!==join.first||!prepared.includes(join.next)||
+         graph.frames<bytes.length/4)throw Error('Incomplete or advanced join schedule');
+      let frame=start;
+      for(const node of prepared){
+        if(Math.round(node.at*graph.sampleRate)!==frame||typeof node.source.onended!=='function')
+          throw Error('Broken join schedule or missing completion callback');
+        frame+=node.count;
+      }
+      for(const {source} of prepared)source.onended=null;
       const buffer=await graph.ctx.startRendering();
       const ref=new DataView(bytes.buffer,bytes.byteOffset,bytes.length);
-      let count=0;
-      for(let c=0;c<2;c++){
-        const channel=buffer.getChannelData(c);
-        for(let i=0;i<bytes.length/4;i++){
+      const channels=[buffer.getChannelData(0),buffer.getChannelData(1)];
+      let count=0,first=-1,channel=-1;
+      const peak=[0,0],gain=10**(-6/20);
+      for(let i=0;i<bytes.length/4;i++){
+        for(let c=0;c<2;c++){
           const input=ref.getInt16(i*4+c*2,true);
-          const difference=Math.abs(input*10**(-6/20)-channel[i+start]*32768);
-          if(!(difference<.01))count++;
+          const difference=Math.abs(input*gain-channels[c][i+start]*32768);
+          if(!Number.isFinite(difference))
+            throw Error('Nonfinite join error at frame '+i+', channel '+c);
+          if(difference>=.01){
+            if(!count){first=i;channel=c;}
+            count++;
+          }
+          peak[c]=Math.max(peak[c],difference);
         }
       }
-      return count;
+      return {count,first,channel,peak};
     },new Uint8Array(reference));
-    assert.equal(errors,0,'Gain mismatch across a prepared graphical join');
+    assert.equal(errors.count,0,'Prepared join gain error in 16-bit units, first frame '+
+      errors.first+', channel '+errors.channel+', peak L/R '+errors.peak.join('/'));
   });
 }
 
@@ -640,6 +663,33 @@ async function compareProfiles(browser){
       }
       if(peak>=limit)throw Error('Level match peak absolute sample error '+peak+' must be < '+limit+
         ', first mismatch at channel '+firstChannel+', index '+firstIndex);
+      const swap=await compareLevels(channels,rate,A,{...B,mode:'swap'});
+      if(!(Math.abs(swap.A+6)<1e-5&&swap.B===0))
+        throw Error('Unexpected stereo swap comparison');
+      for(const value of [1,-25]){
+        const refused=await compareLevels(channels,rate,A,{...B,matchDb:value})
+          .then(()=>false,e=>e.message.includes('Invalid comparison trim'));
+        if(!refused)throw Error('Invalid gain-only trim accepted');
+      }
+      // Gain-only comparisons need no offline clock. For an active mixer,
+      // introduce a mismatch solely in the second dry channel. The measured
+      // pair must be refused even though the wet channels are untouched.
+      const original=OfflineAudioContext.prototype.startRendering;
+      let renders=0;
+      try{
+        OfflineAudioContext.prototype.startRendering=async function(){
+          renders++;
+          const out=await original.call(this);
+          out.getChannelData(3)[frames-1]=2;
+          return out;
+        };
+        const reverse=await compareLevels(channels,rate,{...B,preamp:-12,matchDb:-3},B);
+        if(renders||reverse.A!==0||Math.abs(reverse.B+9)>=1e-5)
+          throw Error('Constant profile gain and trim did not compose');
+        const invalid=await compareLevels(channels,rate,A,{...B,balance:100})
+          .then(()=>false,e=>e.message.includes('skipped samples'));
+        if(!invalid||renders!==1)throw Error('Unverified input accepted for comparison');
+      }finally{OfflineAudioContext.prototype.startRendering=original;}
       const silent=channels.map(()=>new Float32Array(frames));
       const refused=await compareLevels(silent,rate,A,B).then(()=>false,()=>true);
       const stopped=await compareLevels(channels,rate,A,B,()=>false).then(()=>false,()=>true);
