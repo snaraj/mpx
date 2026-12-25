@@ -4,6 +4,8 @@ MPX is a private music player for collections you own. Pick a sleeve, compare ed
 
 The [private preview workflow](docs/release.md) lists the required evidence for a complete alpha. The neutral Mac build prompts for a music folder the first time it opens. It stores its catalog separately. Operator-configured copies still open their existing source.
 
+Open [Settings](docs/listening-tools.md) to tune this player. Try Warm, compare A and B, or adjust the 31 bands and individual filters. Processing starts off and never edits your recordings.
+
 ## Start with a music folder
 
 Build with a current stable Rust compiler on macOS or Linux. Choose a private directory outside the media tree for the index. No Cargo registry, Node, Python or database server is needed by the native program.

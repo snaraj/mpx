@@ -305,7 +305,9 @@ function queueChanged(){
   controls();
   checkpoint();
 }
+const sound=listening(audio,notify);
 const engine=continuous({
+  route:sound.route,
   next:successor,
   read:async (item,signal)=>async (start,end,rangeSignal=signal)=>{
     rangeSignal.throwIfAborted();
@@ -375,7 +377,7 @@ function unload(){
   engine.stop();
   resumeAt=0;
   if(mediaURL){
-    audio.pause();
+    sound.pause();
     audio.removeAttribute('src');
     audio.preload='none';
     audio.load();
@@ -396,6 +398,7 @@ function loadNative(metadata=false){
 function playNative(){
   if(!mediaURL)loadNative();
   const url=mediaURL;
+  sound.media();
   audio.play().catch(error=>{
     if(url===mediaURL&&error.name!=='AbortError')
       notify(error.name==='NotAllowedError'?'Press Play to begin.':'This browser could not play the file. Check the format or reopen your music.');
@@ -431,7 +434,7 @@ function pause(){
     controls();
     mediaState();
     checkpointPlayback();
-  }else audio.pause();
+  }else sound.pause();
 }
 function toggle(){
   if(!current){if(selected)start(selected);return;}

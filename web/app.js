@@ -1,3 +1,4 @@
+import {listening} from './sound.js';
 import {continuous,queuePlan} from './gapless.js';
 import {savedItems,savedVersions,localAudio,localCover,audioUrl,save,rename,offlineControls,playbackCache,openPlaylistCopy} from './local.js';
 import {sleeve,dropSleeve,resetSleeves,labels,restored,saveLabels,shelfHint,primeShelf} from './visual.js';
@@ -104,7 +105,7 @@ const transfers=offlineControls({
     if(removed&&isLocal&&(current?.id===removed.id||playingCopy?.list.tracks.includes(removed.id))){
       ++loading;
       stopOutput();temporary.clear();
-      audio.pause();
+      sound.pause();
       if(audio.src.startsWith('blob:'))URL.revokeObjectURL(audio.src);
       audio.removeAttribute('src');
       audio.load();
@@ -140,7 +141,9 @@ const collection=lists({saveList:transfers.batch,call,panel,button,el,notify,com
 // acknowledgement is in flight. No third track is admitted before that ack.
 const temporary=playbackCache(queueDetail);
 let joining=null,nativeOnly=false,lastSeconds=0;
+const sound=listening(audio,notify);
 const output=continuous({
+  route:sound.route,
   read:temporary.read,warm:temporary.warm,next:successor,
   tick(){
     checkOutput();
@@ -188,13 +191,15 @@ function pauseOutput(){
   if(output.transitioning)stopOutput();
   else if(output.active)output.pause();
   temporary.warm(null);
-  audio.pause();
+  sound.pause();
 }
 function outputSettings(){
   output.volume(audio.muted?0:audio.volume);
-  output.lease(isLocal?Infinity:outputLease?Math.max(0,remaining(outputLease))/1000:0);
+  const seconds=isLocal?Infinity:outputLease?Math.max(0,remaining(outputLease))/1000:0;
+  output.lease(seconds);
+  sound.lease(seconds);
 }
-window.addEventListener('pagehide',()=>{copyRequest=null;stopOutput();temporary.clear();audio.pause();});
+window.addEventListener('pagehide',()=>{copyRequest=null;stopOutput();temporary.clear();sound.pause();});
 const lyricClock={
   get currentTime(){return playhead();},
   set currentTime(value){seekTo(value);},
@@ -800,7 +805,7 @@ async function preparePlayback(t){
   if(preparing===job)void sync();
 }
 function releaseNative(){
-  audio.pause();
+  sound.pause();
   if(audio.src.startsWith('blob:'))URL.revokeObjectURL(audio.src);
   if(audio.hasAttribute('src')){audio.removeAttribute('src');audio.load();}
 }
@@ -955,6 +960,8 @@ async function nativePlay(seconds){
       else alignPosition();
     }
     updateControls();
+    outputSettings();
+    sound.media();
     await audio.play();
   }catch(e){if(e.name!=='AbortError')notify('Press Play here to enable audio, or check codec support.');}
 }
@@ -1048,7 +1055,7 @@ async function apply(nextState,stamp,force=false,explicitPlay=false){
     loadedOccurrence=undefined;
   }
   const replace=force||isLocal||!loadedTurn();
-  if(replace||!ownsTurn()||pendingEnd)audio.pause();
+  if(replace||!ownsTurn()||pendingEnd)sound.pause();
   if(replace||state.owner!==id||pendingEnd){
     stopOutput();
     if(state.owner!==id)temporary.clear();
@@ -1410,11 +1417,12 @@ $('repeat').onclick=()=>{
 function setVolume(value){
   audio.volume=Math.min(1,Math.max(0,value));
   audio.muted=false;
+  sound.volume();
 }
 $('volume').oninput=()=>setVolume(Number($('volume').value)/100);
 $('mute').onclick=()=>{
   if(!audio.volume)setVolume(0.5);
-  else audio.muted=!audio.muted;
+  else {audio.muted=!audio.muted;sound.volume();}
 };
 audio.onvolumechange=()=>{
   outputSettings();

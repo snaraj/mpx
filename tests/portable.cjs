@@ -362,6 +362,12 @@ async function browserChecks(demo){
     assert.equal(await p.locator('#connection,#download,#device,#saved,script[src],link[rel=stylesheet]').count(),0);
     assert.ok(await p.isVisible('#welcome'));
     assert.ok(await p.isHidden('footer'));
+    await p.click('#settings');
+    await p.selectOption('#soundPreset','phones');
+    assert.equal(await p.isChecked('#soundPower'),true);
+    await p.click('#soundReset');
+    await p.click('#soundClose');
+    assert.ok(await p.isHidden('#soundSheet'));
     await shot('open');
     await choose('#openFolder',demo);
     await p.waitForSelector('.tile');
