@@ -1014,7 +1014,12 @@ impl Organizer {
         Overlay::load(&self.cache, dir, |id| self.ids.get(id))
     }
 
-    fn save(&self, dir: &Path, mut state: Overlay) -> Result<Arc<Overlay>> {
+    fn save(
+        &self,
+        dir: &Path,
+        mut state: Overlay,
+        validate: impl FnOnce() -> Result<()>,
+    ) -> Result<Arc<Overlay>> {
         if state.fields.len() > MAX_EDITS {
             return Err("range");
         }
@@ -1064,11 +1069,15 @@ impl Organizer {
             return Err(CHANGED);
         }
         state.revision = sha256(body.as_bytes());
-        storage::publish(&path, |f| {
-            writeln!(f, "{}", state.revision)
-                .and_then(|_| f.write_all(body.as_bytes()))
-                .map_err(|_| IO)
-        })?;
+        storage::publish_checked(
+            &path,
+            |f| {
+                writeln!(f, "{}", state.revision)
+                    .and_then(|_| f.write_all(body.as_bytes()))
+                    .map_err(|_| IO)
+            },
+            validate,
+        )?;
         let state = Arc::new(state);
         *cache = Cache {
             stamp: snapshot(&path)?.0,
@@ -1127,7 +1136,13 @@ impl View {
 }
 
 impl Organizer {
-    fn select(&self, state: &Overlay, req: &Value, catalog: &str) -> Result<Selection> {
+    fn select(
+        &self,
+        state: &Overlay,
+        req: &Value,
+        catalog: &str,
+        source_credit: bool,
+    ) -> Result<Selection> {
         if self
             .snapshot_stamp
             .as_deref()
@@ -1175,15 +1190,25 @@ impl Organizer {
             // Honor the display vocabulary, including plurals and separated
             // spellings. An intentionally hidden field is also a decision.
             credit = Some(
-                if self.fields.iter().any(|(k, col)| {
-                    crate::extra::same_credit(k, field)
-                        && (col.incomplete.binary_search(&row).is_ok()
-                            || col.row(row).next().is_some())
-                }) || state.fields.keys().any(|k| {
-                    k != field
-                        && crate::extra::same_credit(k, field)
-                        && state.values(row as usize, k).is_some()
-                }) {
+                if source_credit
+                    || self.fields.iter().any(|(k, col)| {
+                        crate::extra::labeled_credit(k, field, col.row(row))
+                            || crate::extra::same_credit(k, field)
+                                && (col.incomplete.binary_search(&row).is_ok()
+                                    || col.row(row).next().is_some())
+                    })
+                    || state.fields.keys().any(|k| {
+                        k != field
+                            && state.values(row as usize, k).is_some_and(|values| {
+                                crate::extra::same_credit(k, field)
+                                    || crate::extra::labeled_credit(
+                                        k,
+                                        field,
+                                        values.iter().map(AsRef::as_ref),
+                                    )
+                            })
+                    })
+                {
                     "occupied"
                 } else {
                     match state.values(row as usize, field) {
@@ -1601,7 +1626,18 @@ impl Organizer {
         }
         Ok(Some((updated, changed_count)))
     }
+    #[cfg(test)]
     pub fn request(&self, dir: &Path, req: &Value) -> Result<Value> {
+        self.checked_request(dir, req, false, || Ok(()))
+    }
+
+    pub(crate) fn checked_request(
+        &self,
+        dir: &Path,
+        req: &Value,
+        source_credit: bool,
+        validate: impl FnOnce() -> Result<()>,
+    ) -> Result<Value> {
         let view = View::parse(req)?;
         let catalog = dir.join("library.mpx");
         if let Some(edit) = req.get("edit") {
@@ -1619,7 +1655,7 @@ impl Organizer {
             };
             let state = self.load(dir)?;
             let stamp = snapshot(&catalog)?.0;
-            let selection = self.select(&state, req, &stamp)?;
+            let selection = self.select(&state, req, &stamp, source_credit)?;
             if let Some(review) = req.get("review") {
                 if text(edit, "field")? != text(review, "role")? || selection.total != 1 {
                     return Err(BAD);
@@ -1636,8 +1672,13 @@ impl Organizer {
                     if snapshot(&catalog)?.0 != stamp {
                         return Err(CHANGED);
                     }
-                    let saved = self.save(dir, updated)?;
-                    let refreshed = self.select(&saved, req, &stamp)?;
+                    let saved = self.save(dir, updated, || {
+                        if snapshot(&catalog)?.0 != stamp {
+                            return Err(CHANGED);
+                        }
+                        validate()
+                    })?;
+                    let refreshed = self.select(&saved, req, &stamp, source_credit)?;
                     (self.response(&saved, refreshed, &view), count)
                 }
             };
@@ -1648,7 +1689,7 @@ impl Organizer {
         }
         let stamp = snapshot(&catalog)?.0;
         let state = self.load(dir)?;
-        let selection = self.select(&state, req, &stamp)?;
+        let selection = self.select(&state, req, &stamp, source_credit)?;
         Ok(self.response(&state, selection, &view))
     }
 }
