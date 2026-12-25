@@ -95,7 +95,8 @@ async function main(){
     await wait(room=>!room.playing);
     await p.waitForSelector('#toggle[aria-label="Play"]');
     console.log('Standard Play, clock-preserving album join, remote pause, resume and handoff passed');
-    await p.click('#saveAlbum');
+    await p.click('#download');
+    await p.getByRole('button',{name:'Save album',exact:true}).click();
     await p.locator('#notice').filter({hasText:'2 tracks offline'}).waitFor();
     await p.click('#saved');
     await p.waitForSelector('#removeOffline');

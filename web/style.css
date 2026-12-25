@@ -39,11 +39,17 @@ main{padding-bottom:145px}
 h1,h2,p{margin:0}
 h1,h2{font-family:'Iowan Old Style','Palatino Linotype',Georgia,serif;font-weight:500;text-wrap:balance;overflow-wrap:anywhere}
 h1{font-size:clamp(41px,5.2vw,84px);letter-spacing:-.055em;line-height:1.05;margin:15px 0 8px}
-#artist{font-size:clamp(18px,1.6vw,25px);color:#645f53;letter-spacing:-.025em}
+#album{margin-top:0}
+#credit{display:flex;align-items:baseline;font-size:clamp(18px,1.6vw,25px);color:#645f53;letter-spacing:-.025em}
+#artist{min-width:0;padding:0;font-weight:480;text-align:left;letter-spacing:inherit}
+#year{flex:none;color:var(--muted);font-size:.86em;letter-spacing:0;font-variant-numeric:tabular-nums}
+#year:empty,#artist:empty{display:none}
+#artist:not(:empty)+#year::before{content:'·';margin:0 .55em}
 .actions{gap:10px;margin:clamp(20px,2vw,32px) 0}
 .actions button,dialog button.action,#more{padding:12px 19px;border-radius:0;border:1px solid #cac8be;font-size:14px;line-height:20px}
 .actions button svg{height:18px;width:18px}
-#play{background:var(--ink);color:white;border-color:var(--ink);padding:12px 25px}
+#play,#download{flex:none;width:44px;height:44px;padding:0}
+#play{background:var(--ink);color:white;border-color:var(--ink)}
 #play:hover{background:var(--orange);border-color:var(--orange)}
 #info{padding:12px;border-color:transparent}
 #info svg{width:21px;height:21px}
@@ -107,7 +113,7 @@ dialog dd{margin:0}
 .search{width:100%;order:4}nav{gap:15px;margin:auto}nav button{font-size:13px;padding:6px 0}
 #connection b{display:none}#connection span{width:10px;height:10px}
 #featured{display:block;padding:24px 0 10px}.sleeve{width:58%;margin-left:11%;max-width:300px}
-#description{padding:0;text-align:center;margin-top:26px}.actions{justify-content:center;margin:18px 0}.actions button,#play{padding:10px 15px}
+#description{padding:0;text-align:center;margin-top:20px}#credit,.actions{justify-content:center}.actions{margin:18px 0}.actions button{padding:10px 15px}
 #info{padding:8px}.actions{gap:6px}h1{font-size:40px;margin:9px 0 5px}.kicker{font-size:10px}
 #collection{grid-template-columns:repeat(2,minmax(0,1fr));gap:22px 4vw}.tile strong{margin-top:10px}
 .section{margin-bottom:18px}.track{font-size:14px}.bar{height:94px;gap:6px;position:relative;padding-top:8px}
@@ -126,9 +132,11 @@ dialog dd{margin:0}
 #source:hover{background:#eae8e0}
 #shortcuts{width:26px;height:26px;border-radius:0;font:13px var(--mono);order:2;flex:none}
 #source:hover,#shortcuts:hover{color:var(--orange);border-color:currentColor}
-#artist{max-width:100%;padding:0;font-weight:480;text-align:left}
 #artist:hover{color:var(--orange);text-decoration:underline;text-underline-offset:.2em}
-#edition{overflow-wrap:anywhere}
+#edition{margin-bottom:8px}
+#saveSong,#saveAlbum{display:block;width:100%;text-align:left;margin-top:10px}
+#saveSong small,#saveAlbum small{display:block;margin-top:3px;color:var(--muted);font-size:13px;font-weight:400}
+#saveSong:disabled,#saveAlbum:disabled{opacity:1;color:var(--muted);border-color:var(--line);background:#eae8e0}
 .actions{flex-wrap:wrap}
 #addlist{padding:12px}
 #addlist svg{width:20px;height:20px}
@@ -137,7 +145,7 @@ dialog dd{margin:0}
 .track button.row-menu+button{font-size:22px;width:34px;margin-left:-8px}
 #tracks{scrollbar-width:thin;scrollbar-color:#c9c4b8 transparent}
 #tracks .track{gap:10px}
-#tracks .track b,#artist{min-width:0}
+#tracks .track b{min-width:0}
 #catalogCount{min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums;margin:0 auto 0 0}
 .filters,.sorting,.field{display:flex;align-items:center;gap:0}
 .filters{margin-left:auto;gap:clamp(14px,1.5vw,22px)}
@@ -230,7 +238,6 @@ dialog form[method=dialog]{position:relative;z-index:1}
   #connection{padding:3px 0}
   #connection b{display:block;font-size:12px}
   #source{padding:0}
-  #artist{margin:auto}
   #addlist{padding:10px}
   .actions{gap:4px}
   #tracks .track,.rows .track{gap:6px}
@@ -256,8 +263,6 @@ dialog form[method=dialog]{position:relative;z-index:1}
 @media(max-width:510px){
   #description .actions{gap:3px}
   #description .actions button{padding:0 8px;min-width:40px;height:44px;font-size:13px;gap:5px}
-  #description :is(#play,#saveAlbum){white-space:nowrap}
-  .actions:has(#saveAlbum:not([hidden])) #download span{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
 }
 @media(max-width:380px){
   #description .actions button{padding:0 5px;font-size:12px;gap:3px}

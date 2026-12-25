@@ -1,8 +1,13 @@
 # Offline copies
 
-In the Mac player or browser, open a recording and choose **Save offline**.
-**Save album** saves the whole release, including tracks hidden by a search.
-Wait for the collection to finish loading first. Open a playlist and choose
+In the Mac player or connected browser, select the download icon beside Play.
+Choose **Save selected song** to keep the recording shown in the dialog.
+Choose **Save album** to keep the whole release, including tracks hidden by
+a search. Wait for the collection to finish loading before saving an album.
+A checkmark means the selected song is saved. Open it to see how much of
+the album is available offline.
+
+Open a playlist and choose
 **Save playlist offline** to keep its name, order, repeats and exact recording
 versions on this device. Each recording needs only one copy. Saving leaves
 playback, the queue and the original playlist unchanged.

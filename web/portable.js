@@ -218,7 +218,8 @@ function format(t){
 function controls(){
   const active=current&&!paused();
   icon($('play'),active&&current===selected?'pause':'play');
-  $('play').querySelector('span').textContent=active&&current===selected?'Pause':'Play';
+  $('play').title=active&&current===selected?'Pause':'Play';
+  attr($('play'),'label',$('play').title);
   icon($('toggle'),active?'pause':'play');
   attr($('toggle'),'label',active?'Pause':'Play');
   $('toggle').disabled=!current&&!selected;
@@ -256,8 +257,9 @@ function select(t){
   controls();
   if(!t)return;
   $('album').textContent=t.album;
+  $('album').title=join([t.album,t.edition,t.tags.catalognumber?.[0]]);
   $('artist').textContent=t.albumArtist;
-  $('edition').textContent=join([t.edition||'Album',t.year,t.tags.catalognumber?.[0]]);
+  $('year').textContent=t.year.trim();
   cover($('hero'),t);
   $('tracks').replaceChildren(...t.release.tracks.map(item=>trackRow(item)));
   for(const row of document.querySelectorAll('#collection .track'))row.classList.toggle('active',rowTracks.get(row)===t);
@@ -621,7 +623,8 @@ function releaseCollection(){
   mediaTrack(null);
   for(const url of artURLs.values())URL.revokeObjectURL(url);
   artURLs.clear();
-  for(const id of ['collection','tracks','hero','thumb','album','artist','edition','by','song','format'])
+  $('album').removeAttribute('title');
+  for(const id of ['collection','tracks','hero','thumb','album','artist','year','by','song','format'])
     $(id).replaceChildren();
   $('query').value='';
   $('duration').textContent=time(NaN);

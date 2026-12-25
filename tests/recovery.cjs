@@ -301,6 +301,7 @@ async function changedDownload(page,bridge){
   };
   try{
     await page.locator('#download').click();
+    await page.click('#saveSong');
     await page.waitForFunction(()=>document.querySelector('#notice').textContent.includes('Recording changed'));
     assert.equal(reads,0);
     const hashes=await page.evaluate(async()=>(await (await import('/local.js')).savedItems()).map(t=>t.sha256));
@@ -320,6 +321,7 @@ async function mismatchedCover(page,bridge){
   await page.route(url,swap);
   try{
     await page.locator('#download').click();
+    await page.click('#saveSong');
     await page.waitForFunction(()=>document.querySelector('#notice').textContent.includes('Artwork changed'));
     const counts=await page.evaluate(async()=>{
       const result=req=>new Promise((resolve,reject)=>{

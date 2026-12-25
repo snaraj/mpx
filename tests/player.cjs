@@ -64,7 +64,27 @@ async function exercise() {
     await p.locator('#query').fill('light between');
     await p.waitForFunction(()=>document.querySelectorAll('.tile').length===2);
     await p.locator('.tile').nth(1).click();
-    await p.waitForFunction(()=>document.querySelector('#edition').textContent.includes('Night'));
+    await p.waitForFunction(()=>document.querySelector('#album').title.includes('Night'));
+    assert.equal(await p.innerText('#year'),'2025');
+    assert.equal((await p.innerText('#description')).split('2025').length,2);
+    assert.ok(await p.locator('#edition').isHidden());
+    assert.ok(await p.locator('#credit > button#artist + span#year').isVisible());
+    assert.ok(await p.locator('#play[aria-label="Play"][title="Play"]').isVisible());
+    for(const id of ['play','download']){
+      const control=p.locator('#'+id);
+      assert.equal(await control.innerText(),'');
+      const box=await control.boundingBox();
+      assert.equal(box.width,box.height);
+    }
+    const download=p.locator('#download[aria-haspopup="dialog"]');
+    assert.equal(await download.getAttribute('title'),'Save offline');
+    await download.press('Enter');
+    const dialog=p.getByRole('dialog',{name:'Save offline'});
+    await dialog.locator('#saveSong:enabled').waitFor();
+    assert.ok(await dialog.getByRole('button',{name:'Save album',exact:true}).isEnabled());
+    await p.keyboard.press('Escape');
+    await dialog.waitFor({state:'hidden'});
+    assert.ok(await download.evaluate(b=>b===document.activeElement));
     await p.locator('#query').fill('');
     await p.waitForFunction(()=>document.querySelectorAll('.tile').length>=5);
     await p.locator('#info').click();
@@ -83,6 +103,7 @@ async function exercise() {
     start=now();
     await p.locator('#play').click();
     await p.waitForFunction(()=>document.querySelector('audio').currentTime>0);
+    await p.waitForSelector('#play[aria-label="Pause"][title="Pause"]');
     metrics.toTimeProgression=now()-start;
     await p.locator('#seek').evaluate(s=>{
       s.value=100*2/document.querySelector('audio').duration;
@@ -131,6 +152,7 @@ async function exercise() {
       return originalCall(request);
     };
     await p.locator('#download').click();
+    await p.click('#saveSong');
     await p.waitForFunction(()=>document.getElementById('notice').textContent.includes('Source unavailable'));
     assert.equal(await p.evaluate(async()=>(await (await import('/local.js')).savedItems()).length),0);
     bridge.call=originalCall;fault=false;
@@ -138,7 +160,8 @@ async function exercise() {
     await mismatchedCover(p,bridge);
     start=now();
     await p.locator('#download').click();
-    await p.waitForFunction(()=>document.getElementById('download').innerText==='Saved');
+    await p.click('#saveSong');
+    await p.waitForSelector('#download:enabled[aria-label^="Song saved"]');
     metrics.download=now()-start;
     await changedDownload(p,bridge);
     bridge.offline=true;
@@ -150,7 +173,7 @@ async function exercise() {
     const stale=await ctx.newPage();listen(stale);
     await stale.goto(origin);
     await stale.waitForSelector('.tile');
-    await stale.locator('#download').click();
+    await stale.locator('#download[aria-label="Edit copy"][title="Edit copy"]').click();
     await stale.locator('dialog input').fill('Stale edit');
     await p.locator('#download').click();
     await p.locator('dialog input').fill('Changed offline');
@@ -252,9 +275,10 @@ async function exercise() {
       return reply;
     };
     await p.locator('#library').click();
-    await p.waitForFunction(()=>document.querySelector('#download').innerText==='Save new version');
+    await p.waitForSelector('#download[aria-label="Save new version"]');
     await p.locator('#download').click();
-    await p.waitForFunction(()=>document.querySelector('#download').innerText==='Saved');
+    await p.click('#saveSong');
+    await p.waitForSelector('#download:enabled[aria-label^="Song saved"]');
     const copies=await p.evaluate(async()=>{
       const loc=await import('/local.js');
       return Promise.all((await loc.savedItems()).map(async item=>[item.title,(await loc.localAudio(item.id)).size]));

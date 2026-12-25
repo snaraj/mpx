@@ -153,12 +153,44 @@ async function editedJoin(browser,fixture){
   });
 }
 
+async function refreshSavedAlbum(browser,fixture){
+  const bridge=fixtureBridge(fixture);
+  await withPlayer(browser,bridge,async page=>{
+    await page.click('#download');
+    await page.click('#saveAlbum');
+    await page.waitForSelector('#download:enabled[aria-label^="Song saved"]');
+    await page.click('#download');
+    await page.waitForSelector('#saveSong:disabled');
+    assert.ok(await page.isDisabled('#saveAlbum'));
+    await page.keyboard.press('Escape');
+    const other=await page.context().newPage();
+    try{
+      await other.goto(origin);
+      await other.waitForSelector('#tracks .track');
+      await other.click('#saved');
+      await other.click('#removeOffline');
+      await other.click('#confirmRemove');
+      await other.getByText('Removed from this device',{exact:true}).waitFor();
+    }finally{await other.close();}
+    await page.click('#download');
+    await page.waitForSelector('#saveSong:enabled');
+    assert.ok(await page.isEnabled('#saveAlbum'));
+    await page.click('#saveAlbum');
+    await page.waitForSelector('#download:enabled[aria-label^="Song saved"]');
+    await page.click('#download');
+    await page.waitForSelector('#saveAlbum:disabled');
+    assert.ok(await page.isDisabled('#saveSong'));
+    console.log('Chooser refreshed after another window removed the song and restored the full album');
+  });
+}
+
 async function explicitCopy(browser,fixture){
   const bridge=fixtureBridge(fixture),{rows:[a],reads,controls}=bridge;
   await withPlayer(browser,bridge,async page=>{
     await noCopies(page);
     await page.click('#download');
-    await page.locator('#download:disabled').filter({hasText:'Saved'}).waitFor();
+    await page.click('#saveSong');
+    await page.waitForSelector('#download:enabled[aria-label^="Song saved"]');
     assert.deepEqual(await page.evaluate(async()=>{
       const {savedItems}=await import('/local.js');
       return (await savedItems()).map(t=>t.sourceId);
@@ -319,6 +351,7 @@ async function run(){
     await queuePlayback(browser,fixture);
     await editedJoin(browser,fixture);
     await explicitCopy(browser,fixture);
+    await refreshSavedAlbum(browser,fixture);
     await boundaryControls(browser,fixture);
     await rejectedAudio(browser,fixture);
     await unavailableStorage(browser,fixture);

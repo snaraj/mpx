@@ -74,7 +74,6 @@ nav #pickers button:hover{color:var(--orange)}
 #status:before{content:"";width:7px;height:7px;border-radius:50%;background:var(--orange)}
 #status.busy:before{animation:pulse 1s infinite alternate}
 @keyframes pulse{to{opacity:.15}}
-#edition{overflow-wrap:anywhere}
 #tracks:has(.track:only-child) .track{border-bottom:1px solid var(--line)}
 #queue{gap:5px}
 #count{font:12px var(--mono);color:#e7bc97}
@@ -185,7 +184,7 @@ def render():
     page = replace(page, 'width=device-width, initial-scale=1', 'width=device-width, initial-scale=1, viewport-fit=cover')
     # The file-only player has its own navigation, catalog and transport.
     page = re.sub(r"<!-- library-only -->.*?<!-- /library-only -->", "", page, flags=re.S)
-    page = replace(page, r'<button id="artist".*?</button>', '<div id="artist"></div>')
+    page = replace(page, r'<button id="artist".*?</button>', '<span id="artist"></span>')
     css = (UI / "style.css").read_text(encoding="utf-8").split("/* Library player */")[0] + EXTRA + MOBILE
     # Only the player sees continuous. Keep the decoder's other module bindings
     # private, even when the whole file runs as a single classic script.
