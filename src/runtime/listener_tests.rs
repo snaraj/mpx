@@ -230,3 +230,114 @@ fn shelf_only_advertises_available_artwork_operations() {
         ));
     }
 }
+
+fn verified(ch: &mut Listener, req: &str) -> (Value, Vec<u8>) {
+    let frame = ch.reply(format!("{req}\n").as_bytes());
+    let reply = json::parse(&frame.line).unwrap();
+    assert_eq!(reply.get("ok"), Some(&true.into()));
+    (reply.get("result").unwrap().clone(), frame.bytes)
+}
+
+#[test]
+fn host_retires_in_flight_range_without_stalling_other_grants() {
+    use std::sync::mpsc::sync_channel;
+    let (_volume, engine, id, data) = fixture();
+    let mut slow = Listener::new(&engine, "demo", 2, 600, false).unwrap();
+    let mut peer = Listener::new(&engine, "demo", 2, 600, true).unwrap();
+    let revoke = slow.revoker();
+    verified(&mut slow, CAPS);
+    let owner = verified(&mut peer, CAPS).0;
+    let initial = verified(&mut peer, STATE).0;
+    let req = control(
+        &initial,
+        "sequence",
+        &format!(r#","tracks":["{id}","{id}"]"#),
+    );
+    let playing = verified(&mut peer, &req).0;
+    assert_eq!(playing.get("owner"), owner.get("controller"));
+    let range = format!(
+        r#"{{"op":"read_binary","protocol":1,"track":"{id}","sha256":"{}","offset":3,"count":11}}"#,
+        sha256(&data)
+    );
+    let line = format!("{range}\n");
+    let timeout = Duration::from_secs(5);
+    // Hold a real prepared range inside dispatch. The host must not need
+    // the blocked channel's lock or a second message on that channel.
+    std::thread::scope(|scope| {
+        let (send, ready) = sync_channel(1);
+        let (release, wait) = sync_channel(1);
+        let expected = &data[3..14];
+        let slow_ref = &mut slow;
+        let pending = scope.spawn(move || {
+            let result = slow_ref.request_with(line.as_bytes(), |engine, request| {
+                let frame = transport::dispatch(engine, request)?;
+                assert_eq!(frame.bytes, expected);
+                send.send(()).unwrap();
+                wait.recv_timeout(timeout).unwrap();
+                Ok(frame)
+            });
+            let mut wire = Vec::new();
+            transport::respond(result).write(&mut wire).unwrap();
+            wire
+        });
+        ready.recv_timeout(timeout).unwrap();
+        revoke.revoke();
+        revoke.revoke();
+        assert_eq!(verified(&mut peer, &range).1, expected);
+        let current = verified(&mut peer, STATE).0;
+        assert_eq!(current.get("owner"), owner.get("controller"));
+        assert_eq!(current.get("session_rev"), playing.get("session_rev"));
+        release.send(()).unwrap();
+        let wire = pending.join().unwrap();
+        assert_eq!(wire.first(), Some(&b'{'));
+        assert_eq!(wire.last(), Some(&b'\n'));
+        assert_eq!(
+            json::parse(std::str::from_utf8(&wire).unwrap()).unwrap(),
+            object([("ok", false.into()), ("error", "revoked".into())])
+        );
+    });
+    for req in [CAPS, STATE, &range] {
+        let frame = slow.reply(format!("{req}\n").as_bytes());
+        assert!(frame.bytes.is_empty());
+        assert_eq!(
+            json::parse(&frame.line).unwrap().get("error"),
+            Some(&"revoked".into())
+        );
+    }
+    let mut fresh = Listener::new(&engine, "demo", 2, 600, false).unwrap();
+    verified(&mut fresh, CAPS);
+    revoke.revoke();
+    assert_eq!(verified(&mut fresh, &range).1, &data[3..14]);
+}
+
+#[test]
+fn host_revocation_wins_over_late_source_error_and_blocks_dispatch() {
+    let (_volume, engine, _, _) = fixture();
+    let mut ch = Listener::new(&engine, "demo", 2, 60, false).unwrap();
+    verified(&mut ch, CAPS);
+    let revoke = ch.revoker();
+    let line = format!("{STATE}\n");
+    let result = ch.request_with(line.as_bytes(), |_, _| {
+        revoke.revoke();
+        Err("unavailable")
+    });
+    assert_eq!(result.err(), Some("revoked"));
+    let retry = ch.request_with(line.as_bytes(), |_, _| {
+        panic!("retired grant reached engine")
+    });
+    assert_eq!(retry.err(), Some("revoked"));
+    let mut other = Listener::new(&engine, "demo", 2, 60, false).unwrap();
+    let over = format!(
+        "{}{}\n",
+        CAPS,
+        " ".repeat(super::super::MAX_LINE - CAPS.len())
+    );
+    assert_eq!(other.request(over.as_bytes()).err(), Some(BAD));
+    assert_eq!(
+        other.request(line.as_bytes()).err(),
+        Some("negotiation_required")
+    );
+    verified(&mut other, CAPS);
+    let error = other.request_with(line.as_bytes(), |_, _| Err("unavailable"));
+    assert_eq!(error.err(), Some("unavailable"));
+}
