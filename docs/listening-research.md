@@ -4,9 +4,14 @@
 
 Open **Recording details** for each copy. Compare the release, edition,
 track number and credits. Two identical files at different paths remain
-separate copies. A different folder or edition can also give a release
-its own sleeve. Checking the spelling of the album artist and the disc tags
-can help explain why a multi-disc album appears on several sleeves.
+separate copies.
+
+If one album appears on several sleeves, compare the parent folder, album
+title, album artist, edition and MusicBrainz release ID across the files.
+For example, putting each disc in a separate folder gives it a separate
+sleeve even when the album tags match. Within one sleeve, MPX sorts by
+disc number and then track number. Check those two tags if tracks play
+in the wrong order.
 
 Use [Organize](organizing.md#find-and-review-a-group) to label a group of
 copies without renaming files. For example, to keep vinyl transfers easy
@@ -31,3 +36,19 @@ If the recording is correct, check the output device and the active profile
 in [Settings](listening-tools.md). Compare the same passage at matched
 levels before changing the EQ. A file checksum verifies the stored bytes.
 It cannot tell you how the operating system or audio device processes them.
+
+## Can a listener find the same edition again?
+
+These two proposed usability checks use a test library with two editions
+of the same recording. They have no participant results yet.
+
+1. **Choose an edition.** Ask a listener to find a specific edition without
+   telling them which controls to use. Compare their selection with the
+   expected release and ask which details helped them decide.
+2. **Return to it offline.** Ask them to [save the selected song](offline.md),
+   wait for the checkmark and disconnect from the library. Have them reopen
+   **Offline** and play the saved copy. Check that it is the intended edition.
+
+For each task, record whether the listener finished without help, how long
+it took and where they hesitated. Keep the results separate from
+[automated playback measurements](verification.md).
