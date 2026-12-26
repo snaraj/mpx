@@ -6,6 +6,10 @@ use crate::{
     transport::{self, Frame},
     Engine, Result,
 };
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant, SystemTime};
 use std::{io, path::Path};
 
@@ -38,7 +42,22 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     .map_err(|_| super::IO)
 }
 
-struct Listener<'a> {
+/// A trusted host may keep this handle on another thread. No method on it
+/// can read, extend or re-enable a grant. Each channel owns a distinct latch.
+#[derive(Clone, Default)]
+pub(super) struct Revoker(Arc<AtomicBool>);
+
+impl Revoker {
+    pub(super) fn revoke(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub(super) fn retired(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+pub(super) struct Listener<'a> {
     engine: &'a Engine,
     library: &'a str,
     slot: u64,
@@ -46,7 +65,7 @@ struct Listener<'a> {
     issued: SystemTime,
     started: Instant,
     lifetime: Duration,
-    revoked: bool,
+    revoker: Revoker,
     negotiated: bool,
     observed: bool,
 }
@@ -58,7 +77,7 @@ fn success(value: Value) -> Frame {
 }
 
 impl<'a> Listener<'a> {
-    fn new(
+    pub(super) fn new(
         engine: &'a Engine,
         library: &'a str,
         slot: u64,
@@ -86,14 +105,14 @@ impl<'a> Listener<'a> {
             issued: SystemTime::now(),
             started: Instant::now(),
             lifetime: Duration::from_secs(seconds),
-            revoked: false,
+            revoker: Revoker::default(),
             negotiated: false,
             observed: false,
         })
     }
 
     fn live(&mut self) -> Result<()> {
-        if self.revoked {
+        if self.revoker.retired() {
             return Err("revoked");
         }
         // A suspended machine can stop the monotonic clock. Latch expiry
@@ -107,8 +126,8 @@ impl<'a> Listener<'a> {
         Ok(())
     }
 
-    fn revoke(&mut self) {
-        self.revoked = true;
+    pub(super) fn revoker(&self) -> Revoker {
+        self.revoker.clone()
     }
 
     fn capabilities(&self) -> Frame {
@@ -138,13 +157,21 @@ impl<'a> Listener<'a> {
         ]))
     }
 
-    fn reply(&mut self, line: &[u8]) -> Frame {
+    pub(super) fn reply(&mut self, line: &[u8]) -> Frame {
         transport::respond(self.request(line))
     }
 
     fn request(&mut self, line: &[u8]) -> Result<Frame> {
+        self.request_with(line, transport::dispatch)
+    }
+
+    fn request_with(
+        &mut self,
+        line: &[u8],
+        dispatch: impl FnOnce(&Engine, &Value) -> Result<Frame>,
+    ) -> Result<Frame> {
         self.live()?;
-        if !line.ends_with(b"\n") {
+        if line.len() > super::MAX_LINE || !line.ends_with(b"\n") {
             return Err(BAD);
         }
         let Value::Object(mut fields) = json::parse(std::str::from_utf8(line).map_err(|_| BAD)?)?
@@ -163,7 +190,9 @@ impl<'a> Listener<'a> {
             }
             self.negotiated = true;
             self.observed = false;
-            return Ok(self.capabilities());
+            let response = self.capabilities();
+            self.live()?;
+            return Ok(response);
         }
         if !self.negotiated {
             return Err("negotiation_required");
@@ -174,7 +203,7 @@ impl<'a> Listener<'a> {
         let action = fields.get("action").and_then(Value::as_str);
         let keys: &[&str] = match op {
             "revoke" if fields.len() == 1 => {
-                self.revoke();
+                self.revoker().revoke();
                 return Ok(success(object([("revoked", true.into())])));
             }
             "search" => &["query", "after", "limit", "release", "shelf"],
@@ -244,7 +273,7 @@ impl<'a> Listener<'a> {
                 success(page)
             })
         } else {
-            transport::dispatch(self.engine, &request)
+            dispatch(self.engine, &request)
         };
         if state {
             self.observed = result.is_ok();
@@ -252,8 +281,9 @@ impl<'a> Listener<'a> {
         if control && matches!(result, Err("changed")) {
             self.observed = false;
         }
-        // Suppress a late read, including the binary payload, on expiry.
-        // An already committed control must be reconciled by a fresh poll.
+        // Delivery admission. Drop even a completed binary range if the host
+        // retired this grant during dispatch. An accepted control can already
+        // have committed. A transport must discard its own buffered frames.
         self.live()?;
         result
     }
