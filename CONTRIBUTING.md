@@ -17,21 +17,20 @@ share separately if the reproduction used local pipes.
 The [server roadmap #61](https://github.com/snaraj/mpx/issues/61) is the
 source of truth. Keep a link to each scoped issue there with its assignee,
 current status, blockers, next check and evidence link. Update the entry when
-any of those change. Link web work to the
-[web parent #62](https://github.com/snaraj/mpx/issues/62).
+any of those change. Use [#62](https://github.com/snaraj/mpx/issues/62)
+only for the collection performance workstream.
 [Issue #67](https://github.com/snaraj/mpx/issues/67) tracks this guide.
 
-Use GitHub's native fields on the issue and PR. Ask a maintainer to set fields
-you cannot edit. Project access is pending. Track work in #61 until the
-Project is confirmed, then link the same items.
+Use GitHub's native fields on the issue and PR. If Project access is unavailable,
+link to #61 and record pending membership there until verified.
 
 | Field | Selection |
 | --- | --- |
 | Assignee | The person responsible for the next step |
-| Project | MPX · Product and delivery (pending) |
-| Milestone | [Alpha · End-to-end qualification](https://github.com/snaraj/mpx/milestone/5) (#5) |
-| Type label | One of `enhancement`, `bug`, `documentation`, `qualification` |
-| Area label | `area: <area>`, for example `area: server` |
+| Project | MPX · Product and delivery |
+| Milestone | Use the target milestone. [Alpha · End-to-end qualification](https://github.com/snaraj/mpx/milestone/5) (#5) applies only to this alpha. |
+| Type labels | `enhancement`, `bug` or `documentation` for changes. Use `roadmap` for umbrellas. Use `qualification` alone or alongside a change type. |
+| Area label | Choose an existing area such as `area: collection` |
 | Priority label | `priority: P0`, `priority: P1` or `priority: P2` |
 | Status label | `status: planned`, `status: active`, `status: review`, `status: blocked` or `status: verify` |
 
@@ -48,8 +47,8 @@ and record what still needs testing.
 - Only a PR targeting `main` that completes a scoped issue uses one
   `Closes #<number>` line. Use `Refs #<number>` for partial work, other bases,
   dependencies and umbrellas. Never auto-close an umbrella from a PR or commit.
-  For example, PR #57 into `main` uses `Closes #63` and references #62.
-  Both #61 and #62 stay open.
+  After retargeting a stacked PR, recheck its base and verify the closing link
+  in GitHub. For example, PR #57 into `main` uses `Closes #63` and references #62.
 - Re-read the latest body before editing. Keep existing changes, review links
   and original test evidence. Append corrections and reruns under the exact
   full SHA tested. Earlier results belong to that revision.
@@ -58,3 +57,6 @@ and record what still needs testing.
   restore compatible data. Separate synthetic results from live verification.
 - Share only redacted, reproducible evidence. Omit credentials, hostnames,
   local paths, personal media, catalog data and raw logs.
+- Before Ready and again before guarded merge, verify independent approval
+  of the exact head SHA, passing required checks and resolved review threads.
+  Recheck all three after a new commit.
