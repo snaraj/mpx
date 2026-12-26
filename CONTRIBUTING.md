@@ -53,8 +53,13 @@ and record what still needs testing.
   and original test evidence. Append corrections and reruns under the exact
   full SHA tested. Earlier results belong to that revision.
 - Follow [local checks](docs/ci.md). Report the build, platform, commands,
-  results, skips, limitations and rollback. For a catalog change, state how to
-  restore compatible data. Separate synthetic results from live verification.
+  results, skips and limitations. State the failure mode, detection signal
+  and rollback. For example, finding half an album after an interrupted import
+  signals a partial publication. Explain how to restore the prior catalog.
+- Record post-merge, device and release checks separately. Link the proof or
+  name the pending check and its owner. A synthetic import can pass while
+  recovery on a live share still needs testing. Remove current-work labels
+  on closure and keep the outcome, milestone and evidence available.
 - Share only redacted, reproducible evidence. Omit credentials, hostnames,
   local paths, personal media, catalog data and raw logs.
 - Before Ready and again before guarded merge, verify independent approval

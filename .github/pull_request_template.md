@@ -12,9 +12,15 @@ Closes #
 ## Decision
 <!-- Which alternatives did you consider, why this choice, and when would you revisit it? -->
 
-## Evidence and rollback
-<!-- Full tested head SHA, platform, commands, results, skips and limitations. Append reruns by SHA. Keep original evidence. -->
+## Risk and rollback
+<!-- What could fail for a listener or operator? Which symptom or measurement would reveal it? -->
 <!-- How can this be reverted safely? Include data recovery if relevant. -->
+
+## Evidence for this revision
+<!-- Full tested head SHA, platform, commands, results, skips and limitations. Append reruns by SHA. Keep original evidence. -->
+
+## Verification after integration
+<!-- List pending checks and owners, or link separate evidence for the merged build, physical devices and release. Mark unrelated checks out of scope. -->
 
 <!-- Set assignee and target milestone. Use #5 (Alpha · End-to-end qualification) only for this alpha.
 Update #61. Use #62 only for collection performance. If Project MPX · Product and delivery is unavailable, record pending membership in #61 until verified.
