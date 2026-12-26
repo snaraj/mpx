@@ -493,6 +493,7 @@ function updateControls(){
 // when the user visits every page or a single release contains thousands of rows.
 const smallCatalog=2048, windowSize=240;
 let releasePending=false;
+let panelOrigin=null;
 // A late search reply can rebuild the row reached by Tab. Restore only the
 // same control, and only if it still had keyboard focus at replacement time.
 function rowFocus(box){
@@ -505,8 +506,8 @@ function rowFocus(box){
   const index=[...row.children].indexOf(active);
   // A saved playlist can repeat a track. Keep its occurrence as well as its ID.
   const slot=box.id==='tracks'?[...box.children].indexOf(row):-1;
-  return ()=>{
-    if(document.activeElement!==document.body)return;
+  return closed=>{
+    if(document.activeElement!==document.body&&!closed?.contains(document.activeElement))return;
     const next=slot<0?[...box.children].find(item=>item.dataset[field]===key):box.children[slot];
     if(next?.dataset[field]!==key)return;
     (field==='release'?next:next.children[index])?.focus({preventScroll:true});
@@ -752,7 +753,15 @@ function render(keep=false,added=null){
   const restore=added?null:rowFocus($('collection'));
   paint(!added);
   restore?.();
-  const target=(keep&&(added?selected:rows.find(t=>t.id===selected?.id)))||results.songs[0];
+  // A refresh leaves the old sleeves usable until the first reply. Never
+  // silently retarget a focused album action between selection and Enter.
+  const active=panelOrigin?.opener||document.activeElement;
+  const onAlbum=$('featured').contains(active)&&(panelOrigin||active.matches(':focus-visible'));
+  const target=((keep||onAlbum)&&(added?selected:rows.find(t=>t.id===selected?.id)))||results.songs[0];
+  if(onAlbum&&(target?.id!==selected?.id||target?.release!==selected?.release||shownCopy)){
+    if(panelOrigin)panelOrigin.changed=true;
+    else jumpTo($('skipResults'));
+  }
   if(!added||target!==selected||(!fetching&&releasePending))select(target);
 }
 const availableFormats=new Set();
@@ -1610,12 +1619,29 @@ async function sync(){
     }
   }catch{connected(false);}
 }
+$('panel').addEventListener('close',()=>{
+  if($('panel').open||!panelOrigin)return;
+  const {opener,restore,release,playlist,changed}=panelOrigin;
+  panelOrigin=null;
+  // Leave native dialog restoration and any intervening navigation alone.
+  if(changed&&document.activeElement===opener)jumpTo($('skipResults'));
+  // With a detached opener, focus can still be on the hidden close button.
+  const lost=()=>document.activeElement===document.body||$('panel').contains(document.activeElement);
+  if(!lost()||opener.isConnected)return;
+  if(!changed&&release===selected?.release&&playlist===shownCopy?.list.token)restore?.($('panel'));
+  if(lost())jumpTo($('skipResults'));
+});
 function panel(title){
   const body=$('body'),heading=el('h2',title);
   heading.id='panel-title';
   $('panel').setAttribute('aria-labelledby',heading.id);
   body.replaceChildren(heading);
-  if(!$('panel').open)$('panel').showModal();
+  if(!$('panel').open){
+    const opener=document.activeElement,restore=rowFocus($('tracks'))||rowFocus($('collection'));
+    panelOrigin=restore||($('featured').contains(opener)&&opener.matches(':focus-visible'))?
+      {opener,restore,release:selected?.release,playlist:shownCopy?.list.token}:null;
+    $('panel').showModal();
+  }
   $('panel').scrollTop=0;
   return body;
 }

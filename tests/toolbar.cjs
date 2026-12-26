@@ -2,15 +2,18 @@
 const assert=require('node:assert/strict');
 const {chromium,webkit}=require('playwright');
 const {Bridge,attach,origin,childEnv}=require('../tools/client.cjs');
-// Exercise the actual tab sequence. Locator.press would focus a target for us.
-async function keyboard(p){
-  const press=key=>p.keyboard.press(key);
-  const focused=async selector=>assert.ok(await p.evaluate(selector=>{
+async function visibleFocus(p,selector){
+  assert.ok(await p.evaluate(selector=>{
     const node=document.activeElement,style=getComputedStyle(node),r=node.getBoundingClientRect();
     return node.matches(selector+':focus-visible')&&style.outlineStyle!=='none'&&
       parseFloat(style.outlineWidth)>0&&r.top>=0&&r.bottom<=innerHeight&&
       node.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
   },selector),'Expected visible keyboard focus on '+selector);
+}
+// Exercise the actual tab sequence. Locator.press would focus a target for us.
+async function keyboard(p){
+  const press=key=>p.keyboard.press(key);
+  const focused=selector=>visibleFocus(p,selector);
   const named=async (id,name)=>assert.equal(await p.getByRole('button',{name,exact:true}).getAttribute('id'),id);
   await named('grid','Albums');
   await named('list','Songs');
@@ -58,6 +61,148 @@ async function backTo(p,selector){
   }
   assert.fail('Could not tab back to '+selector);
 }
+async function tabTo(p,selector){
+  for(let i=0;i<16;i++){
+    await p.keyboard.press('Tab');
+    if(await p.locator(selector+':focus-visible').count())return;
+  }
+  assert.fail('Could not tab to '+selector);
+}
+async function collectionKeys(p,hold,release,commands,trackB,removed){
+  const press=key=>p.keyboard.press(key);
+  const sleeves=p.locator('#collection .tile strong');
+  assert.deepEqual(await sleeves.allTextContents(),['Album A','Album B']);
+  await tabTo(p,'#library');
+  await hold('Enter');
+  await backTo(p,'#skipResults');
+  await press('Enter');await visibleFocus(p,'#collection .tile:first-child');
+  await press('Tab');await visibleFocus(p,'#collection .tile:nth-child(2)');
+  await press('Enter');await visibleFocus(p,'#play');
+  const play=p.getByRole('button',{name:'Play Album B',exact:true});
+  assert.equal(await play.getAttribute('id'),'play');
+  assert.equal(commands.length,0);
+  release();
+  // The changed first label proves the reply has been rendered before Enter.
+  await p.getByText('Album A refreshed',{exact:true}).first().waitFor();
+  if(removed){
+    assert.deepEqual(await sleeves.allTextContents(),['Album A refreshed']);
+    await visibleFocus(p,'#skipResults');
+    await press('Enter');await visibleFocus(p,'#collection .tile:first-child');
+    assert.equal(commands.length,0,'Returning to results must not start Album A');
+  }else{
+    await visibleFocus(p,'#play');
+    const stillSelected=await play.count();
+    assert.equal(commands.length,0);
+    await Promise.all([p.waitForResponse(r=>r.url()===origin+'/api'&&
+      r.request().postDataJSON().op==='control'),press('Enter')]);
+    assert.deepEqual(commands.map(c=>[c.action,c.track]),[['select',trackB]]);
+    assert.equal(stillSelected,1);
+  }
+}
+async function dialogKeys(p,hold,release,removed){
+  const press=key=>p.keyboard.press(key);
+  const queue='#tracks button[aria-label^="Queue "]';
+  // Local search matches survive an additive server search. Only a fresh
+  // Collection page can actually take the invoking track away.
+  if(removed){
+    await tabTo(p,'#library');
+    await hold('Enter');
+  }else{
+    await press('/');
+    await hold('x');
+    assert.equal(await p.inputValue('#query'),'x');
+  }
+  await backTo(p,'#skipActions');
+  await press('Enter');await visibleFocus(p,'#play');
+  await tabTo(p,queue);
+  const old=await p.locator(queue+':focus-visible').elementHandle();
+  const name=await old.getAttribute('aria-label');
+  assert.match(name,/Mix one/);
+  await press('q');
+  const dialog=p.getByRole('dialog',{name:'Up next'});
+  await dialog.waitFor();
+  assert.ok(await old.evaluate(node=>node.isConnected));
+  assert.ok(await dialog.evaluate(node=>node.contains(document.activeElement)));
+  release();
+  await p.waitForFunction(node=>!node.isConnected,old);
+  assert.equal(await p.locator(queue).count(),removed?1:2);
+  assert.ok(await dialog.evaluate(node=>node.contains(document.activeElement)));
+  await press('Escape');
+  await dialog.waitFor({state:'hidden'});
+  // Native dialog close is dispatched after the dialog becomes hidden.
+  if(removed){
+    await p.waitForSelector('#skipResults:focus-visible');
+    await visibleFocus(p,'#skipResults');
+    assert.equal(await p.getByRole('button',{name,exact:true}).count(),0);
+    assert.equal(await p.locator(queue+':focus-visible').count(),0);
+  }else{
+    await p.waitForSelector(queue+':focus-visible');
+    await visibleFocus(p,queue);
+    assert.equal(await p.locator(queue+':focus-visible').getAttribute('aria-label'),name);
+  }
+}
+// The reply gate is per page. Keep the service's own state untouched even if
+// a regression sends an unexpected command while navigating.
+async function pendingKeys(browser,bridge,dialog,removed){
+  const context=await browser.newContext({serviceWorkers:'block'});
+  const call=bridge.call,commands=[],errors=[];
+  let release,entered,armed=false,tracks;
+  const gate=new Promise(resolve=>release=resolve),pending=new Promise(resolve=>entered=resolve);
+  bridge.call=async req=>{
+    if(req.op==='control'){
+      commands.push(req);
+      return {ok:false,error:'invalid'};
+    }
+    const reply=await call.call(bridge,req);
+    if(req.op!=='search'||!reply.ok)return reply;
+    const rows=reply.result.items;
+    if(!tracks)tracks=rows.slice(0,2).map((row,i)=>({...rows[0],id:row.id,artist:'Mix',album_artist:'Mix',
+      album:dialog||!i?'Album A':'Album B',release:dialog?rows[0].id:row.id,
+      title:i?'Mix two':'Mix one',track_no:i+1}));
+    reply.result.items=tracks;
+    if(armed){
+      entered();
+      await gate;
+      if(dialog){
+        if(removed)reply.result.items=[tracks[1]];
+      }else{
+        reply.result.items=[{...tracks[0],album:'Album A refreshed'}];
+        if(!removed)reply.result.items.push(tracks[1]);
+      }
+    }
+    return reply;
+  };
+  try{
+    await attach(context,bridge);
+    const p=await context.newPage();
+    p.setDefaultTimeout(4000);
+    p.on('pageerror',e=>errors.push(e.name));
+    const hold=async key=>{
+      armed=true;
+      await p.keyboard.press(key);
+      let timer;
+      try{
+        await Promise.race([pending,new Promise((_,reject)=>{
+          timer=setTimeout(()=>reject(new Error('Expected a pending first page')),4000);
+        })]);
+      }finally{clearTimeout(timer);}
+    };
+    await p.goto(origin);
+    await p.waitForSelector('#collection .tile');
+    await p.waitForSelector('#connection.online');
+    assert.equal(tracks.length,2);
+    assert.notEqual(tracks[0].id,tracks[1].id);
+    if(dialog){
+      await dialogKeys(p,hold,release,removed);
+      assert.equal(commands.length,0);
+    }else await collectionKeys(p,hold,release,commands,tracks[1].id,removed);
+    assert.deepEqual(errors,[]);
+  }finally{
+    release();
+    bridge.call=call;
+    await context.close();
+  }
+}
 async function offlineKeys(p){
   // Start on the saved shelf, without a locator click or a synthetic focus().
   await p.keyboard.press('/');
@@ -76,11 +221,18 @@ async function offlineKeys(p){
   await p.keyboard.press('Escape');
   await p.waitForSelector('#play:focus-visible');
 }
-async function run(engine){
+async function run(engine,failures){
   const browser=await engine.launch({env:childEnv(),headless:true,
     ...(engine===chromium?{chromiumSandbox:true,args:['--mute-audio','--disable-background-networking']}:{} )});
   const bridge=new Bridge(process.argv.slice(2));
   try{
+    for(const dialog of [false,true])for(const removed of [false,true]){
+      const label=engine.name()+' pending '+(dialog?'Queue':'Collection')+(removed?' removed':' retained');
+      try{
+        await pendingKeys(browser,bridge,dialog,removed);
+        console.log(label+' passed');
+      }catch(e){failures.push(new Error(label+' · '+e.message,{cause:e}));}
+    }
     if(engine===webkit){
       await require('./visual.cjs').visual(browser);
       console.log('WebKit cover cache, artwork cancellation and scroll recovery passed');
@@ -270,4 +422,8 @@ async function run(engine){
     console.log(engine.name()+' single-row collection controls and narrow-screen sort passed');
   }finally{bridge.close();await browser.close();}
 }
-(async()=>{await run(chromium);await run(webkit);})().catch(e=>{console.error(e);process.exitCode=1;});
+(async()=>{
+  const failures=[];
+  await run(chromium,failures);await run(webkit,failures);
+  if(failures.length)throw new AggregateError(failures,'Pending keyboard focus');
+})().catch(e=>{console.error(e);process.exitCode=1;});
