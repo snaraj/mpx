@@ -102,11 +102,17 @@ async function collectionKeys(p,hold,release,commands,trackB,removed){
 async function dialogKeys(p,hold,release,removed){
   const press=key=>p.keyboard.press(key);
   const queue='#tracks button[aria-label^="Queue "]';
+  const last=removed==='last';
   // Local search matches survive an additive server search. Only a fresh
   // Collection page can actually take the invoking track away.
   if(removed){
     await tabTo(p,'#library');
     await hold('Enter');
+    if(last){
+      await press('/');
+      await p.keyboard.type('two');
+      assert.equal(await p.locator('#collection .tile').count(),1);
+    }
   }else{
     await press('/');
     await hold('x');
@@ -117,15 +123,20 @@ async function dialogKeys(p,hold,release,removed){
   await tabTo(p,queue);
   const old=await p.locator(queue+':focus-visible').elementHandle();
   const name=await old.getAttribute('aria-label');
-  assert.match(name,/Mix one/);
+  assert.match(name,last?/Mix two/:/Mix one/);
   await press('q');
   const dialog=p.getByRole('dialog',{name:'Up next'});
   await dialog.waitFor();
   assert.ok(await old.evaluate(node=>node.isConnected));
   assert.ok(await dialog.evaluate(node=>node.contains(document.activeElement)));
   release();
-  await p.waitForFunction(node=>!node.isConnected,old);
-  assert.equal(await p.locator(queue).count(),removed?1:2);
+  if(last){
+    await p.waitForSelector('#empty:visible');
+    assert.equal(await p.locator(queue+':visible').count(),0);
+  }else{
+    await p.waitForFunction(node=>!node.isConnected,old);
+    assert.equal(await p.locator(queue).count(),removed?1:2);
+  }
   assert.ok(await dialog.evaluate(node=>node.contains(document.activeElement)));
   await press('Escape');
   await dialog.waitFor({state:'hidden'});
@@ -135,6 +146,7 @@ async function dialogKeys(p,hold,release,removed){
     await visibleFocus(p,'#skipResults');
     assert.equal(await p.getByRole('button',{name,exact:true}).count(),0);
     assert.equal(await p.locator(queue+':focus-visible').count(),0);
+    if(last){await press('Enter');await visibleFocus(p,'#empty');}
   }else{
     await p.waitForSelector(queue+':focus-visible');
     await visibleFocus(p,queue);
@@ -155,16 +167,20 @@ async function pendingKeys(browser,bridge,dialog,removed){
     }
     const reply=await call.call(bridge,req);
     if(req.op!=='search'||!reply.ok)return reply;
+    // The pending collection remains nonempty, but its only matching song
+    // vanishes. A search for extra indexed fields cannot bring it back.
+    if(removed==='last'&&req.query){reply.result.items=[];return reply;}
     const rows=reply.result.items;
+    const sameAlbum=dialog&&removed!=='last';
     if(!tracks)tracks=rows.slice(0,2).map((row,i)=>({...rows[0],id:row.id,artist:'Mix',album_artist:'Mix',
-      album:dialog||!i?'Album A':'Album B',release:dialog?rows[0].id:row.id,
+      album:sameAlbum||!i?'Album A':'Album B',release:sameAlbum?rows[0].id:row.id,
       title:i?'Mix two':'Mix one',track_no:i+1}));
     reply.result.items=tracks;
     if(armed){
       entered();
       await gate;
       if(dialog){
-        if(removed)reply.result.items=[tracks[1]];
+        if(removed)reply.result.items=[tracks[removed==='last'?0:1]];
       }else{
         reply.result.items=[{...tracks[0],album:'Album A refreshed'}];
         if(!removed)reply.result.items.push(tracks[1]);
@@ -226,8 +242,9 @@ async function run(engine,failures){
     ...(engine===chromium?{chromiumSandbox:true,args:['--mute-audio','--disable-background-networking']}:{} )});
   const bridge=new Bridge(process.argv.slice(2));
   try{
-    for(const dialog of [false,true])for(const removed of [false,true]){
-      const label=engine.name()+' pending '+(dialog?'Queue':'Collection')+(removed?' removed':' retained');
+    for(const dialog of [false,true])for(const removed of dialog?[false,true,'last']:[false,true]){
+      const state=removed==='last'?'last match removed':removed?'removed':'retained';
+      const label=engine.name()+' pending '+(dialog?'Queue ':'Collection ')+state;
       try{
         await pendingKeys(browser,bridge,dialog,removed);
         console.log(label+' passed');

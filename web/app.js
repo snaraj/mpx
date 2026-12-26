@@ -1624,11 +1624,12 @@ $('panel').addEventListener('close',()=>{
   const {opener,restore,release,playlist,changed}=panelOrigin;
   panelOrigin=null;
   // Leave native dialog restoration and any intervening navigation alone.
-  if(changed&&document.activeElement===opener)jumpTo($('skipResults'));
-  // With a detached opener, focus can still be on the hidden close button.
+  // A filter can hide the whole album without detaching its buttons. Native
+  // focus may then still be on the closed dialog, just as for a detached row.
   const lost=()=>document.activeElement===document.body||$('panel').contains(document.activeElement);
+  if(changed&&(document.activeElement===opener||lost()))return jumpTo($('skipResults'));
   if(!lost()||opener.isConnected)return;
-  if(!changed&&release===selected?.release&&playlist===shownCopy?.list.token)restore?.($('panel'));
+  if(release===selected?.release&&playlist===shownCopy?.list.token)restore?.($('panel'));
   if(lost())jumpTo($('skipResults'));
 });
 function panel(title){
