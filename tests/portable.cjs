@@ -343,6 +343,60 @@ async function checkpoints(){
   console.log('Passive nonzero restore, native and engine seeks and active tab edits passed');
   console.log('Stale tab refusal, serialized checkpoints and reload during commit passed');
 }
+// Metadata-only MP3s. Tag sizes are synchsafe in both versions, frame sizes only in v2.4.
+function id3Tag(version,encoding,frames){
+  const sync=n=>Buffer.from([n>>>21,(n>>>14)&127,(n>>>7)&127,n&127]);
+  const body=Buffer.concat(frames.map(([key,value])=>{
+    const data=Buffer.from(value,['latin1','utf16le','utf16le','utf8'][encoding]);
+    if(encoding===2)data.swap16();
+    const size=sync(data.length+1);
+    if(version===3)size.writeUInt32BE(data.length+1);
+    return Buffer.concat([Buffer.from(key),size,Buffer.from([0,0,encoding]),data]);
+  }));
+  return Buffer.concat([Buffer.from([73,68,51,version,0,0]),sync(body.length),body]);
+}
+async function id3Credits(p,choose,query,tmp){
+  async function check(name,buffer,artists,extra={}){
+    const file=path.join(tmp,name+'.mp3');
+    fs.writeFileSync(file,buffer,{flag:'wx'});
+    await choose('#openFiles',[file]);
+    const display=artists.join(', ')||'Unknown artist';
+    assert.equal(await p.textContent('#by'),display,name);
+    assert.equal(await p.textContent('#artist'),extra.albumartist||display,name);
+    await p.click('#info');
+    const fields=await p.locator('#body dl dt').evaluateAll(nodes=>Object.fromEntries(
+      nodes.map(node=>[node.textContent,node.nextElementSibling.textContent])));
+    assert.deepEqual(fields,{File:path.basename(file),...(artists.length?{artist:artists.join(' · ')}:{}),...extra});
+    await p.keyboard.press('Escape');
+    assert.deepEqual(fs.readFileSync(file),buffer);
+  }
+  await check('Credits',id3Tag(3,0,[['TXXX','Song Writer\0A'],['TXXX','PRODUCER\0A'],
+    ['TXXX','Vocals\0B'],['TCOM','C'],['TEXT','D'],['TXXX','Writer\0E'],['TPE1','A/B\0ignored']]),
+    ['A/B'],{Songwriter:'A',Producer:'A',Vocalist:'B',Composer:'C',Lyricist:'D',Writer:'E'});
+  for(const encoding of [0,1,2,3]){
+    const bom=encoding===1?'\ufeff':'';
+    const first=encoding===0?'Élan':'北';
+    for(const end of ['','\0']){
+      const suffix=encoding+'-'+end.length;
+      await check('Solo-'+suffix,id3Tag(4,encoding,[['TPE1',bom+'A/B, C & D'+end]]),['A/B, C & D']);
+      const pair=bom+first+'\0'+(end?bom:'')+'Second'+end;
+      await check('Duo-'+suffix,id3Tag(4,encoding,[['TPE1',pair]]),[first,'Second']);
+    }
+  }
+  // A distinct album artist keeps both searches dependent on the track credits.
+  await check('Repeated',id3Tag(4,3,[['TPE1','\0First\0 \0First\0Second\0\0'],['TPE2','Ensemble'],
+    ['TXXX','Producer\0A/B\0'],['TCOM','Red\0Blue']]),['First','First','Second'],
+    {albumartist:'Ensemble',Producer:'A/B',Composer:'Red · Blue'});
+  for(const name of ['First','Second']){
+    await query('absent',0);
+    await query(name,1);
+  }
+  await check('Empty',id3Tag(4,3,[['TPE1','\0 \0'],['TXXX','Producer\0']]),[]);
+  const names=Array.from({length:25},(_,i)=>'Guest '+i);
+  await check('Bounded',id3Tag(4,3,[['TPE1','\0'+names.join('\0')],['TXXX','x'.repeat(81)+'\0ignored'],
+    ['TCOM','A'.repeat(2049)+'\0B'],['TALB','X'.repeat(16384)]]),names.slice(0,24),{Composer:'A'.repeat(2048)+' · B'});
+  console.log('Portable ID3 text values, rendered credits, search, limits and original bytes passed');
+}
 async function run(){
   await checkpoints();
   if(process.argv[2]==='--checkpoints-only')return;
@@ -556,19 +610,8 @@ async function browserChecks(demo){
     assert.ok(await p.locator('#year').isHidden());
     assert.equal(await p.innerText('#credit'),'Artist');
     assert.ok(!(await p.getAttribute('#album','title')).includes('Night Edition'));
-    // Metadata-only ID3v2.3. The short tag fits a single synchsafe size byte.
-    const frame=(key,value)=>Buffer.concat([Buffer.from(key),Buffer.from([0,0,0,value.length+1,0,0,0]),Buffer.from(value)]);
-    const frames=Buffer.concat([frame('TXXX','Song Writer\0A'),frame('TXXX','PRODUCER\0A'),
-      frame('TXXX','Vocals\0B'),frame('TCOM','C'),frame('TEXT','D'),frame('TXXX','Writer\0E')]);
-    assert(frames.length<128);
-    const header=Buffer.from([73,68,51,3,0,0,0,0,0,frames.length]);
     await p.reload();
-    await choose('#openFiles',[{name:'Credits.mp3',mimeType:'audio/mpeg',buffer:Buffer.concat([header,frames])}]);
-    await p.click('#info');
-    assert.deepEqual(await p.locator('#body dl dt').evaluateAll(nodes=>Object.fromEntries(
-      nodes.map(node=>[node.textContent,node.nextElementSibling.textContent]))),
-      {File:'Credits.mp3',Songwriter:'A',Producer:'A',Vocalist:'B',Composer:'C',Lyricist:'D',Writer:'E'});
-    await p.keyboard.press('Escape');
+    await id3Credits(p,choose,query,path.dirname(demo));
     // Device-local reload and mobile controls, still on the single offline file.
     const ready=()=>p.waitForFunction(()=>!document.querySelector('#openFiles').disabled);
     const saved=()=>p.waitForFunction(()=>document.querySelector('#localState').textContent==='Saved in this browser');
