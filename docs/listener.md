@@ -223,6 +223,14 @@ any short final block, before consuming the range.
 | missing, invalid or range | Correct the selection or input. |
 | busy or unavailable | Back off, preserve local state and check the source. |
 
+During a rescan, a new audio read, state query or playback command can
+return `changed` while another reader validates a replacement catalog.
+Discard the rejected request. Stop using buffered data for that attempt,
+then check the current session and recording before resuming. Never replay
+a queue edit automatically. A request already admitted on the previous
+snapshot can still finish. The first reader loading a new catalog can
+still wait for validation.
+
 The existing [operator protocol](architecture.md) remains separate and
 unchanged. To reproduce the isolated grant and conflict tests, run the
 native unit suite through `make check`.
