@@ -1666,11 +1666,12 @@ impl Engine {
         if stamp()? == active.stamp {
             return Ok(active);
         }
-        // Only one reader builds the next generation. While it is loading,
-        // transport and verified byte reads may use the last complete snapshot.
+        // A new request has already seen a different publication. The old
+        // snapshot can still name removed recordings, even with a valid hash.
+        // Let playback refresh instead of queuing behind a full index rebuild.
         let _gate = match self.loading.try_lock() {
             Ok(g) => g,
-            Err(std::sync::TryLockError::WouldBlock) if playback => return Ok(active),
+            Err(std::sync::TryLockError::WouldBlock) if playback => return Err(CHANGED),
             Err(std::sync::TryLockError::WouldBlock) => self.loading.lock().map_err(|_| IO)?,
             Err(_) => return Err(IO),
         };
@@ -1969,6 +1970,28 @@ impl Engine {
             "read" => Ok(self.audio_block(&index, req)?.legacy()),
             _ => Err(BAD),
         }
+    }
+}
+
+#[cfg(test)]
+impl Engine {
+    // Model a second reader validating a replacement. Release the loader
+    // even if a regression blocks a request instead of returning promptly.
+    pub(crate) fn during_reload(&self, run: impl FnOnce()) {
+        use std::{sync::mpsc, thread, time::Duration};
+        thread::scope(|scope| {
+            let (ready, wait) = mpsc::sync_channel(0);
+            let (done, release) = mpsc::channel();
+            let loader = scope.spawn(move || {
+                let _guard = self.loading.lock().unwrap();
+                ready.send(()).unwrap();
+                let _ = release.recv_timeout(Duration::from_secs(5));
+            });
+            wait.recv().unwrap();
+            run();
+            done.send(()).unwrap();
+            loader.join().unwrap();
+        });
     }
 }
 

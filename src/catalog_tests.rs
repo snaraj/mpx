@@ -906,6 +906,80 @@ fn incomplete_duplicate_or_foreign_mappings_cannot_publish_partial_state() {
 }
 
 #[test]
+fn reload_never_queues_a_removed_recording() {
+    let f = Fixture::new();
+    f.put("stay.flac", &flac(&["TITLE=Retained"], false));
+    f.put("gone.flac", &flac(&["TITLE=Removed"], false));
+    let db = f.index(false, 2);
+    let enqueue = |title| {
+        let page = search(&db, title);
+        object([
+            ("op", "control".into()),
+            ("action", "enqueue".into()),
+            ("client", "test".into()),
+            ("rev", 0usize.into()),
+            ("track", text(&items(&page)[0], "id").into()),
+        ])
+    };
+    let gone = enqueue("removed");
+    let stay = enqueue("retained");
+    let state = object([("op", "state".into())]);
+    let initial = db.request(&state).unwrap();
+    let room = || fs::read(f.state.join("room.json")).unwrap();
+    let before = room();
+    fs::remove_file(f.media.join("gone.flac")).unwrap();
+    assert_eq!(f.scan(false), Ok(1));
+    db.during_reload(|| {
+        for command in [&gone, &stay, &state, &gone] {
+            assert_eq!(db.request(command), Err("changed"));
+            assert_eq!(room(), before);
+        }
+    });
+    assert_eq!(db.request(&gone), Err("missing"));
+    assert_eq!(db.request(&state).unwrap(), initial);
+    assert_eq!(room(), before);
+    db.request(&stay).unwrap();
+    assert_eq!(
+        db.request(&state).unwrap().get("queue"),
+        Some(&V::Array(vec![text(&stay, "track").into()]))
+    );
+}
+
+#[test]
+fn reload_never_serves_bytes_against_an_invalid_replacement() {
+    let f = Fixture::new();
+    let data = flac(&["TITLE=Retained"], false);
+    f.put("stay.flac", &data);
+    let db = f.index(false, 1);
+    let page = search(&db, "");
+    let req = read(text(&items(&page)[0], "id"), &sha256(&data), 0, 7);
+    let state = object([("op", "state".into())]);
+    let initial = db.request(&state).unwrap();
+    let available = || {
+        assert_eq!(db.audio(&req).unwrap().bytes, &data[..7]);
+        assert_eq!(
+            unbase64(text(&db.request(&req).unwrap(), "data")).unwrap(),
+            &data[..7]
+        );
+        assert_eq!(db.request(&state).unwrap(), initial);
+    };
+    // Unchanged stamps must still take the fast path while the lock is held.
+    db.during_reload(available);
+    let path = f.state.join("library.mpx");
+    let valid = fs::read(&path).unwrap();
+    storage::store(&path, b"invalid").unwrap();
+    db.during_reload(|| {
+        assert_eq!(db.audio(&req).err(), Some("changed"));
+        assert_eq!(db.request(&req), Err("changed"));
+        assert_eq!(db.request(&state), Err("changed"));
+    });
+    assert!(db.audio(&req).is_err());
+    assert!(db.request(&state).is_err());
+    storage::store(&path, &valid).unwrap();
+    available();
+}
+
+#[test]
 fn restoring_a_temporarily_absent_path_preserves_queue_references() {
     let f = Fixture::new();
     f.put("anchor.flac", &flac(&["TITLE=Anchor"], false));
