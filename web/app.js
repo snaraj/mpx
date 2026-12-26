@@ -239,6 +239,8 @@ const lyricClock={
   addEventListener:(...args)=>audio.addEventListener(...args)
 };
 const details=explore({panel,el,button,call,audio:lyricClock,select,items:()=>items,current:()=>current,remote,
+  completeLibrary:(page,generation)=>view==='library'&&items===library&&libraryComplete&&!fetching&&
+    reusable(page,generation)?library:null,
   localCover,format,partial:()=>!libraryComplete});
 
 function copyStep(step,ended){
@@ -733,8 +735,7 @@ async function pages(query,valid,accept){
     const generation=page.display_generation||page.items[0]?.catalog_generation;
     if(!after)snapshot=generation;
     else if(generation!==snapshot)throw changedPage;
-    accept(page.items,page.next!=null,generation);
-    if(page.next==null)return;
+    if(accept(page.items,page.next!=null,generation)||page.next==null)return;
     after=page.next;
   }
 }
@@ -756,6 +757,19 @@ function search(){
       }
     }catch{if(tick===searchSerial)notify('Searching loaded titles, artists and albums only.');}
   },180);
+}
+// The snapshot held by a completely loaded library, or null. Page one names the
+// server's snapshot, so an unchanged library needs no further pages.
+let loadedGeneration=null;
+function reusable(page,generation){
+  // A digest verified since loading does not change the generation. Only an
+  // outdated saved copy can look different once that digest is known.
+  return !!generation&&generation===loadedGeneration&&
+    page[0]?.source_tags_only===library[0]?.source_tags_only&&
+    !saved.some(copy=>{
+      const t=cache.get(copy.sourceId);
+      return t?.sha256===''&&copyStatus(t)==='outdated';
+    });
 }
 async function browse(retry=true){
   // A reconnect can replace saved copies with library rows while a folio is open.
@@ -782,25 +796,36 @@ async function browse(retry=true){
       $('catalogCount').textContent='Loading collection…';
       const seen=new Set();
       await pages('',()=>tick===serial,(page,more,generation)=>{
+        // A continuation promises more rows. Losing access to edits can also
+        // leave the generation unchanged. Retry before caching either case.
+        if(!first&&(!page.length||page[0].source_tags_only!==library[0]?.source_tags_only))throw changedPage;
+        const reused=first&&reusable(page,generation);
+        if(reused)more=false;
+        else if(first){
+          library=[];cache.clear();
+          loadedGeneration=null;
+        }
         if(first){
-          library=[];items=library;cache.clear();
+          items=library;
           galleryGeneration=generation;
         }
         if(galleryGeneration!==generation)galleryGeneration=null;
         const added=[];
-        for(const t of page){
+        if(!reused)for(const t of page){
           if(seen.has(t.id))continue;
           seen.add(t.id);cache.set(t.id,t);added.push(t);
         }
         items.push(...added);
         fetching=more;
         libraryComplete=!more;
+        if(libraryComplete)loadedGeneration=generation;
         if(libraryComplete&&!isLocal)output.refresh();
         connected(true);
         formats(first?null:added);
         render(!first,first?null:added);
         if(!more&&galleryGeneration&&plainGrid())void saveLabels(galleryGeneration,results.albums).catch(()=>{});
         first=false;
+        return reused;
       });
     }
   }catch(error){
@@ -1712,6 +1737,7 @@ const openOrganizer=organize({panel,button,el,call,select,notify,items:()=>items
   changed:async()=>{
     if(view!=='library')return;
     const key=selected?.id,next=serial+1;
+    loadedGeneration=null;
     await browse();
     if(serial!==next||view!=='library'||!libraryComplete)return;
     if($('query').value.trim())search();
@@ -1824,6 +1850,8 @@ audio.onended=()=>{
 audio.onerror=()=>{if(state.owner===id||isLocal)notify('Unable to play. Check the source or codec.');};
 for(const name of ['library','saved'])$(name).onclick=()=>{
   recoverLibrary=false;
+  // Choosing Collection again is an explicit refresh. Always read every page.
+  if(name==='library'&&view===name)loadedGeneration=null;
   view=name;
   $('query').value='';
   $('codec').value='';
