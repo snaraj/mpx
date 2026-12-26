@@ -93,7 +93,9 @@ The connected recording view also looks for album notes on up to 32 other tracks
 
 LRC line timestamps support offsets, repeated times and simultaneous lines. Enhanced LRC markers such as `<00:12.50>` can highlight individual words where the file supplies their times. Select a line to seek when the same recording is playing on this device. Plain text remains readable without timing.
 
-To add your own text, choose **Import lyrics** and a UTF-8 `.lrc` or `.txt` file up to 512 KiB. Review the text against the recording shown, then choose **Save lyrics** or **Cancel**. Replacing, removing or copying an earlier unversioned import also requires confirmation. A change in another window blocks a stale save. Reopen Lyrics to see the latest copy. Device imports do not update the server or its coverage counts.
+To add your own text, choose **Import lyrics** and a UTF-8 `.lrc` or `.txt` file up to 512 KiB. Check the edition, disc and track when available. Compare **Current** with **After saving**. MPX detects timing from the text and shows **Word markers** when it can highlight parts of a line. A plain import hides original timing until cleared. Replacing a timed device import discards that import.
+
+Choose **Save lyrics** or **Cancel**. Replacing, removing or copying an earlier unversioned import also requires confirmation. A change in another window blocks a stale save. Reopen Lyrics to see the latest copy. Device imports do not update the server or its coverage counts.
 
 ## Check collection coverage locally
 
@@ -106,7 +108,7 @@ Run `mpx coverage INDEX_DIR` with the existing private index directory and its m
 3. Read the totals for the whole catalog at the time of the report. They are independent of your filters. The file has no source identifier or timestamp, so MPX cannot tell whether it belongs to the current collection or is up to date. Regenerate the file after changes.
 4. Use **Back to filters** or press **Escape** in Coverage to discard the displayed totals and return to your selection. Closing Organize also discards them. The original file remains on your device.
 
-Counts use recording copies unless the row refers to releases, album artist labels or a particular lyric source. Plain lyrics are selected lyrics without recognized timing. A zero denominator means there were no items in that group. An older snapshot without either credit count shows **Not reported** for both roles. Invalid, incomplete, oversized and unreadable reports show an error and clear previous results. Only the complete counts below or the earlier format omitting both credit counts are accepted.
+Counts use recording copies unless the row refers to releases, album artist labels or a particular lyric source. Under **Selected lyric sources**, each source has its own total. The plain count is that total minus the copies with recognized timing. A zero denominator means there were no items in that group. An older snapshot without either credit count shows **Not reported** for both roles. Invalid, incomplete, oversized and unreadable reports show an error and clear previous results. Only the complete counts below or the earlier format omitting both credit counts are accepted.
 
 ### What the counts mean
 
