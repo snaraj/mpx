@@ -1164,10 +1164,13 @@ export function explore({panel, el, button, call, audio, select, items, current,
       view.dialog?.addEventListener('scroll', () => {
         if (!pending.size || !view.alive()) return;
         const {top, bottom, height} = view.dialog.getBoundingClientRect();
+        // A short lead covers a wheel step without rendering distant blocks
+        // when the user moves the scrollbar to a different part of the index.
+        const lead = height / 4;
         const near = [];
         for (const [start, block] of pending) {
           const box = block.getBoundingClientRect();
-          if (box.top < bottom + height && box.bottom > top - height) near.push(start);
+          if (box.top < bottom + lead && box.bottom > top - lead) near.push(start);
         }
         for (const start of near) fill(start);
       }, {signal:view.signal});
