@@ -1111,7 +1111,9 @@ export function explore({panel, el, button, call, audio, select, items, current,
         shown.add(start);
         block.style.height = '';
         block.replaceChildren();
-        let letter = start ? initial(entries[start - 1]) : null;
+        // Each visible run needs a heading, even if the same initial begins
+        // in an earlier block that has not been shown yet.
+        let letter = shown.has(start - batch) ? initial(entries[start - 1]) : null;
         for (const entry of entries.slice(start, start + batch)) {
           const next = initial(entry);
           if (letter !== next) {
@@ -1129,6 +1131,9 @@ export function explore({panel, el, button, call, audio, select, items, current,
           block.append(row);
           if (entry === previous) row.focus({preventScroll:true});
         }
+        // Joining two runs can make the following block's heading redundant.
+        const heading = block.nextElementSibling?.firstElementChild;
+        if (heading?.classList.contains('artist-letter') && heading.textContent === letter) heading.remove();
         const first = block.querySelector('button');
         first.onfocus = () => fill(start - batch);
         if (first !== block.lastElementChild) block.lastElementChild.onfocus = () => fill(start + batch);

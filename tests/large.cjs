@@ -161,6 +161,7 @@ async function run() {
     assert.equal(await p.locator('#panel .artist-release').count(),10);
     await p.keyboard.press('Escape');
     await artistIndex(p);
+    await artistHeadings(p,bridge);
     // Only a hidden match changed. The 40 visible versions are unchanged.
     generation=2;
     await p.click('#organize');
@@ -246,6 +247,42 @@ async function artistIndex(p) {
   assert.deepEqual(await names(),all);
   assert.equal(await p.locator('.artist-letter').count(),1);
   await p.keyboard.press('Escape');
+}
+
+// The first B is in a deferred block. A jump to the tail must still
+// introduce B, and filling the intervening rows must keep a single heading.
+async function artistHeadings(p,bridge) {
+  const artists=Array.from({length:320},(_,i)=>i<64?'A '+(i+1):'B '+(i-63));
+  const call=bridge.call;
+  bridge.call=async req=>{
+    if(req.op!=='search'||req.query)return call(req);
+    // The replacement index must have a different generation from the library.
+    const items=artists.slice(req.after,req.after+req.limit).map((artist,i)=>
+      ({...row(req.after+i+1,artists.length),catalog_generation:version(6),artist,album_artist:artist}));
+    const next=req.after+items.length;
+    return {ok:true,result:{items,next:next===artists.length?null:next}};
+  };
+  try {
+    await p.click('#artists');
+    await p.waitForSelector('#artist-filter');
+    const contents=()=>p.locator('.artist-letter,.artist-entry').evaluateAll(nodes=>
+      nodes.map(node=>node.dataset.artist||node.textContent));
+    const partial=['A',...artists.slice(0,64),'B',...artists.slice(-64)];
+    assert.deepEqual(await contents(),partial);
+    await p.locator('#panel').evaluate(box=>{box.scrollTop=box.scrollHeight;});
+    await p.waitForFunction(()=>{
+      const box=document.querySelector('#panel').getBoundingClientRect();
+      const last=document.querySelector('[data-artist="B 256"]').getBoundingClientRect();
+      return last.top<box.bottom&&last.bottom>box.top;
+    });
+    assert.deepEqual(await contents(),partial);
+    const more=p.locator('.artist-index .explore-chip').first();
+    for(let i=0;i<3&&await more.count();i++)await more.evaluate(button=>button.click());
+    assert.deepEqual(await contents(),['A',...artists.slice(0,64),'B',...artists.slice(64)]);
+    await p.keyboard.press('Escape');
+  } finally {
+    bridge.call=call;
+  }
 }
 
 run().catch(error=>{console.error(error);process.exitCode=1;});
