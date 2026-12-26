@@ -2,7 +2,7 @@
 // synthetic metadata only. No catalog, child service, media, or listener.
 const assert = require('node:assert/strict');
 const {chromium} = require('playwright');
-const {attach, childEnv, origin} = require('../tools/client.cjs');
+const {attach, childEnv, origin, folderOrigin} = require('../tools/client.cjs');
 
 const large = 100_000, small = 2_029, windowSize = 240;
 const version = n => n.toString(16).padStart(64,'0');
@@ -43,6 +43,177 @@ function measure() {
       if (target.id==='codec') stats.formats++;
     }
   }).observe(document,{childList:true,subtree:true});
+}
+
+// Returning to an unchanged Collection reads page one only. Everything that can
+// change a row, and every incomplete load, must read all five pages again.
+async function reuse(browser) {
+  const full=[0,200,400,600,800], ok=result=>({ok:true,result});
+  let reads=[], offline=false, dropAt=-1, holdAt=-1, held, release, errors=0, sourceOnlyAt=-1;
+  const source=name=>({name,catalog:version(1),display:null,total:1000,flags:{},digest:''});
+  const hosted=source('Row'), folder=source('Folder');
+  for(const s of [hosted,folder])s.call=async req=>{
+    if(offline)throw Error('offline');
+    if(req.op==='state')return ok({rev:0,queue:[],playing:false});
+    if(req.op!=='search')return {ok:false,error:'invalid'};
+    reads.push(req.after);
+    if(req.after===dropAt)throw Error('dropped');
+    const flags=req.after===sourceOnlyAt?{source_tags_only:true}:s.flags;
+    if(req.after===sourceOnlyAt)sourceOnlyAt=-1;
+    if(req.after===s.emptyAt){
+      s.emptyAt=-1;
+      return ok({display_generation:s.display,items:[],next:null});
+    }
+    const end=Math.min(s.total,req.after+req.limit);
+    const reply=ok({...(s.display&&{display_generation:s.display}),next:end===s.total?null:end,
+      items:Array.from({length:end-req.after},(_,i)=>{
+        const n=req.after+i+1;
+        return {...row(n,s.total),...flags,size:1,title:s.name+' '+n,catalog_generation:s.catalog,
+          sha256:n===1?s.digest:''};
+      })});
+    if(req.after===holdAt)await new Promise(resolve=>{release=resolve;held();});
+    return reply;
+  };
+  const ctx=await browser.newContext({locale:'en-US',serviceWorkers:'block'});
+  try{
+    await attach(ctx,hosted,folder);
+    const p=await ctx.newPage();
+    p.on('pageerror',()=>errors++);
+    p.setDefaultTimeout(15_000);
+    const ready=()=>p.waitForSelector('#collection[aria-busy=false] .track');
+    const last=()=>p.locator('#collection .track b').last().textContent();
+    const songs=n=>p.waitForFunction(text=>document.getElementById('catalogCount').textContent.startsWith(text),
+      n.toLocaleString('en-US')+' song');
+    const saved=async()=>{await p.click('#saved');await songs(0);};
+    const back=async(expected,why)=>{
+      reads=[];
+      await p.click('#library');
+      await ready();
+      assert.deepEqual(reads,expected,why);
+    };
+    const check=async(expected,why)=>{await saved();await back(expected,why);};
+    const start=async url=>{
+      reads=[];
+      await p.goto(url);
+      await p.waitForSelector('#collection[aria-busy=false] .tile');
+      assert.deepEqual(reads,full);
+      await p.click('#list');
+    };
+    await start(origin);
+    await check([0],'Unchanged collection');
+    assert.equal(await last(),'Row 1000');
+    assert.match(await p.innerText('#catalogCount'),/^1,000 songs.*176 albums.*176 artists$/);
+    assert.equal(await p.locator('#tracks .track').count(),6);
+    await p.fill('#query','Row 1000');
+    await songs(1);
+    await check([0],'A search does not discard the library');
+    assert.equal(await last(),'Row 1000');
+    await back(full,'Choosing Collection again is an explicit refresh');
+
+    // An edit changes only the display generation. Its removal restores the source.
+    hosted.display=version(2);hosted.name='Edited';
+    await check(full,'Metadata edit');
+    assert.equal(await last(),'Edited 1000');
+    // A promised continuation cannot be empty even with an unchanged token.
+    hosted.emptyAt=400;
+    await back([0,200,400,...full],'Restart when a continuation has no rows');
+    assert.equal(await last(),'Edited 1000');
+    await check([0],'Unchanged edits');
+    hosted.display=null;hosted.name='Row';
+    await check(full,'Reverted edit');
+    assert.equal(await last(),'Row 1000');
+    hosted.catalog=version(3);hosted.total=900;
+    await check([0,200,400,600,800],'Republished catalog');
+    assert.equal(await last(),'Row 900');
+    // A server rollback restores the earlier generation, not the loaded one.
+    hosted.catalog=version(1);hosted.total=1000;
+    await check(full,'Rolled back catalog');
+    assert.equal(await last(),'Row 1000');
+    hosted.flags={source_tags_only:true};
+    await check(full,'Edits became unreadable');
+    hosted.flags={};
+    await check(full,'Edits became readable');
+    // A transient failure to read edits can leave the generation unchanged.
+    sourceOnlyAt=400;
+    await back([0,200,400,...full],'One source-only page restarts the load');
+    await check([0],'The consistent retry can be reused');
+
+    // Leave in the middle of a load. The late reply must not complete it.
+    hosted.catalog=version(4);
+    await saved();
+    holdAt=400;
+    const waiting=new Promise(resolve=>{held=resolve;});
+    await p.click('#library');
+    await waiting;
+    await saved();
+    holdAt=-1;
+    release();
+    await back(full,'Interrupted load');
+    await songs(1000);
+    await check([0],'Completed after an interruption');
+
+    // Lose the connection in the middle of a load.
+    hosted.catalog=version(5);
+    await saved();
+    dropAt=600;
+    await back([0,200,400,600],'Dropped connection');
+    await songs(600);
+    dropAt=-1;
+    await check(full,'Partial library');
+    await songs(1000);
+
+    // Lose it before page one. Recovery confirms the intact library.
+    await saved();
+    offline=true;
+    await p.click('#library');
+    await p.getByText('Server unavailable. Showing saved music.').waitFor();
+    reads=[];
+    offline=false;
+    await songs(1000);
+    await ready();
+    assert.deepEqual(reads,[0],'Reconnected to an unchanged library');
+
+    // A verified digest does not change the generation, but it can show that
+    // a copy saved under an earlier version is still current.
+    const sha256=version(77);
+    await p.evaluate(copy=>new Promise((resolve,reject)=>{
+      const open=indexedDB.open('mpx-copies');
+      open.onerror=()=>reject(open.error);
+      open.onsuccess=()=>{
+        const tx=open.result.transaction('catalog','readwrite');
+        tx.objectStore('catalog').put(copy);
+        tx.oncomplete=()=>{open.result.close();resolve();};
+      };
+    }),{...row(1,1000),id:id(1)+':'+sha256,sourceId:id(1),sha256,version:version(76),copyToken:'test',size:1});
+    const download=()=>p.getAttribute('#download','aria-label');
+    await p.click('#saved');await songs(1);
+    await back(full,'Outdated copy of an unverified recording');
+    const before=await download();
+    hosted.digest=sha256;
+    await p.click('#saved');await songs(1);
+    await back(full,'Digest verified on the server');
+    assert.notEqual(await download(),before);
+    await p.click('#saved');await songs(1);
+    await back([0],'Digest already loaded');
+
+    // Switch sources with the second page in flight. Both report the same generation.
+    folder.catalog=hosted.catalog;
+    holdAt=200;
+    const pending=new Promise(resolve=>{held=resolve;});
+    await p.click('#library');
+    await pending;
+    holdAt=-1;
+    await start(folderOrigin);
+    release();
+    assert.equal(await last(),'Folder 1000');
+    await check([0],'Unchanged folder');
+    await start(origin);
+    assert.equal(await last(),'Row 1000');
+    assert.equal(errors,0);
+  }finally{
+    release?.();
+    await ctx.close();
+  }
 }
 
 async function run() {
@@ -179,7 +350,8 @@ async function run() {
     assert.equal(await title(-1),'Row '+small);
     assert.equal(blocked,0);
     assert.equal(errors,0);
-    console.log('100k collection windows, bounded append work, full search and small-library rendering passed');
+    await reuse(browser);
+    console.log('100k collection windows, bounded append work, full search, small-library rendering and collection reuse passed');
   } finally {
     resume();
     await browser.close();
