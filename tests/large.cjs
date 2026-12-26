@@ -56,6 +56,10 @@ async function reuse(browser) {
     if(offline)throw Error('offline');
     if(req.op==='state')return ok({rev:0,queue:[],playing:false});
     if(req.op!=='search')return {ok:false,error:'invalid'};
+    if(req.query==='index-only'){
+      await new Promise(resolve=>{release=resolve;held();});
+      return ok({items:[row(1,s.total)],next:null});
+    }
     reads.push(req.after);
     if(req.after===dropAt)throw Error('dropped');
     const flags=req.after===sourceOnlyAt?{source_tags_only:true}:s.flags;
@@ -69,6 +73,7 @@ async function reuse(browser) {
       items:Array.from({length:end-req.after},(_,i)=>{
         const n=req.after+i+1;
         return {...row(n,s.total),...flags,size:1,title:s.name+' '+n,catalog_generation:s.catalog,
+          artist_names:n===s.total?[flags.source_tags_only?'Source guest':s.name+' guest']:[],
           sha256:n===1?s.digest:''};
       })});
     if(req.after===holdAt)await new Promise(resolve=>{release=resolve;held();});
@@ -92,6 +97,18 @@ async function reuse(browser) {
       assert.deepEqual(reads,expected,why);
     };
     const check=async(expected,why)=>{await saved();await back(expected,why);};
+    const artists=async(expected,guest,partial=false,onReady)=>{
+      reads=[];
+      await p.click('#artists');
+      await p.waitForSelector('#artist-filter');
+      onReady?.();
+      assert.deepEqual(reads,expected,'Search pages for Artists');
+      assert.equal((await p.innerText('#panel')).includes('Could not load all artists'),partial);
+      await p.fill('#artist-filter','guest');
+      const names=await p.locator('.artist-entry strong').allTextContents();
+      assert.deepEqual(names,guest?[guest]:[]);
+      await p.click('#panel [aria-label=Close]');
+    };
     const start=async url=>{
       reads=[];
       await p.goto(url);
@@ -104,6 +121,36 @@ async function reuse(browser) {
     assert.equal(await last(),'Row 1000');
     assert.match(await p.innerText('#catalogCount'),/^1,000 songs.*176 albums.*176 artists$/);
     assert.equal(await p.locator('#tracks .track').count(),6);
+    // A pending search must not narrow the artist index to the filtered rows.
+    const searching=new Promise(resolve=>{held=resolve;});
+    await p.fill('#query','index-only');
+    await searching;
+    await artists([0],'Row guest');
+    release();
+    await songs(1);
+    await p.fill('#query','');
+    // Never claim a complete index after losing the validation reply.
+    dropAt=0;
+    await artists([0],'Row guest',true);
+    dropAt=-1;
+    hosted.catalog=null;
+    await artists(full,'Row guest');
+    hosted.catalog=version(1);
+    hosted.flags={source_tags_only:true};
+    await artists(full,'Source guest');
+    hosted.flags={};
+    hosted.display=version(2);hosted.name='Edited';
+    dropAt=400;
+    await artists([0,200,400],null,true);
+    dropAt=-1;
+    // An advertised continuation cannot end with an empty page.
+    hosted.emptyAt=400;
+    await artists([0,200,400],null,true);
+    sourceOnlyAt=400;
+    await artists([0,200,400],null,true);
+    await artists(full,'Edited guest');
+    hosted.display=null;hosted.name='Row';
+    await artists([0],'Row guest');
     await p.fill('#query','Row 1000');
     await songs(1);
     await check([0],'A search does not discard the library');
@@ -159,6 +206,7 @@ async function reuse(browser) {
     await back([0,200,400,600],'Dropped connection');
     await songs(600);
     dropAt=-1;
+    await artists(full,'Row guest');
     await check(full,'Partial library');
     await songs(1000);
 
@@ -187,7 +235,9 @@ async function reuse(browser) {
     }),{...row(1,1000),id:id(1)+':'+sha256,sourceId:id(1),sha256,version:version(76),copyToken:'test',size:1});
     const download=()=>p.getAttribute('#download','aria-label');
     await p.click('#saved');await songs(1);
+    await artists([],null);
     await back(full,'Outdated copy of an unverified recording');
+    await artists(full,'Row guest');
     const before=await download();
     hosted.digest=sha256;
     await p.click('#saved');await songs(1);
@@ -207,6 +257,16 @@ async function reuse(browser) {
     release();
     assert.equal(await last(),'Folder 1000');
     await check([0],'Unchanged folder');
+    await artists([0],'Folder guest');
+    // A late answer for a dismissed panel must not repopulate its replacement.
+    holdAt=0;
+    const opening=new Promise(resolve=>{held=resolve;});
+    await p.click('#artists');
+    await opening;
+    await p.keyboard.press('Escape');
+    holdAt=-1;
+    folder.display=version(9);folder.name='Revised';
+    await artists(full,'Revised guest',false,release);
     await start(origin);
     assert.equal(await last(),'Row 1000');
     assert.equal(errors,0);

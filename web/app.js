@@ -239,6 +239,8 @@ const lyricClock={
   addEventListener:(...args)=>audio.addEventListener(...args)
 };
 const details=explore({panel,el,button,call,audio:lyricClock,select,items:()=>items,current:()=>current,remote,
+  completeLibrary:(page,generation)=>view==='library'&&items===library&&libraryComplete&&!fetching&&
+    reusable(page,generation)?library:null,
   localCover,format,partial:()=>!libraryComplete});
 
 function copyStep(step,ended){
