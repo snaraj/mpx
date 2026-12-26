@@ -187,21 +187,22 @@ function parseLrc(text) {
       times.push(seconds(m));
       position = marker.lastIndex;
     }
-    if (!times.length) {
-      if (previous) {
-        previous.text += '\n' + line;
-        previous.parts = null;
-      }
-      else return []; // Preserve mixed text without inventing a start time.
-      continue;
-    }
-    // Enhanced LRC marks the starts of individual words or syllables.
-    // Never synthesize timings for repeats or non-monotonic markers.
+    // Check for actual text on both timed lines and their continuations.
     const content = line.slice(position);
     const inline = /<(\d{1,5}):([0-5]\d)(?:[.:](\d{1,3}))?>/g;
-    const words = content.replace(inline, '');
+    const stripped = content.replace(inline, '');
+    const words = stripped.trim() ? stripped : '';
+    if (!times.length) {
+      if (!previous) return []; // Preserve mixed text without inventing a start time.
+      if (words) {
+        previous.text += '\n' + words;
+        previous.parts = null;
+      }
+      continue;
+    }
+    // Never synthesize timings for repeats or non-monotonic markers.
     let parts;
-    if (times.length === 1 && words !== content && segments < 12000) {
+    if (words && times.length === 1 && words !== content && segments < 12000) {
       let start = 0, time = times[0];
       parts = [];
       for (const m of content.matchAll(inline)) {
@@ -222,6 +223,19 @@ function parseLrc(text) {
     }
   }
   return rows.some(row => row.text) ? rows.sort((a,b) => a.time - b.time) : [];
+}
+
+function lyricFormat(cues) {
+  if (!cues.length) return 'Plain text';
+  // Simultaneous lines share an end time. At equal word times the last part wins.
+  let next = 0;
+  for (const {time, parts} of cues) {
+    while (cues[next]?.time === time) next++;
+    const end = cues[next]?.time ?? Infinity;
+    if (parts?.some((part,i) => part.time > time && part.time < end &&
+        part.time !== parts[i+1]?.time && part.text.trim())) return 'Timed · Word markers';
+  }
+  return 'Timed';
 }
 
 export function explore({panel, el, button, call, audio, select, items, current, remote,
@@ -414,10 +428,12 @@ export function explore({panel, el, button, call, audio, select, items, current,
     copy.id = 'lyrics-recover';
     recovery.append(el('span', 'An earlier import has no recording version. Copy it only if it matches.'), copy);
     toolbar.append(source, add, clear, file);
-    root.append(el('h3', t.title, 'explore-title'), el('div', join([t.artist, t.album]), 'explore-subtitle'),
+    const recording = join([t.artist, t.album, t.edition,
+      t.disc_no && 'Disc '+t.disc_no, t.track_no && 'Track '+t.track_no]);
+    root.append(el('h3', t.title, 'explore-title'), el('div', recording, 'explore-subtitle'),
       toolbar, status, recovery, review, content,
       el('small', 'Imports stay on this device for this version. Original files are unchanged.', 'lyrics-note'));
-    let mode, original, legacy;
+    let mode, legacy, currentTimed;
     signal.addEventListener('abort', () => mode?.abort(), {once:true});
 
     async function loadOriginal() {
@@ -429,17 +445,18 @@ export function explore({panel, el, button, call, audio, select, items, current,
     async function display(custom) {
       mode?.abort();
       mode = new AbortController();
-      const result = custom ? {text:custom, source:'imported'} : (original ||= await loadOriginal());
+      const result = custom ? {text:custom, source:'imported'} : await loadOriginal();
       if (!alive()) return;
       content.replaceChildren();
       const text = result.text?.trim() || '';
-      const cues = text && parseLrc(text);
+      const cues = parseLrc(text);
+      currentTimed = cues.length > 0;
       clear.hidden = !custom;
       recovery.hidden = !!custom || !legacy;
       add.textContent = custom ? 'Replace lyrics' : 'Import lyrics';
       source.dataset.source = result.source;
       const label = {embedded:'Embedded', sidecar:'Sidecar', imported:'On this device', none:''}[result.source];
-      source.textContent = join([label, text && (cues.length ? 'Timed' : 'Plain text')]);
+      source.textContent = join([label, text && lyricFormat(cues), result.unavailable && 'Library unavailable']);
       if (!text) {
         const reason = result.unavailable ? 'The library could not be reached to check lyrics.' :
           offline ? 'No lyrics are embedded in this saved copy.' : 'No embedded lyrics or sidecar were found for this recording.';
@@ -504,8 +521,19 @@ export function explore({panel, el, button, call, audio, select, items, current,
           }
         });
         confirm.id = 'lyrics-confirm';
-        review.append(el('p',label),el('small','Only this version · '+scope[2].slice(0,12)+' · Original files stay unchanged.'));
+        const summary = el('div');
+        summary.id = 'lyrics-summary';
+        summary.append(el('p',label),el('small','Only this version · '+scope[2].slice(0,12)+' · Original files stay unchanged.'),
+          el('small','Current · '+(source.textContent || 'No lyrics')));
+        confirm.setAttribute('aria-describedby',summary.id);
+        review.append(summary);
         if (!removing) {
+          const proposed = parseLrc(text.trim());
+          summary.append(el('small','After saving · On this device · '+lyricFormat(proposed)));
+          if (currentTimed && !proposed.length) {
+            summary.append(el('p',previous ? 'This will replace your timed import with plain text.' :
+              'Timing will be hidden until you clear this import.'));
+          }
           const preview = el('div',text,'lyrics-plain');
           preview.dir = 'auto';
           preview.tabIndex = 0;
