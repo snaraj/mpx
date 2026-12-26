@@ -208,8 +208,10 @@ export function organize({panel,button,el,call,select,items,scope=defaultScope,c
     group('Selected lyric sources',[
       ['Embedded',data.lyrics_embedded],
       ['Timed among embedded',data.lyrics_embedded_timed,data.lyrics_embedded],
+      ['Plain among embedded',data.lyrics_embedded-data.lyrics_embedded_timed,data.lyrics_embedded],
       ['Sidecar',data.lyrics_sidecar],
-      ['Timed among sidecars',data.lyrics_sidecar_timed,data.lyrics_sidecar]
+      ['Timed among sidecars',data.lyrics_sidecar_timed,data.lyrics_sidecar],
+      ['Plain among sidecars',data.lyrics_sidecar-data.lyrics_sidecar_timed,data.lyrics_sidecar]
     ]);
     group('Release notes',[
       ['Releases with album notes',data.releases_with_album_notes,data.releases]
@@ -279,7 +281,7 @@ export function organize({panel,button,el,call,select,items,scope=defaultScope,c
       notice.textContent = (data.tracks ? 'Snapshot loaded. '+count(data.tracks)+' in the collection.' : 'Empty collection.') +
         (data.tracks_with_songwriter === undefined ? ' This older snapshot does not report credits.' : '');
       output.append(coverageReport(data),
-        el('p','Covers count references only. Artist counts use primary album artist labels. Each copy counts at most once per credit role and uses one lyric source.','org-help'));
+        el('p','Covers count references only. Artist counts use primary album artist labels. Each copy counts at most once per credit role and uses at most one lyric source. Device imports are excluded.','org-help'));
     };
     view.onkeydown = event => {
       if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
