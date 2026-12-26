@@ -20,13 +20,15 @@ function row(n,total) {
 // Count reads of one sampled summary per reply. Rebuilding totals or formats
 // from the full prefix on every append would read each sample hundreds of times.
 function measure() {
-  const stats = window.collectionWork = {samples:0,reads:0,added:0,removed:0,formats:0};
+  const stats = window.collectionWork = {samples:0,reads:0,titles:0,added:0,removed:0,formats:0};
   const json = Response.prototype.json;
   Response.prototype.json = async function() {
     const response = await json.call(this);
     const sample = response?.result?.items?.[0];
     if (sample) {
       stats.samples++;
+      const title = sample.title;
+      Object.defineProperty(sample,'title',{get(){stats.titles++;return title;}});
       for (const key of ['release','album_artist','mime']) {
         const value = sample[key];
         Object.defineProperty(sample,key,{get(){stats.reads++;return value;}});
@@ -277,7 +279,7 @@ async function reuse(browser) {
 }
 
 async function run() {
-  let shortStarts=0;
+  let shortStarts=0,renamed=false;
   let generation = 1, total = large, pages = 0, blocked = 0, errors = 0, resume;
   const hold = new Promise(resolve=>{resume=resolve;});
   const ok = result => ({ok:true,result});
@@ -294,9 +296,10 @@ async function run() {
           const end = Math.min(total,req.after+req.limit);
           pages++;
           if(total===small&&!req.after)shortStarts++;
-          const display=total===small?{display_generation:version(shortStarts===1&&!req.after?2:3)}:{};
-          return ok({...display,items:Array.from({length:end-req.after},(_,i)=>row(req.after+i+1,total)),
-            next:end===total?null:end});
+          const display=total===small?{display_generation:version(renamed?4:shortStarts===1&&!req.after?2:3)}:{};
+          const items=Array.from({length:end-req.after},(_,i)=>row(req.after+i+1,total));
+          if(renamed&&!req.after)items[0].title='Updated';
+          return ok({...display,items,next:end===total?null:end});
         }
       }
       if (req.op==='artist' && req.name==='Artist 1000') {
@@ -372,18 +375,33 @@ async function run() {
     assert(await pager.isHidden());
     await p.selectOption('#codec','');
     await p.click('#direction');
-    await p.selectOption('#sort','library');
+    await p.selectOption('#sort','title');
     await p.selectOption('#scope','title');
     await p.fill('#query','Row 100000');
     assert.equal(await songs.count(),1);
     assert.equal(await title(0),'Row '+large);
+    const titles = () => p.evaluate(()=>window.collectionWork.titles);
+    const before = await titles();
     await p.fill('#query','');
+    // Clearing the filter should only need titles for the mounted page and featured release.
+    assert((await titles())-before < pages,'Repeated full title sort on clearing search');
+    assert.equal(await title(0),'Row 1');
+    assert.equal(await title(-1),'Row '+windowSize);
+    assert.equal(await p.locator('#collection .active').getAttribute('data-track'),id(1));
+    assert.equal(await p.locator('#tracks .track').count(),10);
+    await p.fill('#query','Row 100000');
+    await p.click('#direction');
+    await p.fill('#query','');
+    assert.equal(await title(0),'Row '+large);
+    await p.click('#direction');
     await p.selectOption('#scope','all');
     await p.fill('#query','index-marker');
     await songs.first().waitFor();
     assert.equal(await songs.count(),1);
     assert.equal(await title(0),'Row '+large);
     await p.fill('#query','');
+    assert.equal(await title(0),'Row 1');
+    await p.selectOption('#sort','library');
     await p.click('#organize');
     await p.locator('#panel .org-track:enabled').first().click();
     assert.equal(await p.innerText('#album'),'Album 10000');
@@ -408,6 +426,13 @@ async function run() {
     await p.click('#list');
     assert.equal(await songs.count(),small);
     assert.equal(await title(-1),'Row '+small);
+    // A replacement can change both the order and the data at the same length.
+    await p.selectOption('#sort','title');
+    renamed=true;
+    await p.click('#library');
+    await p.waitForSelector('#collection[aria-busy=false] .track');
+    assert.equal(await title(0),'Row 2');
+    assert.equal(await title(-1),'Updated');
     assert.equal(blocked,0);
     assert.equal(errors,0);
     await reuse(browser);
