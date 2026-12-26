@@ -1765,6 +1765,11 @@ impl Engine {
         store(&path, h.as_bytes())?;
         Ok(h)
     }
+    // Selection grants bind the published catalog, not a path or a row number.
+    pub(crate) fn catalog_generation(&self) -> Result<String> {
+        Ok(self.active(true)?.generation.clone())
+    }
+
     pub(crate) fn audio(&self, req: &V) -> Result<crate::transport::Block> {
         let index = self.active(true)?;
         self.audio_block(&index, req)

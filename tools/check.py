@@ -28,6 +28,7 @@ PUBLIC = {
              "audio_tests.rs", "catalog.rs", "catalog_tests.rs", "codec.rs", "desktop.rs", "extra.rs", "flac.rs", "json.rs", "mac.rs", "main.rs", "organize.rs", "playlists.rs", "probe.rs", "room.rs", "runtime.rs", "scale_tests.rs", "storage.rs"),
     "src/mac": ("intake.rs", "tags.rs", "publish.rs", "choose.rs", "assets.rs", "bridge.rs", "native.rs", "objc.rs", "tasks.rs"),
     "src/probe": ("aac.rs", "aiff.rs", "ape.rs", "asf.rs", "flac.rs", "mp3.rs", "mp4.rs", "ogg.rs", "tests.rs", "wave.rs"),
+    "src/runtime/listener": ("selection.rs",),
     "src/runtime": ("listener.rs", "listener_tests.rs", "activity.rs", "bootstrap.rs", "linux.rs", "proxy.rs", "tests.rs"),
     "mpx": ("__init__.py", "__main__.py", "catalog.py", "probe.py",
             "service.py", "sleeves.py", "runtime.py"),

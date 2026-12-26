@@ -1367,3 +1367,304 @@ mod offline_profiles {
         }
     }
 }
+
+mod selected {
+    use super::*;
+    use crate::catalog::string;
+    use crate::catalog_tests::{header, mapping, LEGACY_ID};
+    use selection::Selected;
+    const PAGE: &str = r#"{"op":"search","protocol":1,"query":"","limit":32}"#;
+
+    fn grant(engine: &Engine) -> Listener<'_> {
+        Listener::new(engine, "demo", 2, 300, false).unwrap()
+    }
+
+    fn send(ch: &mut Selected, req: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        ch.exchange(format!("{req}\n").as_bytes(), &mut out)
+            .unwrap();
+        out
+    }
+
+    fn result(output: &[u8]) -> Value {
+        assert_eq!(output.last(), Some(&b'\n'));
+        let reply = json::parse(std::str::from_utf8(output).unwrap()).unwrap();
+        assert_eq!(reply.get("ok"), Some(&true.into()), "{reply:?}");
+        reply.get("result").unwrap().clone()
+    }
+
+    fn refused(ch: &mut Selected, req: &str) {
+        let response = send(ch, req);
+        let reply = json::parse(std::str::from_utf8(&response).unwrap()).unwrap();
+        assert_eq!(reply.get("ok"), Some(&false.into()));
+        let mut out = Vec::new();
+        assert!(ch
+            .exchange(format!("{CAPS}\n").as_bytes(), &mut out)
+            .is_err());
+        assert!(out.is_empty());
+    }
+
+    fn browse(ch: &mut Selected) -> Value {
+        let caps = result(&send(ch, CAPS));
+        assert_eq!(caps.get("controller"), Some(&Value::Null));
+        assert_eq!(
+            caps.get("scopes"),
+            Some(&Value::Array(vec![
+                "catalog.read".into(),
+                "session.observe".into(),
+                "audio.read".into()
+            ]))
+        );
+        assert_eq!(
+            result(&send(ch, STATE)).get("queue"),
+            Some(&Value::Array(vec![]))
+        );
+        let page = result(&send(ch, PAGE));
+        let entry = &page.get("items").unwrap().as_array().unwrap()[0];
+        assert!(entry.get("catalog_generation").is_some());
+        for key in ["cover", "tags", "release", "path", "lyrics", "year"] {
+            assert!(entry.get(key).is_none());
+        }
+        entry.clone()
+    }
+
+    fn detail(id: &str) -> String {
+        format!(r#"{{"op":"detail","protocol":1,"prepare":true,"track":"{id}"}}"#)
+    }
+
+    fn read(id: &str, hash: &str, offset: usize, count: usize) -> String {
+        format!(
+            r#"{{"op":"read_binary","protocol":1,"track":"{id}","sha256":"{hash}","offset":{offset},"count":{count}}}"#
+        )
+    }
+
+    fn select(ch: &mut Selected, id: &str, data: &[u8]) {
+        let row = browse(ch);
+        assert_eq!(string(&row, "id"), Ok(id));
+        let prepared = result(&send(ch, &detail(id)));
+        assert_eq!(prepared.get("tags"), Some(&Value::Null));
+        assert_eq!(prepared.get("version"), row.get("version"));
+        assert_eq!(prepared.get("sha256"), Some(&sha256(data).into()));
+    }
+
+    fn verify(ch: &mut Selected, id: &str, data: &[u8], offset: usize, count: usize) {
+        let hash = sha256(data);
+        let wire = send(ch, &read(id, &hash, offset, count));
+        let n = count.min(data.len() - offset);
+        assert_eq!(&wire[..4], b"\0MPX");
+        assert_eq!(wire[4..8], (n as u32).to_be_bytes());
+        assert_eq!(wire[8..8 + n], data[offset..offset + n]);
+        let trailer = result(&wire[8 + n..]);
+        assert_eq!(trailer.get("offset"), Some(&offset.into()));
+        assert_eq!(trailer.get("size"), Some(&data.len().into()));
+        assert_eq!(string(&trailer, "track"), Ok(id));
+        assert_eq!(string(&trailer, "sha256"), Ok(hash.as_str()));
+    }
+
+    #[test]
+    fn two_libraries_same_id_distinct_contents_and_retirement() {
+        let pair = ["East", "West"].map(|name| {
+            let volume = Volume::new();
+            let media = volume.0.join("media");
+            fs::create_dir(&media).unwrap();
+            let mut data = flac(&[&format!("TITLE={name}")], false);
+            data.resize(200_000, 0);
+            fs::write(media.join("file.flac"), &data).unwrap();
+            let identity = storage::identity(&media.metadata().unwrap());
+            let manifest = format!(
+                "{}\n{}\n",
+                header(&identity, 1, 1),
+                mapping("file.flac", LEGACY_ID, 1, true)
+            );
+            storage::store(&volume.0.join("migration.mpx"), manifest.as_bytes()).unwrap();
+            assert_eq!(scan(&volume.0, &media, name == "West"), Ok(1));
+            let engine = Engine::open(&volume.0).unwrap();
+            (volume, engine, data)
+        });
+        let [(_, east, a), (_, west, b)] = &pair;
+        assert_ne!(sha256(a), sha256(b));
+        let mut left = Selected::new(grant(east)).unwrap();
+        let mut right = Selected::new(grant(west)).unwrap();
+        select(&mut left, LEGACY_ID, a);
+        select(&mut right, LEGACY_ID, b);
+        verify(&mut left, LEGACY_ID, a, 0, 64);
+        refused(&mut left, &read(LEGACY_ID, &sha256(b), 0, 64));
+        for (offset, count) in [(0, 131072), (123, 237), (199_963, 8192)] {
+            verify(&mut right, LEGACY_ID, b, offset, count);
+        }
+        refused(&mut right, &read(LEGACY_ID, &sha256(a), 0, 64));
+    }
+
+    #[test]
+    fn role_sequence_page_and_range_limits_are_terminal() {
+        let (_volume, engine, id, data) = fixture();
+        let hash = sha256(&data);
+        let channel = || Selected::new(grant(&engine)).unwrap();
+        for (control, seconds) in [(true, 5), (false, 301)] {
+            assert!(
+                Selected::new(Listener::new(&engine, "demo", 2, seconds, control).unwrap())
+                    .is_err()
+            );
+        }
+        refused(&mut channel(), STATE);
+        for req in [CAPS, PAGE, r#"{"op":"state","session":1,"protocol":1}"#] {
+            let mut ch = channel();
+            result(&send(&mut ch, CAPS));
+            refused(&mut ch, req);
+        }
+        for req in [
+            STATE,
+            r#"{"op":"playlists","protocol":1,"action":"list"}"#,
+            r#"{"op":"control","protocol":1,"action":"clear","session":2}"#,
+            &PAGE.replace("32", "33"),
+            &PAGE.replace("32", "32,\"shelf\":\"\""),
+            &PAGE.replace("32", "32,\"after\":0"),
+            &detail(LEGACY_ID),
+            &detail(&id).replace("true", "false"),
+            &read(&id, &hash, 0, 64),
+        ] {
+            let mut ch = channel();
+            browse(&mut ch);
+            refused(&mut ch, req);
+        }
+        let mut ch = channel();
+        browse(&mut ch);
+        let last = result(&send(&mut ch, &PAGE.replace("32", "32,\"after\":1")));
+        assert!(last.get("items").unwrap().as_array().unwrap().is_empty());
+        refused(&mut ch, &detail(&id));
+        for req in [
+            PAGE,
+            &detail(&id),
+            &read(LEGACY_ID, &hash, 0, 64),
+            &read(&id, &hash, 0, 0),
+            &read(&id, &hash, 0, 131073),
+            &read(&id, &hash, data.len(), 1),
+        ] {
+            let mut ch = channel();
+            select(&mut ch, &id, &data);
+            refused(&mut ch, req);
+        }
+    }
+
+    #[test]
+    fn generation_change_or_original_replacement_withholds_audio() {
+        let (volume, engine, id, data) = fixture();
+        let mut ch = Selected::new(grant(&engine)).unwrap();
+        select(&mut ch, &id, &data);
+        let media = volume.0.join("media");
+        fs::write(media.join("more.flac"), &data).unwrap();
+        scan(&volume.0, &media, false).unwrap();
+        let req = read(&id, &sha256(&data), 0, 64);
+        refused(&mut ch, &req);
+        let mut ch = Selected::new(grant(&engine)).unwrap();
+        select(&mut ch, &id, &data);
+        fs::write(media.join("sample.flac"), vec![0; data.len()]).unwrap();
+        refused(&mut ch, &req);
+    }
+
+    #[test]
+    fn occupied_slot_expiry_and_failed_write_do_not_release_another_frame() {
+        let (_volume, engine, id, data) = fixture();
+        let mut expired = grant(&engine);
+        expired.started -= Duration::from_secs(300);
+        let mut out = Vec::new();
+        assert!(Selected::new(expired)
+            .unwrap()
+            .exchange(format!("{CAPS}\n").as_bytes(), &mut out)
+            .is_err());
+        assert!(out.is_empty());
+        for revoke in [true, false] {
+            let host = grant(&engine);
+            let stop = host.revoker();
+            let mut ch = Selected::new(host).unwrap();
+            select(&mut ch, &id, &data);
+            let line = format!("{}\n", read(&id, &sha256(&data), 0, 64));
+            let mut partial = Vec::new();
+            assert!(ch
+                .exchange(
+                    line.as_bytes(),
+                    &mut host_delivery::writer(
+                        |bytes| {
+                            if !partial.is_empty() {
+                                return Err(io::ErrorKind::BrokenPipe.into());
+                            }
+                            partial.push(bytes[0]);
+                            if revoke {
+                                stop.revoke();
+                            }
+                            Ok(1)
+                        },
+                        || Ok(())
+                    )
+                )
+                .is_err());
+            assert_eq!(partial, [0]);
+            assert!(stop.retired());
+            assert!(ch.exchange(line.as_bytes(), &mut out).is_err());
+            assert!(out.is_empty());
+        }
+        let mut owner = Listener::new(&engine, "demo", 2, 60, true).unwrap();
+        ok(&mut owner, "owner", CAPS);
+        let state = ok(&mut owner, "owner", STATE);
+        ok(
+            &mut owner,
+            "owner",
+            &control(&state, "select", &format!(r#","track":"{id}""#)),
+        );
+        let mut ch = Selected::new(grant(&engine)).unwrap();
+        result(&send(&mut ch, CAPS));
+        refused(&mut ch, STATE);
+    }
+
+    #[test]
+    fn latest_nonempty_page_replaces_selection_and_stdin_stops_on_refusal() {
+        let volume = Volume::new();
+        let media = volume.0.join("media");
+        fs::create_dir(&media).unwrap();
+        for i in 0..33 {
+            fs::write(
+                media.join(format!("{i:02}.flac")),
+                flac(&["TITLE=Sample"], false),
+            )
+            .unwrap();
+        }
+        assert_eq!(scan(&volume.0, &media, false), Ok(33));
+        let engine = Engine::open(&volume.0).unwrap();
+        for stale in [true, false] {
+            let mut ch = Selected::new(grant(&engine)).unwrap();
+            result(&send(&mut ch, CAPS));
+            result(&send(&mut ch, STATE));
+            let page = result(&send(&mut ch, PAGE));
+            let rows = page.get("items").unwrap().as_array().unwrap();
+            assert_eq!(rows.len(), 32);
+            let after = page.get("next").unwrap().as_u64().unwrap();
+            assert_eq!(rows[31].get("seq"), Some(&after.into()));
+            let last = result(&send(
+                &mut ch,
+                &PAGE.replace("32", &format!("32,\"after\":{after}")),
+            ));
+            let tail = last.get("items").unwrap().as_array().unwrap();
+            assert_eq!(tail.len(), 1);
+            assert_eq!(last.get("next"), Some(&Value::Null));
+            if stale {
+                refused(&mut ch, &detail(string(&rows[0], "id").unwrap()));
+            } else {
+                let prepared = result(&send(&mut ch, &detail(string(&tail[0], "id").unwrap())));
+                assert_eq!(prepared.get("id"), tail[0].get("id"));
+            }
+        }
+        for line in [
+            format!("{STATE}\n{CAPS}\n"),
+            CAPS.to_owned(),
+            "x".repeat(65537),
+        ] {
+            let mut wire = Vec::new();
+            Selected::new(grant(&engine))
+                .unwrap()
+                .stdio(line.as_bytes(), &mut wire)
+                .unwrap();
+            let reply = json::parse(std::str::from_utf8(&wire).unwrap()).unwrap();
+            assert_eq!(reply.get("ok"), Some(&false.into()));
+        }
+    }
+}
