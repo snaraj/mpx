@@ -1,7 +1,17 @@
 //! Native FLAC (RFC 9639) to signed, interleaved integer PCM.
+//!
+//! Use [`Decoder::new`] to inspect one buffered stream before handing it to
+//! [`decode_frames`], or [`decode`] to decode and flush in one call.
+//! Errors are `"invalid"` for malformed or truncated data, `"range"` for
+//! resource limits and `"unavailable"` for other I/O or sample allocation failures.
 #![forbid(unsafe_code)]
-use crate::Result;
 use std::io::{self, BufRead, BufReader, Read, Write};
+
+/// Version of the Rust source interface and PCM contract.
+#[allow(dead_code, reason = "The server embeds this library as a private module")]
+pub const API_VERSION: u32 = 1;
+
+type Result<T> = std::result::Result<T, &'static str>;
 
 const INVALID: &str = "invalid";
 const IO: &str = "unavailable";
@@ -538,14 +548,16 @@ fn interleave_stereo<const N: usize>(samples: &[i64], block: usize, offset: usiz
 
 /// Keep the checked metadata and buffered frame bytes on the same open input.
 /// A caller can decide whether the format fits its sink before decoding.
-pub(crate) struct Decoder<R> {
+pub struct Decoder<R> {
     input: BufReader<io::Take<R>>,
     info: Info,
     used: u64,
 }
 
 impl<R: Read> Decoder<R> {
-    pub(crate) fn new(input: R) -> Result<Self> {
+    /// Parse metadata and require a byte after it. No PCM is emitted.
+    /// Frame validation follows during decoding. Keep this decoder for its read-ahead.
+    pub fn new(input: R) -> Result<Self> {
         // Allow one lookahead byte to distinguish an exact-limit EOF from excess input.
         let mut input = BufReader::with_capacity(32 << 10, input.take(MAX_INPUT + 1));
         let (info, used) = metadata(&mut input)?;
@@ -553,8 +565,15 @@ impl<R: Read> Decoder<R> {
         Ok(Self { input, info, used })
     }
 
-    pub(crate) fn format(&self) -> (u32, u32, u32) {
+    /// (Sample rate in Hz, valid bits per sample, channel count) from STREAMINFO.
+    pub fn format(&self) -> (u32, u32, u32) {
         (self.info.rate, self.info.depth, self.info.channels as u32)
+    }
+
+    /// Declared sample frames per channel, or `None` for an unknown length.
+    /// The declaration is checked against the actual count during decoding.
+    pub fn total_frames(&self) -> Option<u64> {
+        (self.info.total != 0).then_some(self.info.total)
     }
 }
 
@@ -564,14 +583,19 @@ impl<R: Read> Decoder<R> {
 ///
 /// Only frames with valid header and frame CRCs reach the writer. On error
 /// previous frames may already have been written. The STREAMINFO MD5 is skipped.
+/// Calls `flush` once after successful decoding. A flush error fails the call.
 pub fn decode(input: impl Read, mut output: impl Write) -> Result<u64> {
     let decoded = decode_frames(Decoder::new(input)?, &mut output)?;
     output.flush().map_err(|_| IO)?;
     Ok(decoded)
 }
 
-/// Write a complete track. The owner of the output decides when to flush.
-pub(crate) fn decode_frames(decoder: Decoder<impl Read>, output: &mut dyn Write) -> Result<u64> {
+/// Write the same PCM as [`decode`] through EOF and return the actual sample
+/// frames per channel. Never flush. Short writes and interrupted reads or writes
+/// are retried. To cancel, return a terminal I/O error such as `BrokenPipe`.
+/// A writer error may leave a partial sample. The decoder cannot be resumed.
+pub fn decode_frames(decoder: Decoder<impl Read>, output: &mut dyn Write) -> Result<u64> {
+    let total = decoder.total_frames();
     let Decoder {
         mut input,
         info,
@@ -591,7 +615,7 @@ pub(crate) fn decode_frames(decoder: Decoder<impl Read>, output: &mut dyn Write)
     let mut strategy = None;
     let mut short = false;
     while peek(&mut input)?.is_some() {
-        require(!short && (info.total == 0 || decoded < info.total))?;
+        require(!short && total.is_none_or(|n| decoded < n))?;
         let mut limit = (MAX_INPUT - used).min(MAX_FRAME as u64) as usize;
         if info.max_frame != 0 {
             limit = limit.min(info.max_frame);
@@ -608,10 +632,7 @@ pub(crate) fn decode_frames(decoder: Decoder<impl Read>, output: &mut dyn Write)
         // may be shorter, including a final block below STREAMINFO's minimum.
         require(variable || block <= first_block)?;
         short = block < info.min_block || (!variable && block < first_block);
-        require(
-            next <= MAX_SAMPLES
-                && (info.total == 0 || (next <= info.total && (!short || next == info.total))),
-        )?;
+        require(next <= MAX_SAMPLES && total.is_none_or(|n| next <= n && (!short || next == n)))?;
 
         let samples = &mut planes[..block * info.channels];
         for (channel, plane) in samples.chunks_exact_mut(block).enumerate() {
@@ -648,7 +669,7 @@ pub(crate) fn decode_frames(decoder: Decoder<impl Read>, output: &mut dyn Write)
         decoded = next;
         frames += 1;
     }
-    require(decoded != 0 && (info.total == 0 || decoded == info.total))?;
+    require(decoded != 0 && total.is_none_or(|n| decoded == n))?;
     Ok(decoded)
 }
 
@@ -1207,19 +1228,161 @@ mod tests {
         assert_eq!(reader.fill_buf().unwrap(), &[0]);
     }
 
+    struct Small<'a>(&'a [u8], bool);
+    impl Read for Small<'_> {
+        fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+            self.1 = !self.1;
+            if self.1 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let n = dst.len().min(1);
+            self.0.read(&mut dst[..n])
+        }
+    }
+
+    #[derive(Default)]
+    struct ShortWrites {
+        pcm: Vec<u8>,
+        interrupt: bool,
+        flushes: usize,
+    }
+
+    impl Write for ShortWrites {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.interrupt = !self.interrupt;
+            if self.interrupt {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let n = bytes.len().min(2); // Deliberately split sample words.
+            self.pcm.extend_from_slice(&bytes[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
     #[test]
-    fn one_byte_reads_and_write_failure() {
-        struct Small<'a>(&'a [u8], bool);
-        impl Read for Small<'_> {
-            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-                self.1 = !self.1;
-                if self.1 {
-                    return Err(io::ErrorKind::Interrupted.into());
+    fn v1_format_and_exact_stereo_bytes_across_interrupted_io() {
+        assert_eq!(API_VERSION, 1);
+        // Three verbatim samples per channel. At 20 bits the second subframe
+        // starts halfway through a byte. Pin the PCM independently of the packer.
+        let pcm20 = [
+            0x00, 0x00, 0xf8, 0xff, 0xff, 0x07, // minimum, maximum
+            0xff, 0xff, 0xff, 0x01, 0x00, 0x00, // -1, 1
+            0x45, 0x23, 0x01, 0xfe, 0xff, 0xff, // marker, -2
+        ];
+        let pcm32 = [
+            0x00, 0x00, 0x00, 0x80, 0xff, 0xff, 0xff, 0x7f, // minimum, maximum
+            0xff, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00, // -1, 1
+            0x78, 0x56, 0x34, 0x12, 0xfe, 0xff, 0xff, 0xff, // marker, -2
+        ];
+        for (depth, marker, expected) in [(20, 0x12345, &pcm20[..]), (32, 0x12345678, &pcm32[..])] {
+            let low = -(1i64 << (depth - 1));
+            let mut bits = Bits::default();
+            for channel in [[low, -1, marker], [!low, 1, -2]] {
+                bits.put(8, 2);
+                for sample in channel {
+                    bits.put(depth, sample);
                 }
-                let n = dst.len().min(1);
-                self.0.read(&mut dst[..n])
+            }
+            for (total, declared) in [(0, None), (3, Some(3))] {
+                let data = stream(depth as u8, 2, total, &frame(3, 1, &bits));
+                let decoder = Decoder::new(Small(&data, false)).unwrap();
+                assert_eq!(decoder.format(), (44100, depth as u32, 2));
+                assert_eq!(decoder.total_frames(), declared);
+                let mut out = ShortWrites::default();
+                assert_eq!(decode_frames(decoder, &mut out), Ok(3));
+                assert_eq!(out.pcm, expected);
+                assert_eq!(out.flushes, 0);
+
+                let mut out = ShortWrites::default();
+                assert_eq!(decode(&data[..], &mut out), Ok(3));
+                assert_eq!(out.pcm, expected);
+                assert_eq!(out.flushes, 1);
             }
         }
+    }
+
+    fn two_frames(total: u64) -> (Vec<u8>, usize) {
+        let first = packet(&[255, 248, 0x60, 0, 0, 15], &[0, 255, 254]);
+        let second = packet(&[255, 248, 0x60, 0, 1, 1], &[0, 0, 1]);
+        let mut data = stream(16, 1, total, &first);
+        let boundary = data.len();
+        data.extend_from_slice(&second);
+        (data, boundary)
+    }
+
+    #[test]
+    fn v1_invalid_tail_preserves_only_checked_prefix_without_flush() {
+        let (mut data, boundary) = two_frames(18);
+        *data.last_mut().unwrap() ^= 1; // Bad second frame CRC.
+        for end in boundary..=data.len() {
+            let mut out = ShortWrites::default();
+            assert_eq!(decode(Small(&data[..end], false), &mut out), Err("invalid"));
+            assert_eq!(out.pcm, [0xfe, 0xff].repeat(16));
+            assert_eq!(out.flushes, 0);
+        }
+        *data.last_mut().unwrap() ^= 1;
+        data[42] = 0; // Metadata alone cannot establish frame integrity.
+        let mut out = ShortWrites::default();
+        let decoder = Decoder::new(&data[..]).unwrap();
+        assert_eq!(decoder.total_frames(), Some(18));
+        assert_eq!(decode_frames(decoder, &mut out), Err("invalid"));
+        assert!(out.pcm.is_empty());
+        data[0] = 0;
+        assert!(matches!(Decoder::new(&data[..]), Err("invalid")));
+    }
+
+    #[test]
+    fn v1_unknown_length_distinguishes_clean_eof_from_read_cancellation() {
+        struct Cancel;
+        impl Read for Cancel {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::ConnectionAborted.into())
+            }
+        }
+        let (data, boundary) = two_frames(0);
+        let prefix = &data[..boundary];
+        assert_eq!(decode(prefix, io::sink()), Ok(16));
+        assert_eq!(decode(&data[..], io::sink()), Ok(18));
+        let mut out = ShortWrites::default();
+        assert_eq!(decode(prefix.chain(Cancel), &mut out), Err("unavailable"));
+        assert_eq!(out.pcm, [0xfe, 0xff].repeat(16));
+        assert_eq!(out.flushes, 0);
+    }
+
+    #[test]
+    fn v1_cancellation_stops_before_reading_the_next_unbuffered_frame() {
+        struct Cancel(usize);
+        impl Write for Cancel {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => {
+                        assert_eq!(bytes, [0xfe, 0xff].repeat(16));
+                        Ok(1)
+                    }
+                    2 => Err(io::ErrorKind::BrokenPipe.into()),
+                    _ => panic!("write after cancellation"),
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("flush after cancellation")
+            }
+        }
+        let (data, boundary) = two_frames(18);
+        let mut input = Small(&data, false);
+        let mut out = Cancel(0);
+        assert_eq!(decode(&mut input, &mut out), Err("unavailable"));
+        assert_eq!(out.0, 2);
+        assert_eq!(input.0, &data[boundary..]);
+    }
+
+    #[test]
+    fn one_byte_reads_and_write_failure() {
         let data = stream(24, 1, 6, VERBATIM);
         assert_eq!(decode(Small(&data, false), io::sink()), Ok(6));
         let mut short = [0u8; 17];
