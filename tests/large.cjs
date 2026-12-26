@@ -60,6 +60,10 @@ async function reuse(browser) {
     if(req.after===dropAt)throw Error('dropped');
     const flags=req.after===sourceOnlyAt?{source_tags_only:true}:s.flags;
     if(req.after===sourceOnlyAt)sourceOnlyAt=-1;
+    if(req.after===s.emptyAt){
+      s.emptyAt=-1;
+      return ok({display_generation:s.display,items:[],next:null});
+    }
     const end=Math.min(s.total,req.after+req.limit);
     const reply=ok({...(s.display&&{display_generation:s.display}),next:end===s.total?null:end,
       items:Array.from({length:end-req.after},(_,i)=>{
@@ -109,6 +113,10 @@ async function reuse(browser) {
     // An edit changes only the display generation. Its removal restores the source.
     hosted.display=version(2);hosted.name='Edited';
     await check(full,'Metadata edit');
+    assert.equal(await last(),'Edited 1000');
+    // A promised continuation cannot be empty even with an unchanged token.
+    hosted.emptyAt=400;
+    await back([0,200,400,...full],'Restart when a continuation has no rows');
     assert.equal(await last(),'Edited 1000');
     await check([0],'Unchanged edits');
     hosted.display=null;hosted.name='Row';
