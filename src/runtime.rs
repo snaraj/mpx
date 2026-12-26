@@ -201,14 +201,29 @@ fn explicit_scan(dir: &Path) -> Result<()> {
     }
 }
 
-// Limit the read itself. A peer that never sends a newline cannot make the
-// buffer grow or force us to drain an arbitrarily long frame to resynchronize.
 fn frames(
-    mut input: impl BufRead,
+    input: impl BufRead,
     mut output: impl Write,
     mut reply: impl FnMut(&[u8]) -> crate::transport::Frame,
     mut delivered: impl FnMut(&[u8], &crate::transport::Frame),
     stopping: impl Fn() -> bool,
+) -> io::Result<()> {
+    frame_loop(input, stopping, |line, invalid| {
+        let response = invalid.unwrap_or_else(|| reply(line));
+        response.write(&mut output)?;
+        delivered(line, &response);
+        Ok(())
+    })
+}
+
+// Limit the read itself. A peer that never sends a newline cannot make the
+// buffer grow or force us to drain an arbitrarily long frame to resynchronize.
+// Give the emitter the invalid response so it can skip dispatch but still
+// account for delivery. Even the final unterminated line goes to the emitter.
+fn frame_loop(
+    mut input: impl BufRead,
+    stopping: impl Fn() -> bool,
+    mut emit: impl FnMut(&[u8], Option<crate::transport::Frame>) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut line = Vec::new();
     while !stopping() {
@@ -219,13 +234,8 @@ fn frames(
         if n == 0 || stopping() {
             break;
         }
-        let response = if n > MAX_LINE {
-            r#"{"ok":false,"error":"invalid"}"#.into()
-        } else {
-            reply(&line)
-        };
-        response.write(&mut output)?;
-        delivered(&line, &response);
+        let invalid = (n > MAX_LINE).then(|| r#"{"ok":false,"error":"invalid"}"#.into());
+        emit(&line, invalid)?;
         if n > MAX_LINE {
             break;
         }

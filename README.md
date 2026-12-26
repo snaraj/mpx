@@ -1,12 +1,12 @@
 # MPX 0.4.0
 
-[Five-minute start and illustrated guide](docs/guide.html) · [Updates](docs/updates.md) · [Session CLI](docs/continuity.md#agent-cli) · [Local listener](docs/listener.md) · [Project brief](docs/project.md)
+[Five-minute start and illustrated guide](docs/guide.html) · [Updates](docs/updates.md) · [Session CLI](docs/continuity.md#agent-cli) · [Local listener](docs/listener.md) · [Playback options](docs/project.md)
 
 For screenshots and the silent walkthrough, unpack the matching guide ZIP and open index.html. The source template references captures generated at release time.
 
 MPX is a private music player for collections you own. Pick a sleeve, compare editions, follow the credits, build a playlist or take a verified copy offline. The same Rust program indexes a local folder and serves a private hosted library.
 
-The [private preview workflow](docs/release.md) lists the required evidence for a complete alpha. The neutral Mac build prompts for a music folder the first time it opens. It stores its catalog separately. Operator-configured copies still open their existing source.
+To play local files on a phone or computer, open [MPX Portable](docs/portable.md) and select **Choose files**. The [standalone Mac preview](docs/macos.md#start-without-private-configuration) asks for a music folder at first launch. A configured Mac app opens its existing library.
 
 Open [Settings](docs/listening-tools.md) to tune this player. Try Warm, compare A and B, or adjust the 31 bands and individual filters. Processing starts off and never edits your recordings.
 
@@ -58,6 +58,6 @@ The Helm package version and bundle build number advance independently. The depl
 
 The desktop uses system WebKit and the operating system's media stack. Format recognition, native FLAC decoding and endpoint playback are different tests. The hosted player uses an existing authorized operator channel. There is no inbound web service, public share link or hosted mobile client. [Android packaging](docs/android.md) targets local files and requires a separate build and device check.
 
-[Architecture](docs/architecture.md) · [Research](docs/listening-research.md) · [Verification](docs/verification.md) · [Local CI and Git delivery](docs/ci.md) · [Container](docs/container.md) · [Storage claims](docs/storage.md) · [File transfer](docs/transfer.md) · [Threat model](docs/threat-model.md) · [Ownership](docs/ownership.md)
+[Architecture](docs/architecture.md) · [Find the right recording](docs/listening-research.md) · [Verification](docs/verification.md) · [Local CI and Git delivery](docs/ci.md) · [Container](docs/container.md) · [Storage claims](docs/storage.md) · [File transfer](docs/transfer.md) · [Threat model](docs/threat-model.md) · [Ownership](docs/ownership.md)
 
 The Python reference implementation and browser harness remain for migration, compatibility and regression testing. They are excluded from the native player and server image.

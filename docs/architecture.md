@@ -1,4 +1,4 @@
-# First implementation decisions
+# How MPX stores and plays music
 
 ## Identity and preservation
 
@@ -22,6 +22,81 @@ For this prototype the process boundary supplies access control. Any client with
 
 Commands carry a revision. A stale command fails rather than overwriting a newer selection. A queue may contain repeated copies. Opening a second controller leaves ownership unchanged. Selecting a new recording can claim the output. A disconnected controller recovers a snapshot on reconnect. The transport describes requested state. The active player refreshes a 15-second lease. If it disappears, the next state check releases its output and pauses playback while retaining the queue. [Position checkpoints and explicit takeover](continuity.md) follow the active media clock. The server cannot confirm audible output.
 
+## FLAC decoder v1
+
+MPX owns one in-house Rust decoder in [`src/flac.rs`](../src/flac.rs).
+[Issue #77](https://github.com/snaraj/mpx/issues/77) exposes the implementation
+from [#45](https://github.com/snaraj/mpx/pull/45) with subsequent changes through
+server revision `c7905ae03788f763d1452aca6039cb9546ba928e`.
+The initial v1 source for local verification has SHA-256
+`fefbcd2288b642905dbdcba8f96347fba2c743c4208841609093333de2b805e0`.
+`src/main.rs` loads that file directly with `mod flac`. The CLI uses `decode`
+and the [continuous writer](continuous.md) uses `Decoder` and `decode_frames`.
+Sharing the same source keeps validation and sample packing in one place.
+The client owns authenticated input, output queues and device configuration.
+This interface grants no new rights. Resolve [provenance and terms](ownership.md)
+before distributing or copying the module into another project.
+
+`API_VERSION: u32 = 1` identifies the Rust source contract. Build the file
+directly with the standard library and Rust 1.84 or later. For a local check
+from the repository root, set `out` to a private build directory.
+
+```sh
+rustc --edition=2021 -Dwarnings --crate-name mpx_flac --crate-type=rlib -C opt-level=3 -C panic=abort src/flac.rs --out-dir "$out"
+rustc --edition=2021 -Dwarnings --test src/flac.rs -o "$out/flac-tests"
+"$out/flac-tests"
+```
+
+### From input to PCM
+
+1. Give `Decoder::new` one native FLAC stream implementing `Read`. It checks
+   STREAMINFO, skips remaining metadata and requires a byte after it. It may
+   read ahead. Keep the returned decoder for playback. Frame checks happen
+   later, before output from each frame.
+2. `format()` returns `(rate_hz, valid_bits, channels)` as three `u32` values.
+   The rate must be nonzero. Supported depths are 4–32 bits and channel counts
+   are 1–8. `total_frames() -> Option<u64>` reports the declared sample frames
+   per channel. Zero in STREAMINFO means `None`. Treat a declared count as
+   provisional until decoding succeeds. For known and unknown lengths, the
+   decoder rejects a block that would exceed 2³⁶ − 1 sample frames per channel
+   with `invalid` before writing that block.
+3. `decode_frames(decoder, &mut writer)` consumes the decoder through EOF
+   without flushing. Alternatively, `decode(input, writer)` uses the same
+   path and calls `flush` once on success. Both return the actual sample frames
+   per channel as `u64`. The CLI and device layers manage their own buffers.
+
+PCM is headerless, interleaved in FLAC channel order. Each signed little-endian
+integer occupies `ceil(valid_bits / 8)` bytes, right-aligned and sign-extended.
+For example, the 20-bit minimum is `00 00 f8` and the 32-bit minimum is
+`00 00 00 80`. Multiply the returned count by channels and bytes per sample
+using checked arithmetic. There is no conversion of rate, gain or precision.
+
+### Streaming and failure
+
+The synchronous decoder buffers 32 KiB of input, up to 8 × 65,535 signed
+64-bit samples and 16 KiB of output. It writes checked PCM in whole sample
+frames via `write_all`. A short write can split a word. Block the caller for
+backpressure. Interrupted reads and writes retry. To cancel, return a terminal
+I/O error such as `BrokenPipe` from the reader or writer. Read-ahead can delay
+observation, so the caller must also unblock pending I/O and retire queued
+output. There is no seek, resume, fallback decoder or mid-frame cancellation API.
+
+Errors are static strings. No error rolls back bytes already accepted.
+
+- `invalid` covers malformed input, premature EOF, failed frame numbering,
+  header or frame CRC, and sample-count mismatch. A failed frame contributes
+  no PCM. Earlier checked frames can remain. A final count failure can occur
+  after output. With unknown length, clean EOF between complete frames can
+  succeed even when the source stopped early. Verify source completeness and
+  identity separately. The decoder skips the STREAMINFO MD5.
+- `range` covers metadata over 64 MiB or 4,096 blocks, or exhausting a frame
+  or input byte budget. Frames are limited to 16 MiB and any smaller declared
+  maximum. Input is limited to 64 GiB with one extra byte for EOF detection.
+- `unavailable` covers other read failures, failure to reserve sample storage,
+  terminal write errors, zero-progress writes and any failed final flush.
+  A failed write can leave a partial sample. Discard incomplete output before
+  restarting from a fresh stream.
+
 ## Queues, playlists and lyrics
 
 The playback queue is shared by the controllers of one transport. Commands that edit queue positions check the revision, including repeated occurrences of the same ID. Starting a playlist validates every ID and replaces playback and the queue in one transaction. Device-only lists stay in IndexedDB. Shared lists use a versioned library file. Both paths check the visible revision under a writer lock before saving or deleting a list. Playlist entries refer to indexed paths by opaque copy ID. They do not follow a file moved into a new directory.
@@ -34,6 +109,9 @@ The client reads original chunks with the selected source digest, checks the ful
 
 [Resumable downloads](offline.md) checkpoint 512 KiB ranges and hash the stored bytes before publication. Editing can still require an entire recording in memory. The player leaves the server files unchanged.
 
-## Decisions deliberately left open
+## Limits of local testing
 
-Validate real media distributions, metadata preservation and startup latency on the source machines before committing to a permanent database or client stack. Physical output, mobile battery life, accessibility with assistive technology and listener enjoyment require direct evaluation. A public endpoint, licensing choice, or new path into a home network would require separate decisions.
+The [verification checks](verification.md) report results for the tested files
+and platform. Test the intended storage and playback device separately for
+startup time, metadata preservation and audio output. Battery use and
+assistive technology support also depend on the device and player.

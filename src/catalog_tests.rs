@@ -511,6 +511,76 @@ fn deferred_hash_requires_boolean_prepare_and_tracks_only_its_generation() {
 }
 
 #[test]
+fn prepared_hash_rechecks_the_root_but_browsing_works_offline() {
+    for defer in [false, true] {
+        let f = Fixture::new();
+        let bytes = flac(&["TITLE=Original"], false);
+        let hash = sha256(&bytes);
+        let name = "disc/item.flac";
+        f.put(name, &bytes);
+        let db = f.index(defer, 1);
+        let page = search(&db, "");
+        let row = &items(&page)[0];
+        let id = text(row, "id");
+        assert_eq!(text(row, "sha256").is_empty(), defer);
+        let detail = prepare(&db, id, true.into()).unwrap();
+        assert_eq!(text(&detail, "sha256"), hash);
+        let request = read(id, &hash, 0, 64);
+        let binding = || storage::signature(&f.media.join(name).metadata().unwrap());
+        let original = binding();
+        let saved = f.root.join("saved");
+        let index = f.state.join("library.mpx");
+        let before = fs::read(&index).unwrap();
+
+        // Move the parent intact so only the root identity changes.
+        fs::rename(&f.media, &saved).unwrap();
+        fs::create_dir(&f.media).unwrap();
+        fs::rename(saved.join("disc"), f.media.join("disc")).unwrap();
+        assert_eq!(binding(), original);
+        assert_eq!(db.request(&request), Err("changed"));
+        assert_eq!(prepare(&db, id, true.into()).map(drop), Err("changed"));
+
+        fs::rename(f.media.join("disc"), saved.join("disc")).unwrap();
+        fs::remove_dir(&f.media).unwrap();
+        let offline = f.open();
+        assert_eq!(track(&offline, "detail", id).unwrap(), detail);
+        assert_eq!(prepare(&offline, id, false.into()).unwrap(), detail);
+        assert_eq!(text(&items(&search(&offline, ""))[0], "sha256"), hash);
+        assert_eq!(
+            prepare(&offline, id, true.into()).map(drop),
+            Err("unavailable")
+        );
+        assert_eq!(offline.request(&request), Err("unavailable"));
+
+        fs::rename(saved, &f.media).unwrap();
+        assert_eq!(prepare(&offline, id, true.into()).unwrap(), detail);
+        let block = offline.request(&request).unwrap();
+        assert_eq!(unbase64(text(&block, "data")).unwrap(), &bytes[..64]);
+        assert_eq!(fs::read(index).unwrap(), before);
+    }
+}
+
+#[test]
+fn prepared_hash_rejects_an_identical_file_replaced_under_the_same_root() {
+    for defer in [false, true] {
+        let f = Fixture::new();
+        let bytes = flac(&["TITLE=Original"], false);
+        f.put("item.flac", &bytes);
+        let db = f.index(defer, 1);
+        let page = search(&db, "");
+        let id = text(&items(&page)[0], "id");
+        let detail = prepare(&db, id, true.into()).unwrap();
+        let hash = text(&detail, "sha256");
+        assert_eq!(hash, sha256(&bytes));
+        f.put("replacement", &bytes);
+        fs::rename(f.media.join("replacement"), f.media.join("item.flac")).unwrap();
+        assert_eq!(db.request(&read(id, hash, 0, 64)), Err("changed"));
+        assert_eq!(prepare(&db, id, true.into()).map(drop), Err("changed"));
+        assert_eq!(track(&db, "detail", id).unwrap(), detail);
+    }
+}
+
+#[test]
 fn damaged_snapshot_fails_closed_and_a_valid_replacement_is_seen() {
     let f = Fixture::new();
     f.put("one.flac", &flac(&["TITLE=Retained"], false));
@@ -693,6 +763,53 @@ fn mapping(path: &str, id: &str, seq: u64, present: bool) -> String {
         ("sha256", "a".repeat(64).into()),
     ])
     .stringify()
+}
+
+#[test]
+fn prepared_ranges_are_bound_to_each_library_even_with_the_same_copy_id() {
+    let east = flac(&["TITLE=East"], false);
+    let west = flac(&["TITLE=West"], false);
+    assert_eq!(east.len(), west.len());
+    for (bytes, other, defer) in [(&east, &west, false), (&west, &east, true)] {
+        let f = Fixture::new();
+        f.put("item.flac", bytes);
+        let identity = storage::identity(&f.media.metadata().unwrap());
+        let manifest = format!(
+            "{}\n{}\n",
+            header(&identity, 1, 1),
+            mapping("item.flac", LEGACY_ID, 1, true)
+        );
+        storage::store(&f.state.join("migration.mpx"), manifest.as_bytes()).unwrap();
+        let db = f.index(defer, 1);
+        let hash = sha256(bytes);
+        let size = bytes.len() as u64;
+        let detail = prepare(&db, LEGACY_ID, true.into()).unwrap();
+        assert_eq!(text(&detail, "sha256"), hash);
+        let binary = |digest: &str, offset: u64, count: u64| {
+            let req = object([
+                ("op", crate::transport::READ.into()),
+                ("track", LEGACY_ID.into()),
+                ("sha256", digest.into()),
+                ("offset", offset.into()),
+                ("count", count.into()),
+            ]);
+            crate::transport::reply(&db, req.stringify().as_bytes())
+        };
+        let wrong = binary(&sha256(other), 0, 64);
+        assert!(wrong.bytes.is_empty());
+        assert_eq!(text(&json::parse(&wrong.line).unwrap(), "error"), "changed");
+        for (offset, count) in [(0, 64), (3, 17), (size - 2, 64), (0, size)] {
+            let frame = binary(&hash, offset, count);
+            let end = (offset + count).min(size);
+            assert_eq!(frame.bytes, &bytes[offset as usize..end as usize]);
+            let reply = json::parse(&frame.line).unwrap();
+            let result = reply.get("result").unwrap();
+            assert_eq!(text(result, "track"), LEGACY_ID);
+            assert_eq!(text(result, "sha256"), hash);
+            assert_eq!(result.get("offset"), Some(&offset.into()));
+            assert_eq!(result.get("size"), Some(&size.into()));
+        }
+    }
 }
 
 #[test]
