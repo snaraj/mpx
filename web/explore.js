@@ -225,7 +225,7 @@ function parseLrc(text) {
 }
 
 export function explore({panel, el, button, call, audio, select, items, current, remote,
-  localCover, format, partial = () => false}) {
+  localCover, format, completeLibrary, partial = () => false}) {
   let active;
   function open(title, view) {
     active?.abort();
@@ -540,6 +540,21 @@ export function explore({panel, el, button, call, audio, select, items, current,
     add.disabled = false;
   }
 
+  // Yield during long in-memory reads so the user can still dismiss the panel.
+  async function indexLibrary(rows, page, accept, status) {
+    let start = performance.now();
+    for (let i = 0, n = rows.length; i < n; i++) {
+      if (i && i % 200 === 0 && performance.now() - start >= 8) {
+        status.textContent = 'Reading collection · ' + count(i, 'track');
+        await new Promise(resolve => setTimeout(resolve, 0));
+        if (!page.alive() || rows !== items()) return false;
+        start = performance.now();
+      }
+      accept(rows[i]);
+    }
+    return true;
+  }
+
   // Keep just the index entries or the matching discography, never a second
   // full library. A new panel invalidates the in-flight page before continuing.
   async function browse(query, offline, page, accept, status) {
@@ -547,14 +562,24 @@ export function explore({panel, el, button, call, audio, select, items, current,
       for (const t of items()) accept(t);
       return true;
     }
-    let after = 0, loaded = 0, generation;
+    let after = 0, loaded = 0, generation, sourceOnly;
     try {
       do {
         const result = await call('search', {query, after, limit:200}, page.signal);
         if (!page.alive()) return false;
         const nextGeneration = result.display_generation || result.items[0]?.catalog_generation;
+        const nextSourceOnly = result.items[0]?.source_tags_only;
         if (after && result.items.length && generation !== nextGeneration) return false;
+        // The unfiltered cursor promises another row from the same source.
+        if (after && !query && (!result.items.length || sourceOnly !== nextSourceOnly)) return false;
         generation = nextGeneration;
+        sourceOnly = nextSourceOnly;
+        // Only Artists uses an unfiltered read. Its first page validates the
+        // loaded snapshot and also starts the regular read if it has changed.
+        if (!query && !after && result.items.length && Number.isSafeInteger(result.next) && result.next > 0) {
+          const rows = completeLibrary?.(result.items, generation);
+          if (rows) return indexLibrary(rows, page, accept, status);
+        }
         for (const t of result.items) {
           // Some page boundaries repeat the preceding cursor row.
           if (after && Number.isSafeInteger(t.seq) && t.seq <= after) continue;
@@ -567,7 +592,10 @@ export function explore({panel, el, button, call, audio, select, items, current,
         status.textContent = 'Reading collection · ' + count(loaded, 'track');
       } while (page.alive());
     } catch {
-      if (page.alive() && !loaded) for (const t of items()) accept(t);
+      if (page.alive() && !loaded) {
+        if (!query) await indexLibrary(items(), page, accept, status);
+        else for (const t of items()) accept(t);
+      }
     }
     return false;
   }
