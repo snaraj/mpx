@@ -786,6 +786,9 @@ async function browse(retry=true){
       $('catalogCount').textContent='Loading collection…';
       const seen=new Set();
       await pages('',()=>tick===serial,(page,more,generation)=>{
+        // Losing access to edits can leave the catalog generation unchanged.
+        // Retry rather than keeping pages with different source-tag status.
+        if(!first&&page[0]?.source_tags_only!==library[0]?.source_tags_only)throw changedPage;
         const reused=first&&reusable(page,generation);
         if(reused)more=false;
         else if(first){

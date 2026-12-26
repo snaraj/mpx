@@ -49,7 +49,7 @@ function measure() {
 // change a row, and every incomplete load, must read all five pages again.
 async function reuse(browser) {
   const full=[0,200,400,600,800], ok=result=>({ok:true,result});
-  let reads=[], offline=false, dropAt=-1, holdAt=-1, held, release, errors=0;
+  let reads=[], offline=false, dropAt=-1, holdAt=-1, held, release, errors=0, sourceOnlyAt=-1;
   const source=name=>({name,catalog:version(1),display:null,total:1000,flags:{},digest:''});
   const hosted=source('Row'), folder=source('Folder');
   for(const s of [hosted,folder])s.call=async req=>{
@@ -58,11 +58,13 @@ async function reuse(browser) {
     if(req.op!=='search')return {ok:false,error:'invalid'};
     reads.push(req.after);
     if(req.after===dropAt)throw Error('dropped');
+    const flags=req.after===sourceOnlyAt?{source_tags_only:true}:s.flags;
+    if(req.after===sourceOnlyAt)sourceOnlyAt=-1;
     const end=Math.min(s.total,req.after+req.limit);
     const reply=ok({...(s.display&&{display_generation:s.display}),next:end===s.total?null:end,
       items:Array.from({length:end-req.after},(_,i)=>{
         const n=req.after+i+1;
-        return {...row(n,s.total),...s.flags,size:1,title:s.name+' '+n,catalog_generation:s.catalog,
+        return {...row(n,s.total),...flags,size:1,title:s.name+' '+n,catalog_generation:s.catalog,
           sha256:n===1?s.digest:''};
       })});
     if(req.after===holdAt)await new Promise(resolve=>{release=resolve;held();});
@@ -123,6 +125,10 @@ async function reuse(browser) {
     await check(full,'Edits became unreadable');
     hosted.flags={};
     await check(full,'Edits became readable');
+    // A transient failure to read edits can leave the generation unchanged.
+    sourceOnlyAt=400;
+    await back([0,200,400,...full],'One source-only page restarts the load');
+    await check([0],'The consistent retry can be reused');
 
     // Leave in the middle of a load. The late reply must not complete it.
     hosted.catalog=version(4);
@@ -182,9 +188,15 @@ async function reuse(browser) {
     await p.click('#saved');await songs(1);
     await back([0],'Digest already loaded');
 
-    // Both sources can report the same generation. Neither may show the other.
+    // Switch sources with the second page in flight. Both report the same generation.
     folder.catalog=hosted.catalog;
+    holdAt=200;
+    const pending=new Promise(resolve=>{held=resolve;});
+    await p.click('#library');
+    await pending;
+    holdAt=-1;
     await start(folderOrigin);
+    release();
     assert.equal(await last(),'Folder 1000');
     await check([0],'Unchanged folder');
     await start(origin);
