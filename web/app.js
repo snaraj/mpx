@@ -528,7 +528,7 @@ const fold=s=>s.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase();
 const count=(n,word)=>n.toLocaleString()+' '+word+(n===1?'':'s');
 // The full items array stays in library order for playback, search and Organize.
 // Only this projection and the mounted window change with the display controls.
-let results,offset=0,painted=0,galleryGeneration;
+let results,sortedView,offset=0,painted=0,galleryGeneration;
 function albumTile(t,placeholder=false,tile=null){
   const art=tile?.firstElementChild||el('div',null,'art');
   const fresh=!tile;
@@ -665,6 +665,12 @@ function render(keep=false,added=null){
   // Sort once when the last reply arrives. During a scan the projection is
   // append-only, including when a field or format filter is active.
   if(ordered&&!fetching)added=null;
+  // Keep one complete, unfiltered order while searching. Refresh replaces
+  // the library array, even when the number of songs stays the same.
+  const reusable=view==='library'&&libraryComplete&&!fetching&&sort!=='library';
+  if(sortedView&&(!reusable||sortedView.items!==items||sortedView.results.songs.length!==items.length||
+      sortedView.sort!==sort||sortedView.reverse!==reverse||sortedView.layout!==layout))sortedView=null;
+  const restoredOrder=!filtered&&sortedView?.results;
   // The featured release includes tracks excluded by the current search.
   // Refresh it once at completion rather than rescanning on every reply.
   const release=selected?.release;
@@ -678,7 +684,8 @@ function render(keep=false,added=null){
     const haystack=fold(values.join(' '));
     return words.every(word=>haystack.includes(word));
   });
-  if(ordered&&!fetching){
+  if(restoredOrder)rows=restoredOrder.songs;
+  else if(ordered&&!fetching){
     const value=t=>sort==='duration'?t.audio.duration:sort==='artist'&&layout==='grid'?t.album_artist:t[sort];
     if(rows===items)rows=rows.slice();
     if(sort==='library')rows.reverse();
@@ -689,17 +696,18 @@ function render(keep=false,added=null){
   }
   if(!added){
     // In library order, the backing array already grows with every reply.
-    results={songs:rows,albums:[],releases:new Set(),artists:new Set(),filtered,ordered};
+    results=restoredOrder||{songs:rows,albums:[],releases:new Set(),artists:new Set(),filtered,ordered};
     offset=0;
     $('empty').textContent=filtered?'No matches. Try another search or format.':view==='saved'?'Save a track from your collection to listen here without a connection.':'No music found in this collection.';
   }else if(results.songs!==items)results.songs.push(...rows);
-  for(const t of rows){
+  if(!restoredOrder)for(const t of rows){
     results.artists.add(t.album_artist);
     if(!results.releases.has(t.release)){
       results.releases.add(t.release);
       results.albums.push(t);
     }
   }
+  if(reusable&&!filtered&&!restoredOrder)sortedView={items,sort,reverse,layout,results};
   paint(!added);
   const target=(keep&&(added?selected:rows.find(t=>t.id===selected?.id)))||results.songs[0];
   if(!added||target!==selected||(!fetching&&releasePending))select(target);

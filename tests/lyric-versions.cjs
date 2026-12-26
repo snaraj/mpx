@@ -21,11 +21,12 @@ async function lyricVersions(page) {
     dialog.append(body);
     document.body.append(dialog);
     const source = crypto.randomUUID();
-    const track = {id:source, title:'Last Tram East', album:'Relay', artist:'Kite Service'};
+    const track = {id:source, title:'Last Tram East', album:'Relay', artist:'Kite Service',
+      edition:'Test edition', disc_no:2, track_no:3};
     const older = {...track, version:'1'.repeat(64), sha256:'a'.repeat(64)};
     const newer = {...track, version:'2'.repeat(64), sha256:'b'.repeat(64)};
     const legacy = 'Earlier unscoped marker';
-    let offlineCalls = 0;
+    let offlineCalls = 0, original, clock;
     async function records(operation) {
       const db = await new Promise((resolve, reject) => {
         const req = indexedDB.open('mpx-lyrics', 1);
@@ -46,7 +47,7 @@ async function lyricVersions(page) {
     await records(store => store.add(legacy, source));
     dialog.showModal();
     return {
-      async open({generation, saved, deferred, digestOnly, sameDigest}) {
+      async open({generation, saved, deferred, digestOnly, sameDigest, sidecar, unavailable}) {
         const t = {...(generation === 1 ? older : newer)};
         if (digestOnly) delete t.version;
         if (sameDigest) t.sha256 = older.sha256;
@@ -56,13 +57,25 @@ async function lyricVersions(page) {
           t.id = source + ':' + t.sha256;
           t.tags = {unsyncedlyrics:['Saved fixture marker']};
         }
+        original = unavailable ? null : sidecar ? {source:'sidecar', text:'[00:01]Fixture cue'} :
+          {source:'embedded', text:'Library fixture marker'};
+        clock = Object.assign(new EventTarget(), {currentTime:0});
         // Rebuild the controller so only committed IndexedDB data can survive.
         const api = explore({el, button, panel:() => { body.replaceChildren(); return body; },
+          audio:clock,current:()=>t,remote:()=>false,
           call:async () => {
             if (saved) offlineCalls++;
-            return {source:'embedded', text:'Library fixture marker'};
+            if (!original) throw Error('Fixture unavailable');
+            return original;
           }});
         await api.lyrics(t, saved);
+      },
+      advance(time) {
+        clock.currentTime = time;
+        clock.dispatchEvent(new Event('timeupdate'));
+      },
+      updateSidecar() {
+        original = {source:'sidecar', text:'[00:01]Updated cue'};
       },
       async concurrentChange() {
         await records(store => store.put('Concurrent marker',[source,'version',older.version]));
@@ -90,9 +103,9 @@ async function lyricVersions(page) {
     assert.equal(await ui.locator('.lyrics-source').getAttribute('data-source'), source);
     assert.equal(await ui.locator('.lyrics-plain').textContent(), text);
   };
-  const preview = async text => {
+  const preview = async (text, name='notes.txt') => {
     await ui.locator('#lyrics-file').setInputFiles({
-      name:'notes.txt', mimeType:'text/plain', buffer:Buffer.from(text)
+      name, mimeType:'text/plain', buffer:Buffer.from(text)
     });
     await ui.locator('#lyrics-confirm').waitFor();
     assert.equal(await ui.locator('.lyrics-review .lyrics-plain').textContent(),text);
@@ -103,6 +116,88 @@ async function lyricVersions(page) {
     await expect(text);
   };
   try {
+    // Confirm what will actually be shown, regardless of the filename.
+    const review = ui.locator('.lyrics-review');
+    await open(1, {unavailable:true});
+    await preview('Fixture');
+    assert.match(await review.textContent(),/Current · Library unavailable/);
+    await ui.locator('#lyrics-cancel').press('Enter');
+
+    // Clearing in this same dialog must pick up a recovered or changed original.
+    for (const initial of [{unavailable:true},{sidecar:true}]) {
+      await open(1, initial);
+      await upload('Temporary import');
+      await harness.evaluate(h=>h.updateSidecar());
+      await ui.locator('#lyrics-clear').click();
+      await ui.locator('#lyrics-confirm').press('Enter');
+      await ui.locator('#lyrics-import:enabled').waitFor({state:'attached'});
+      assert.equal(await ui.locator('.lyrics-source').textContent(),'Sidecar · Timed');
+      assert.equal(await ui.locator('.lyric-line > span').textContent(),'Updated cue');
+    }
+
+    await open(1, {sidecar:true});
+    assert.match(await ui.locator('.explore-subtitle').textContent(),/Test edition · Disc 2 · Track 3/);
+    await ui.locator('#lyrics-file').setInputFiles({
+      name:'invalid.lrc', mimeType:'text/plain', buffer:Buffer.from([0xff])
+    });
+    await ui.getByText('Choose a UTF-8 text file',{exact:false}).waitFor();
+    assert(await review.isHidden());
+    await preview('[00:01]<00:01.10> <00:01.20>', 'empty-cues.lrc');
+    assert.match(await review.textContent(),/Current · Sidecar · Timed/);
+    assert.match(await review.textContent(),/After saving · On this device · Plain text/);
+    assert.match(await review.textContent(),/Timing will be hidden/);
+    assert(await ui.locator('#lyrics-cancel').evaluate(b=>b===document.activeElement));
+    assert(await ui.evaluate(dialog=>dialog.scrollWidth<=dialog.clientWidth+1));
+    await ui.locator('#lyrics-confirm').evaluate(b=>b.click());
+    assert(await review.isVisible());
+    await ui.locator('#lyrics-cancel').press('Enter');
+    await open(1, {sidecar:true});
+    assert.equal(await ui.locator('.lyrics-source').textContent(),'Sidecar · Timed');
+    for (const text of ['[00:01][00:02]Cue <00:01.25>B', '[00:01]<00:02>A\n[00:02]', '[00:01]<00:02>A<00:02>']) {
+      await preview(text, 'boundaries.lrc');
+      assert.equal(await review.locator('small').last().textContent(),'After saving · On this device · Timed');
+      await ui.locator('#lyrics-cancel').press('Enter');
+    }
+
+    // The next line is already active when the late word would start.
+    await preview('[00:01]<00:03>A\n[00:02]B', 'late.lrc');
+    assert.equal(await review.locator('small').last().textContent(),'After saving · On this device · Timed');
+    await ui.locator('#lyrics-confirm').press('Enter');
+    await ui.locator('#lyrics-import:enabled').waitFor({state:'attached'});
+    assert.equal(await ui.locator('.lyrics-source').textContent(),'On this device · Timed');
+    await harness.evaluate(h=>h.advance(3));
+    assert.equal(await ui.locator('.lyric-line.active > span').textContent(),'B');
+    assert.equal(await ui.locator('.lyric-part.sounding').count(),0);
+
+    // A continuation made solely of timing markers must warn before replacement.
+    const markers = '[00:01]\n<00:01.10>';
+    await preview(markers, 'continuation.lrc');
+    assert.match(await review.textContent(),/After saving · On this device · Plain text/);
+    assert.match(await review.textContent(),/replace your timed import/);
+    await ui.locator('#lyrics-confirm').press('Enter');
+    await expect(markers);
+
+    // Simultaneous lines stay active together until the next distinct cue.
+    await preview('[00:01]Cue <00:01.25>B\n[00:01]Parallel\n[00:02]Next');
+    assert.match(await review.textContent(),/After saving · On this device · Timed · Word markers/);
+    assert.doesNotMatch(await review.textContent(),/Timing will be hidden/);
+    await ui.locator('#lyrics-confirm').press('Enter');
+    await ui.locator('#lyrics-import:enabled').waitFor({state:'attached'});
+    await open(1, {saved:true});
+    assert.equal(await ui.locator('.lyrics-source').textContent(),'On this device · Timed · Word markers');
+    assert.equal(await ui.locator('.lyric-part').count(),2);
+    await harness.evaluate(h=>h.advance(1.25));
+    assert.equal(await ui.locator('.lyric-line.active').count(),2);
+    assert.equal(await ui.locator('.lyric-part.sounding').textContent(),'B');
+    await preview('Untimed fixture');
+    assert.match(await review.textContent(),/replace your timed import/);
+    await ui.locator('#lyrics-cancel').press('Enter');
+    await ui.locator('#lyrics-clear').click();
+    assert.match(await review.textContent(),/Current · On this device · Timed/);
+    assert.doesNotMatch(await review.textContent(),/After saving/);
+    await ui.locator('#lyrics-confirm').press('Enter');
+    await expect('Saved fixture marker','embedded');
+
     await open(1, {deferred:true});
     await expect('Library fixture marker', 'embedded');
     await ui.locator('#lyrics-recover').click();
