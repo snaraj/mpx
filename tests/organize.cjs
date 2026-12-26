@@ -69,6 +69,7 @@ async function coverageView(p,root,action) {
   };
   const check = async (label,value) => {
     const term = view.getByText(label,{exact:true});
+    assert.equal(await term.count(),1,label);
     assert.equal(await term.evaluate(t=>t.nextElementSibling.textContent),value);
   };
   const size = async width => {
@@ -83,20 +84,25 @@ async function coverageView(p,root,action) {
   for (const [label,value] of Object.entries({
     'Missing title tag':'1 of 12','Artwork reference':'10 of 12',Songwriter:'7 of 12',Producer:'0 of 12',
     'Timed lyrics':'4 of 12','Plain lyrics':'5 of 12','No lyrics':'3 of 12',
-    'Timed among embedded':'3 of 5','Timed among sidecars':'1 of 4',
+    'Timed among embedded':'3 of 5','Plain among embedded':'2 of 5',
+    'Timed among sidecars':'1 of 4','Plain among sidecars':'3 of 4',
     'Releases with album notes':'2 of 4','With a biography or notes':'2 of 3'
   })) await check(label,value);
+  assert.match(await view.textContent(),/Device imports are excluded/);
   await size(320);
   await size(760);
   await selected(Buffer.from(JSON.stringify(legacy)),'older snapshot');
   await check('Songwriter','Not reported');
   await check('Producer','Not reported');
+  await check('Plain among sidecars','3 of 4');
   await selected(Buffer.from(JSON.stringify({...snapshot,name:'private-marker'})),'Invalid snapshot');
   assert.equal(await view.locator('dd').count(),0);
   await selected(Buffer.from(JSON.stringify(snapshot).padEnd(4097)),'too large');
   await selected(Buffer.from([0xff]),'Invalid snapshot');
   await selected(Buffer.from(JSON.stringify(empty)),'Empty collection');
   await check('Artwork reference','0 of 0');
+  await check('Plain among embedded','0 of 0');
+  await check('Plain among sidecars','0 of 0');
   // Delay the first read past a replacement. A late failure may neither
   // replace newer totals nor turn a genuinely unreadable file into zeroes.
   await view.locator('input[type=file]').evaluate(async (file,json)=>{
@@ -134,11 +140,63 @@ async function coverageView(p,root,action) {
   assert(await p.locator('audio').evaluate(a=>a.paused));
 }
 
+// Exercise just the two panels in a fresh origin. No server, media or player.
+async function localMetadata(engine) {
+  const browser = await engine.launch({headless:true,env:childEnv(),
+    ...(engine.name()==='chromium' ? {chromiumSandbox:true,args:['--disable-background-networking','--mute-audio']} : {})});
+  try {
+    const page = await browser.newPage({offline:true,serviceWorkers:'block'});
+    page.setDefaultTimeout(5000);
+    const unexpected = [];
+    page.on('pageerror',()=>unexpected.push('page error'));
+    await page.route('**/*',route=>{
+      const url = route.request().method()==='GET' ? route.request().url() : '';
+      if (url===origin+'/') return route.fulfill({contentType:'text/html',body:
+        '<!doctype html><link rel="stylesheet" href="/style.css">'+
+        '<link rel="stylesheet" href="/organize.css"><link rel="stylesheet" href="/explore.css">'+
+        '<audio></audio><dialog id="panel"></dialog>'});
+      for (const file of ['organize.js','explore.js','style.css','organize.css','explore.css']) {
+        if (url===origin+'/'+file) return route.fulfill({path:require.resolve('../web/'+file)});
+      }
+      unexpected.push('unexpected request');
+      return route.abort();
+    });
+    await page.goto(origin);
+    await page.evaluate(async ()=>{
+      const {organize} = await import('/organize.js');
+      const panel = document.querySelector('#panel'), rows = [];
+      const el = (tag,text,cls) => Object.assign(document.createElement(tag),{textContent:text,className:cls||''});
+      const button = (text,onclick) => Object.assign(el('button',text),{onclick});
+      panel.showModal();
+      window.calls = [];
+      organize({el,button,panel:()=>panel,items:()=>rows,call:async (op,req)=>{
+        window.calls.push(req.edit ? 'write' : op);
+        return {revision:'fixture',total:0,fields:[],values:[],catalog_generation:'0'.repeat(64),ids:[],versions:[],next:null};
+      }})();
+    });
+    const root = page.locator('#panel .organize');
+    const before = await page.evaluate(()=>window.calls);
+    assert(before.length && before.every(op=>op==='organize'));
+    await coverageView(page,root,name=>root.locator('[data-action="'+name+'"]'));
+    assert.deepEqual(await page.evaluate(()=>window.calls),before);
+    await page.locator('#panel').evaluate(panel=>panel.close());
+    await page.setViewportSize({width:320,height:660});
+    await require('./lyric-versions.cjs').lyricVersions(page);
+    assert.deepEqual(unexpected,[]);
+    console.log(engine.name(),browser.version(),'local coverage and lyric confirmation passed');
+  } finally { await browser.close(); }
+}
+
 async function run() {
   const command = process.argv.slice(2);
   await snapshotChecks();
   if (command.length===1 && command[0]==='--coverage') {
     console.log('Coverage snapshot validation passed');
+    return;
+  }
+  if (command.length===1 && command[0]==='--local-metadata') {
+    const {chromium,webkit} = require('playwright');
+    for (const engine of [chromium,webkit]) await localMetadata(engine);
     return;
   }
   const {chromium} = require('playwright');
@@ -426,4 +484,7 @@ async function run() {
   console.log('Organize coverage, facets, paging, live views, scope and confirmed edits passed');
 }
 
-run().catch(()=>{console.error('Organize checks failed');process.exitCode=1;});
+run().catch(error=>{
+  console.error('Organize checks failed',error.stack?.match(/(?:organize|lyric-versions)\.cjs:\d+/)?.[0] || '');
+  process.exitCode=1;
+});

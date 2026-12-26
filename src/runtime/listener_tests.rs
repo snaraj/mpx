@@ -512,12 +512,19 @@ mod host_delivery {
 
     #[test]
     fn stalled_payload_allows_retirement_and_independent_peer_delivery() {
+        stalled_delivery(false);
+    }
+
+    #[test]
+    fn stalled_expiry_preserves_peer_and_reconnect_requires_fresh_probes() {
+        stalled_delivery(true);
+    }
+
+    fn stalled_delivery(expire: bool) {
         use std::sync::mpsc::sync_channel;
         let (_volume, engine, id, data) = padded_fixture(48 * 1024);
         let req = read(&id, &data);
-        let mut slow = Listener::new(&engine, "demo", 2, 600, false).unwrap();
         let mut peer = Listener::new(&engine, "demo", 2, 600, true).unwrap();
-        verified(&mut slow, CAPS);
         verified(&mut peer, CAPS);
         let state = verified(&mut peer, STATE).0;
         let playing = verified(
@@ -525,10 +532,17 @@ mod host_delivery {
             &control(&state, "select", &format!(r#","track":"{id}""#)),
         )
         .0;
+        let lifetime = if expire { 1 } else { 600 };
+        let reason = if expire { "expired" } else { "revoked" };
+        let mut slow = Listener::new(&engine, "demo", 2, lifetime, false).unwrap();
+        verified(&mut slow, CAPS);
         let revoke = slow.revoker();
+        let deadline = slow.started + slow.lifetime;
         let pending = binary(&mut slow, &req);
         let timeout = Duration::from_secs(5);
-        std::thread::scope(|scope| {
+        // Exercise both a short write and the largest already-admitted slice.
+        let admitted = if expire { 37 } else { 16 * 1024 };
+        let expected = std::thread::scope(|scope| {
             let (entered, blocked) = sync_channel(1);
             let (resume, wait) = sync_channel(1);
             let job = scope.spawn(move || {
@@ -540,27 +554,54 @@ mod host_delivery {
                             assert_eq!(bytes.len(), 16 * 1024);
                             entered.send(()).unwrap();
                             wait.recv_timeout(timeout).unwrap();
+                            wire.extend_from_slice(&bytes[..admitted]);
+                            return Ok(admitted);
                         }
-                        // The already-admitted call can accept its entire slice.
                         wire.extend_from_slice(bytes);
                         Ok(bytes.len())
                     },
                     || panic!("flushed a retired reply"),
                 ));
-                assert_eq!(result.unwrap_err().to_string(), "revoked");
+                assert_eq!(result.unwrap_err().to_string(), reason);
                 wire
             });
             blocked.recv_timeout(timeout).unwrap();
-            revoke.revoke();
+            if expire {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                assert!(Instant::now() >= deadline);
+                assert!(!revoke.retired());
+            } else {
+                revoke.revoke();
+            }
+            // Finish the peer's read and state probe before unblocking the writer.
             let mut full = Vec::new();
             binary(&mut peer, &req).write(&mut full).unwrap();
             assert_eq!(&full[8..8 + data.len() - 3], &data[3..]);
             assert_eq!(verified(&mut peer, STATE).0, playing);
             resume.send(()).unwrap();
-            assert_eq!(job.join().unwrap(), full[..8 + 16 * 1024]);
+            assert_eq!(job.join().unwrap(), full[..8 + admitted]);
+            full
         });
-        assert!(revoke.retired());
+        assert_eq!(revoke.retired(), !expire);
+        for request in [CAPS, STATE, req.trim_end()] {
+            assert_eq!(json_reply(&mut slow, request).get("error"), Some(&reason.into()));
+        }
         assert!(!peer.revoker().retired());
+        let mut fresh = Listener::new(&engine, "demo", 2, 600, true).unwrap();
+        assert_eq!(
+            json_reply(&mut fresh, req.trim_end()).get("error"),
+            Some(&"negotiation_required".into())
+        );
+        verified(&mut fresh, CAPS);
+        assert_eq!(
+            json_reply(&mut fresh, &control(&playing, "clear", "")).get("error"),
+            Some(&"probe_required".into())
+        );
+        assert_eq!(verified(&mut fresh, STATE).0, playing);
+        let mut wire = Vec::new();
+        binary(&mut fresh, &req).write(&mut wire).unwrap();
+        assert_eq!(wire, expected);
+        assert_eq!(verified(&mut peer, STATE).0, playing);
     }
 
     #[test]
