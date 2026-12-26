@@ -17,7 +17,10 @@ ROOT = Path(__file__).resolve().parents[1]
 # Explicit public inputs. Never walk the repository, export Git state or copy
 # private runtime data into the scan. Update this list when adding source.
 PUBLIC = {
-    "": ("Makefile", "MPX.command", "MPX.cmd", "README.md", ".gitignore", ".gitattributes"),
+    "": ("Makefile", "MPX.command", "MPX.cmd", "README.md", "AGENTS.md", "CONTRIBUTING.md",
+         ".gitignore", ".gitattributes"),
+    ".github": ("pull_request_template.md",),
+    ".github/ISSUE_TEMPLATE": ("work-item.md",),
     "docs": ("listener.md", "guide.html", "updates.md", "project.md", "history.md", "scale.md", "media-controls.md", "listening-tools.md", "android.md", "release.md", "alpha.md", "recovery.md", "offline.md", "gapless.md", "continuity.md", "continuous.md", "device.md", "flux.md", "playback-validation.md", "gallery.md",
              "architecture.md", "organizing.md", "portable.md", "storage.md", "ci.md", "listening-research.md",
              "macos.md", "ownership.md", "transfer.md", "verification.md", "cluster.md", "container.md", "threat-model.md"),
