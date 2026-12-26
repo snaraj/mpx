@@ -119,9 +119,12 @@ function id3(t,v){
       if(codec){
         const value=new TextDecoder(codec).decode(data);
         if(key==='TXXX'){
-          const [label,field]=value.split('\0');
+          const [label,field]=value.split('\0',2);
           if(field)tag(t,label,field);
-        }else tag(t,names[key],value);
+        }else if(version===4){
+          // ID3v2.4 §4.2 separates values at decoded nulls. UTF-16 bytes can be zero within a letter.
+          for(const field of value.split('\0'))if(field)tag(t,names[key],field);
+        }else tag(t,names[key],value.split('\0',1)[0]);
       }
     }
     p+=n;
