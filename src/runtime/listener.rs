@@ -32,14 +32,9 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         args[3].parse().map_err(|_| BAD)?,
         control,
     )?;
-    super::frames(
-        io::stdin().lock(),
-        io::stdout().lock(),
-        |line| channel.reply(line),
-        |_, _| {},
-        || false,
-    )
-    .map_err(|_| super::IO)
+    channel
+        .stdio(io::stdin().lock(), io::stdout().lock())
+        .map_err(|_| super::IO)
 }
 
 /// A trusted host may keep this handle on another thread. No method on it
@@ -128,6 +123,22 @@ impl<'a> Listener<'a> {
 
     pub(super) fn revoker(&self) -> Revoker {
         self.revoker.clone()
+    }
+
+    fn stdio(&mut self, input: impl io::BufRead, mut output: impl io::Write) -> io::Result<()> {
+        super::frame_loop(
+            input,
+            || false,
+            |line, invalid| {
+                if let Some(frame) = invalid {
+                    return frame.write(&mut output);
+                }
+                match self.pending(line) {
+                    delivery::Reply::Json(frame) => frame.write(&mut output),
+                    delivery::Reply::Binary(pending) => pending.write(&mut output),
+                }
+            },
+        )
     }
 
     fn capabilities(&self) -> Frame {
@@ -286,6 +297,96 @@ impl<'a> Listener<'a> {
         // have committed. A transport must discard its own buffered frames.
         self.live()?;
         result
+    }
+}
+
+/// One outstanding reply for local stdio or a trusted embedding host.
+pub(super) mod delivery {
+    use super::{io, Frame, Listener};
+
+    const MAX_WRITE: usize = 16 * 1024;
+
+    #[must_use]
+    pub enum Reply<'grant, 'engine> {
+        Json(Frame),
+        Binary(PendingBinary<'grant, 'engine>),
+    }
+
+    /// Keep the frame private and borrow the grant until completion or
+    /// cancellation. A pending range cannot be replayed on another grant.
+    pub struct PendingBinary<'grant, 'engine> {
+        channel: &'grant mut Listener<'engine>,
+        frame: Frame,
+        delivered: bool,
+    }
+
+    impl<'engine> Listener<'engine> {
+        pub fn pending(&mut self, line: &[u8]) -> Reply<'_, 'engine> {
+            let frame = self.reply(line);
+            if frame.bytes.is_empty() {
+                Reply::Json(frame)
+            } else {
+                Reply::Binary(PendingBinary {
+                    channel: self,
+                    frame,
+                    delivered: false,
+                })
+            }
+        }
+    }
+
+    impl PendingBinary<'_, '_> {
+        /// On any error close the channel, even if a prefix reached the sink.
+        /// The host must provide bounded, interruptible write and flush calls.
+        pub fn write(mut self, out: &mut impl io::Write) -> io::Result<()> {
+            let mut sink = Checked {
+                channel: self.channel,
+                out,
+            };
+            let result = self.frame.write(&mut sink);
+            // Retirement may have raced even the final flush.
+            sink.check()?;
+            result?;
+            self.delivered = true;
+            Ok(())
+        }
+    }
+
+    impl Drop for PendingBinary<'_, '_> {
+        fn drop(&mut self) {
+            // Never admit another request after a discarded or torn frame.
+            // Leave an already latched expiry distinguishable from revocation.
+            if !self.delivered && self.channel.live().is_ok() {
+                self.channel.revoker.revoke();
+            }
+        }
+    }
+
+    struct Checked<'grant, 'engine, W> {
+        channel: &'grant mut Listener<'engine>,
+        out: &'grant mut W,
+    }
+
+    impl<W> Checked<'_, '_, W> {
+        fn check(&mut self) -> io::Result<()> {
+            self.channel
+                .live()
+                .map_err(|reason| io::Error::new(io::ErrorKind::PermissionDenied, reason))
+        }
+    }
+
+    impl<W: io::Write> io::Write for Checked<'_, '_, W> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            // Frame::write uses write_all on this adapter. Every short write
+            // and Interrupted retry must pass through this check again.
+            self.check()?;
+            self.out.write(&bytes[..bytes.len().min(MAX_WRITE)])
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.check()?;
+            self.out.flush()
+        }
     }
 }
 

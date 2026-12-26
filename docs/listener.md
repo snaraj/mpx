@@ -66,16 +66,58 @@ interval discards the prepared range, even when the disk read succeeded.
 The reply contains only the JSON error `revoked`. A pending disk read may
 still need to finish. Expiry uses the same checks and returns `expired`.
 
-Admission cannot recall a frame already handed to a writer. Serialize the
-host's queue insertion and retirement steps. Check `retired()` under that
-same queue lock before accepting a frame. On retirement, mark the grant
-retired and drop queued output under the lock, then close the transport.
-An earlier admission must never append to the drained queue. The client
-drops incomplete frames and delayed replies from the
-retired channel. Test the in-process boundary with the Rust test
-`host_retires_in_flight_range_without_stalling_other_grants`. This test
-holds a real range inside dispatch and exercises a second grant before
-releasing the first. It does not cover an encrypted connection or a phone.
+### Delivering a pending binary reply
+
+The local stdio command and embedding hosts use `Listener::pending(line)`
+once per request within the line limit. An oversized line produces one
+`invalid` reply and ends the stream. An unterminated final request is
+invalid and cannot commit a control.
+`delivery::Reply::Json` carries the ordinary frame, including denials and
+the self-revoke acknowledgement. The host remains responsible for ordering
+JSON delivery with retirement. Queuing a raw frame from `reply` loses
+the delivery checks below.
+
+`delivery::Reply::Binary` owns the original range and exclusively borrows
+its listener. Keep at most this one pending reply per grant. Call its
+consuming `write` method with the writer for that same channel. It uses the
+existing MPX1 framing and borrows slices of the payload. Dropping an
+undelivered reply or failing a write retires the grant. An expired grant
+stays expired. A successful write permits the next request.
+
+The runtime checks revocation and expiry before each underlying write,
+including short-write and interrupted retries, before flush and once more
+on return. Retirement observed before the first write sends zero bytes.
+After a prefix, the runtime stops without appending an error or retrying
+the frame. Close the channel on **any** delivery error.
+
+A call is admitted at its last successful check. Retirement can race the
+call itself, including the gap between that check and entry into the
+writer. One admitted write may still accept its entire slice of up to
+16 KiB. An admitted flush may release all previously buffered bytes.
+Even a complete frame may already have reached the client when delivery
+reports retirement. The runtime cannot interrupt a blocked call, recall
+bytes or attest to receipt. No later call is admitted once retirement is
+observed.
+
+Stdio exits the request loop on a delivery error, including expiry during
+binary delivery. A request that finds an already expired grant still gets
+the ordinary JSON denial. An in-order revoke request cannot interrupt an
+earlier write. A blocked stdout can stall until the reader drains or closes
+the pipe. Bytes already accepted by stdout may be flushed on exit.
+
+Choose a writer with bounded waits and independent cancellation. Set
+deadlines for idle grants and stalled output. `Revoker::retired()` reports
+explicit revocation only. The runtime samples expiry during requests and
+delivery. The host must enforce its own deadline even while a call blocks.
+Keep queue locks out of blocking I/O. Serialize queue insertion with
+retirement and check both the latch and deadline under that lock. Discard
+queued output and abort the affected transport without flushing stale
+buffers. Ensure delayed completions cannot refill the queue. The client
+discards incomplete and retired replies. Keep other grants independent.
+
+The Rust tests `host_retires_in_flight_range_without_stalling_other_grants`
+and `host_delivery` exercise dispatch and delivery using local synthetic
+data. They do not exercise an encrypted connection or a phone.
 
 ## Operations
 
