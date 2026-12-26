@@ -21,7 +21,7 @@ ShellCheck 0.11.0 and Gitleaks 8.30.1.
 
 The gate builds a disposable tree from the exact `PUBLIC` manifest in
 `tools/check.py`. It requires a nonempty UTF-8 README and guides for architecture,
-CI, listening research, ownership, transfers and verification. Linked inputs
+CI, recording selection, ownership, transfers and verification. Linked inputs
 are refused. Review new public files and update the manifest before relying
 on coverage. In a Git checkout the manifest must exactly match tracked paths. Never add private files, generated assets or credentials.
 
