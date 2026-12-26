@@ -43,12 +43,39 @@ A revoke request permanently retires its own channel. The host can terminate
 the local process to close access. No operation on this channel can issue a
 grant, extend it, reassign it or revoke someone else's access. Reads after
 expiry or revocation return errors without payloads. Already delivered bytes
-and intentionally saved copies remain on the device. A control accepted before
-a deadline may have committed even if its reply expires. A host with multiple grants can
+and intentionally saved copies remain on the device. A control may have
+committed even when expiry or host retirement suppressed the reply. Probe
+with a fresh grant before retrying so an enqueue cannot be applied twice.
+A host with multiple grants can
 check fresh state only through a new authorized grant on the same running
 engine and session. Standalone processes have separate in-memory sessions.
 Starting another process cannot recover that state. An abandoned owner's
 [lease](continuity.md) expires by the normal rules while the engine runs.
+
+### Retiring a busy listener
+
+A host embedding the runtime can keep the handle from `Listener::revoker()`
+before handing a listener to a worker. Calling `revoke()` on this handle is
+permanent and idempotent. A second worker can keep reading the same engine.
+The handle stays in the trusted host and is never serialized. The standalone
+command still uses in-order requests and process termination.
+
+The runtime checks the grant before dispatch and after the source returns,
+just before admitting a reply to the transport. Retirement during that
+interval discards the prepared range, even when the disk read succeeded.
+The reply contains only the JSON error `revoked`. A pending disk read may
+still need to finish. Expiry uses the same checks and returns `expired`.
+
+Admission cannot recall a frame already handed to a writer. Serialize the
+host's queue insertion and retirement steps. Check `retired()` under that
+same queue lock before accepting a frame. On retirement, mark the grant
+retired and drop queued output under the lock, then close the transport.
+An earlier admission must never append to the drained queue. The client
+drops incomplete frames and delayed replies from the
+retired channel. Test the in-process boundary with the Rust test
+`host_retires_in_flight_range_without_stalling_other_grants`. This test
+holds a real range inside dispatch and exercises a second grant before
+releasing the first. It does not cover an encrypted connection or a phone.
 
 ## Operations
 
@@ -77,6 +104,11 @@ header, big-endian 32-bit length, payload and JSON trailer. An error is a
 plain JSON line. Verify size, track, digest and offset before consuming the
 range. A valid last block can be shorter than requested. Drop a truncated or
 cancelled stream and start a new channel. Verify the full file before saving.
+The SHA-256 identifies the entire copy. A partial read alone cannot establish
+that digest. A remote adapter must authenticate the channel and bind each
+reply to the same server, library, grant, content version and outstanding
+request. Validate the matching trailer and exact expected length, including
+any short final block, before consuming the range.
 
 ## Error handling
 
