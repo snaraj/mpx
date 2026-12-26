@@ -230,7 +230,17 @@ class PlanTests(unittest.TestCase):
             status = self.root / "status"
             status.write_bytes(flux.encode(source))
             flux.check_source(self.output, files, status, revision)
+        # The operator keeps the controller private. A copied plan, a
+        # second release or an unrelated root file is never a source artifact.
+        with self.assertRaisesRegex(ValueError, "Unexpected bundle contents"):
+            check()
+        (self.output / "controller.json").unlink()
         check()
+        for path in (self.output / "extra", self.output / "mpx" / ("0" * 64)):
+            path.mkdir()
+            with self.assertRaisesRegex(ValueError, "Unexpected bundle contents"):
+                check()
+            path.rmdir()
         for revision in (self.pin["source"], self.approval["pinCommit"]):
             with (self.subTest(revision=revision), patch.dict(source["spec"]["ref"], commit=revision),
                   patch.dict(source["status"]["artifact"], revision="sha1:" + revision),
@@ -321,7 +331,7 @@ class PlanTests(unittest.TestCase):
         self.seal()
         files = self.plan()
         commit = "f" * 40
-        flux.write_plan(self.output, files)
+        flux.write_plan(self.output, {p: data for p, data in files.items() if p.parts[0] == "mpx"})
         source = dict(apiVersion="source.toolkit.fluxcd.io/v1", kind="GitRepository",
                       metadata=dict(name="offline", namespace="control", generation=9),
                       spec=dict(ref=dict(commit=commit), suspend=False), status=dict(observedGeneration=9,
@@ -357,7 +367,8 @@ class PlanTests(unittest.TestCase):
             run(rollout=live)
         with patch.dict(live, healthExit=1), self.assertRaises(ValueError):
             run(rollout=live)
-        self.assertTrue(json.loads((self.output / "controller.json").read_bytes())["spec"]["suspend"])
+        self.assertTrue(json.loads(files[Path("controller.json")])["spec"]["suspend"])
+        self.assertFalse((self.output / "controller.json").exists())
         with self.assertRaisesRegex(ValueError, "Unapproved rollback"):
             run("0" * 64)
         # Re-approve the modified record in run(). A valid record digest
