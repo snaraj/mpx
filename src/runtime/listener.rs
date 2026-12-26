@@ -141,14 +141,8 @@ impl<'a> Listener<'a> {
         )
     }
 
-    fn capabilities(&self) -> Frame {
-        let mut scopes = vec![
-            "catalog.read",
-            "art.read",
-            "audio.read",
-            "session.observe",
-            "playlist.read",
-        ];
+    fn capabilities(&self, observer: &[&str]) -> Frame {
+        let mut scopes = observer.to_vec();
         if self.controller.is_some() {
             scopes.push("session.control");
         }
@@ -181,12 +175,32 @@ impl<'a> Listener<'a> {
         line: &[u8],
         dispatch: impl FnOnce(&Engine, &Value) -> Result<Frame>,
     ) -> Result<Frame> {
+        self.authorized(line, dispatch, |_| {
+            Ok(&[
+                "catalog.read",
+                "art.read",
+                "audio.read",
+                "session.observe",
+                "playlist.read",
+            ])
+        })
+    }
+
+    // Check the host policy on the same parsed object used for dispatch,
+    // before even negotiation, self-revocation or the search fast path.
+    fn authorized(
+        &mut self,
+        line: &[u8],
+        dispatch: impl FnOnce(&Engine, &Value) -> Result<Frame>,
+        admit: impl FnOnce(&Value) -> Result<&'static [&'static str]>,
+    ) -> Result<Frame> {
         self.live()?;
         if line.len() > super::MAX_LINE || !line.ends_with(b"\n") {
             return Err(BAD);
         }
-        let Value::Object(mut fields) = json::parse(std::str::from_utf8(line).map_err(|_| BAD)?)?
-        else {
+        let request = json::parse(std::str::from_utf8(line).map_err(|_| BAD)?)?;
+        let scopes = admit(&request)?;
+        let Value::Object(mut fields) = request else {
             return Err(BAD);
         };
         if fields.remove("protocol").and_then(|p| p.as_u64()) != Some(VERSION) {
@@ -201,7 +215,7 @@ impl<'a> Listener<'a> {
             }
             self.negotiated = true;
             self.observed = false;
-            let response = self.capabilities();
+            let response = self.capabilities(scopes);
             self.live()?;
             return Ok(response);
         }
@@ -335,18 +349,25 @@ pub(super) mod delivery {
         }
     }
 
+    impl Listener<'_> {
+        pub(super) fn write_checked(
+            &mut self,
+            frame: &Frame,
+            out: &mut impl io::Write,
+        ) -> io::Result<()> {
+            let mut sink = Checked { channel: self, out };
+            let result = frame.write(&mut sink);
+            // Retirement may have raced even the final flush.
+            sink.check()?;
+            result
+        }
+    }
+
     impl PendingBinary<'_, '_> {
         /// On any error close the channel, even if a prefix reached the sink.
         /// The host must provide bounded, interruptible write and flush calls.
         pub fn write(mut self, out: &mut impl io::Write) -> io::Result<()> {
-            let mut sink = Checked {
-                channel: self.channel,
-                out,
-            };
-            let result = self.frame.write(&mut sink);
-            // Retirement may have raced even the final flush.
-            sink.check()?;
-            result?;
+            self.channel.write_checked(&self.frame, out)?;
             self.delivered = true;
             Ok(())
         }
@@ -386,6 +407,233 @@ pub(super) mod delivery {
         fn flush(&mut self) -> io::Result<()> {
             self.check()?;
             self.out.flush()
+        }
+    }
+}
+
+// No embedding host yet. Only the offline test host can select a profile.
+// Keep the underlying listener private: there is no route back to stdio,
+// unchecked replies, a controller or a different profile.
+#[cfg(test)]
+mod offline {
+    use super::*;
+    use crate::codec::sha256;
+
+    const SIZE: usize = 705_644;
+    const DIGEST: &str = "0a90d04342bfc159bae46c1dfd351be1d646c6378b5d60b7aee3c722b48c38db";
+
+    pub(super) enum Profile<'a> {
+        Probe,
+        Read {
+            // Pinned by the host before opening, never learned from a reply.
+            detail: &'a Value,
+            reference: &'a [u8],
+        },
+    }
+
+    // The order and expected replies are fixed before accepting any input.
+    struct Step<'a> {
+        request: Value,
+        expected: Expected<'a>,
+    }
+
+    pub(super) enum Expected<'a> {
+        Capabilities,
+        State(u64),
+        Detail(&'a Value),
+        Audio { trailer: String, bytes: &'a [u8] },
+    }
+
+    fn hex(s: &str, len: usize) -> bool {
+        s.len() == len
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    }
+
+    fn empty_state(line: &str, slot: u64) -> Result<bool> {
+        let reply = json::parse(line)?;
+        let state = reply.get("result").ok_or(BAD)?;
+        let rev = crate::catalog::string(state, "session_rev")?;
+        if !rev.strip_suffix(".0").is_some_and(|id| hex(id, 32)) {
+            return Err(DENIED);
+        }
+        Ok(line
+            == success(object([
+                ("session", slot.into()),
+                ("session_rev", rev.into()),
+                ("rev", 0u64.into()),
+                ("occurrence", 0u64.into()),
+                ("owner", Value::Null),
+                ("playing", false.into()),
+                ("queue", Value::Array(vec![])),
+                ("track", Value::Null),
+            ]))
+            .line)
+    }
+
+    impl Expected<'_> {
+        // Frame::write adds the LF and derives the MPX1 length from bytes.
+        pub(super) fn check(&self, frame: &Frame) -> Result<()> {
+            let valid = match self {
+                Self::Capabilities => frame.bytes.is_empty() && frame.line.len() < 65_536,
+                Self::State(slot) => {
+                    frame.bytes.is_empty()
+                        && frame.line.len() < 65_536
+                        && empty_state(&frame.line, *slot)?
+                }
+                Self::Detail(detail) => {
+                    frame.bytes.is_empty()
+                        && frame.line.len() < 1 << 20
+                        && frame.line == success((*detail).clone()).line
+                }
+                Self::Audio { trailer, bytes } => {
+                    frame.line.len() < 512
+                        && (1..=1 << 20).contains(&frame.bytes.len())
+                        && frame.line == *trailer
+                        && frame.bytes == *bytes
+                        && (bytes.len() != SIZE || sha256(&frame.bytes) == DIGEST)
+                }
+            };
+            if !valid || frame.line.contains('\n') {
+                return Err("changed");
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) struct Observer<'a> {
+        grant: Listener<'a>,
+        scopes: &'static [&'static str],
+        remaining: std::collections::VecDeque<Step<'a>>,
+    }
+
+    impl<'a> Observer<'a> {
+        pub(super) fn open(
+            engine: &'a Engine,
+            library: &'a str,
+            slot: u64,
+            seconds: u64,
+            profile: Profile<'a>,
+        ) -> Result<Self> {
+            let grant = Listener::new(engine, library, slot, seconds, false)?;
+            if library != "demo" || slot != 2 || seconds > 300 || engine.count() != 1 {
+                return Err(BAD);
+            }
+            let mut steps = vec![
+                Step {
+                    request: object([("op", "capabilities".into()), ("protocol", VERSION.into())]),
+                    expected: Expected::Capabilities,
+                },
+                Step {
+                    request: object([
+                        ("op", "state".into()),
+                        ("protocol", VERSION.into()),
+                        ("session", slot.into()),
+                    ]),
+                    expected: Expected::State(slot),
+                },
+            ];
+            let scopes: &'static [&str] = match profile {
+                Profile::Probe => &["session.observe"],
+                Profile::Read { detail, reference } => {
+                    let track = crate::catalog::string(detail, "id")?;
+                    if !hex(track, 32)
+                        || !hex(crate::catalog::string(detail, "release")?, 32)
+                        || !hex(crate::catalog::string(detail, "version")?, 64)
+                        || detail.get("size") != Some(&SIZE.into())
+                        || detail.get("mime") != Some(&"audio/wav".into())
+                        || detail.get("sha256") != Some(&DIGEST.into())
+                        || reference.len() != SIZE
+                        || sha256(reference) != DIGEST
+                    {
+                        return Err(BAD);
+                    }
+                    steps.push(Step {
+                        request: object([
+                            ("op", "detail".into()),
+                            ("protocol", VERSION.into()),
+                            ("track", track.into()),
+                            ("prepare", true.into()),
+                        ]),
+                        expected: Expected::Detail(detail),
+                    });
+                    for (offset, count) in [(123, 237), (SIZE - 37, 64), (0, SIZE)] {
+                        let trailer = success(object([
+                            ("track", track.into()),
+                            ("offset", offset.into()),
+                            ("mime", "audio/wav".into()),
+                            ("size", SIZE.into()),
+                            ("sha256", DIGEST.into()),
+                        ]));
+                        steps.push(Step {
+                            request: object([
+                                ("op", transport::READ.into()),
+                                ("protocol", VERSION.into()),
+                                ("track", track.into()),
+                                ("sha256", DIGEST.into()),
+                                ("offset", offset.into()),
+                                ("count", count.into()),
+                            ]),
+                            expected: Expected::Audio {
+                                trailer: trailer.line,
+                                bytes: &reference[offset..(offset + count).min(SIZE)],
+                            },
+                        });
+                    }
+                    &["catalog.read", "audio.read", "session.observe"]
+                }
+            };
+            Ok(Self {
+                grant,
+                scopes,
+                remaining: steps.into(),
+            })
+        }
+
+        pub(super) fn revoker(&self) -> Revoker {
+            self.grant.revoker()
+        }
+
+        // A successful final flush seals input, without closing the host's
+        // output path. Cancellation and expiry still override completion.
+        pub(super) fn sealed(&mut self) -> Result<bool> {
+            self.grant.live()?;
+            Ok(self.remaining.is_empty())
+        }
+
+        pub(super) fn exchange(&mut self, line: &[u8], out: &mut impl io::Write) -> io::Result<()> {
+            let denied = |e| io::Error::new(io::ErrorKind::PermissionDenied, e);
+            if self.sealed().map_err(denied)? {
+                return Err(denied(DENIED));
+            }
+            let result = self
+                .prepare(line)
+                .map_err(denied)
+                .and_then(|frame| self.grant.write_checked(&frame, out));
+            if result.is_ok() {
+                self.remaining.pop_front();
+            } else if self.grant.live().is_ok() {
+                self.grant.revoker.revoke();
+            }
+            result
+        }
+
+        fn prepare(&mut self, line: &[u8]) -> Result<Frame> {
+            let step = self.remaining.front().ok_or(DENIED)?;
+            let frame = self.grant.authorized(line, transport::dispatch, |input| {
+                if input != &step.request || line[..line.len() - 1].contains(&b'\n') {
+                    return Err(DENIED);
+                }
+                Ok(self.scopes)
+            })?;
+            step.expected.check(&frame)?;
+            Ok(frame)
+        }
+    }
+
+    impl Drop for Observer<'_> {
+        fn drop(&mut self) {
+            self.grant.revoker.revoke();
         }
     }
 }

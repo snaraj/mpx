@@ -119,6 +119,64 @@ The Rust tests `host_retires_in_flight_range_without_stalling_other_grants`
 and `host_delivery` exercise dispatch and delivery using local synthetic
 data. They do not exercise an encrypted connection or a phone.
 
+## Synthetic observer profiles (offline tests only)
+
+The Rust test host selects one fixed sequence before the first request.
+The adapter exists only under `#[cfg(test)]`. No command, configuration,
+device or network path selects it. The ordinary protocol 1 observer keeps
+its five scopes. Checking each parsed object before dispatch keeps even a
+different client from using a wider operation on a scoped grant.
+
+Both profiles bind library `demo`, session 2 and a null controller. Every
+request includes integer `protocol: 1`. The first two operations are
+`capabilities` and `state` for that slot. State must be empty with a fresh
+generation at revision zero. The host grants 1 to 300 seconds once. A
+request cannot create, extend, upgrade or transfer a grant.
+
+| Profile | Exact scopes in order | Successful sequence |
+| --- | --- | --- |
+| Probe | `session.observe` | Seal input after state |
+| Read | `catalog.read`, `audio.read`, `session.observe` | After state, prepare one detail and serve three ranges, then seal input |
+
+The read host pins one synthetic copy, its expected detail and an independently
+generated reference before opening. The WAV has a 44-byte header and four
+seconds of silent stereo PCM16 at 44,100 Hz. Its 705,644 bytes have SHA-256
+`0a90d04342bfc159bae46c1dfd351be1d646c6378b5d60b7aee3c722b48c38db`.
+Only `detail` with that track and `prepare: true` is allowed. Each subsequent
+`read_binary` must name that track and digest. The adapter checks every byte
+and the complete trailer before writing, including MIME `audio/wav`, size
+and offset. It also hashes the complete recording before delivery.
+
+| Offset | Requested count | MPX1 payload bytes | Trailer bytes including LF |
+| ---: | ---: | ---: | ---: |
+| 123 | 237 | 237 | 188 |
+| 705607 | 64 | 37 | 191 |
+| 0 | 705644 | 705644 | 186 |
+
+Allow one outstanding LF-terminated request. Requests and probe replies
+are limited to 65,536 bytes, detail to 1 MiB and trailers to 512 bytes,
+each including LF. The 8-byte MPX1 header precedes at most 1 MiB of
+payload. The two capability replies measure 127 and 155 bytes respectively.
+Empty state measures 162. The tests pin both complete transcripts after
+mapping the generated track, session generation, release and version.
+
+The adapter shares the listener parser, expiry checks, engine and checked
+writer. Extra fields, skipped or repeated steps, mismatches, cancellation,
+zero-progress writes and delivery errors terminate that grant. No error
+line follows a failed exchange. A successful final checked flush seals
+input. Further requests produce no output. The host retains the grant
+through final delivery and controls close. Revocation and expiry still
+override completion. The host must discard stale buffers, interrupt blocked
+I/O and tear down that channel independently.
+
+Only grant lifetime is sampled here. A future host must enforce the absolute
+cutoff, idle and blocked-call deadlines, handshake (10 s), each probe and
+short read (10 s), preparation (125 s), full read (30 s), render (5 s)
+and teardown (20 s). These tests establish no transport security, live
+revocation or deployment readiness. Remove the test adapter and its cases
+if compatibility fails. Revisit hosting only after independent client and
+server qualification.
+
 ## Operations
 
 All requests carry integer protocol 1. Start with capabilities. The next
