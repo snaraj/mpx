@@ -34,6 +34,51 @@ The same snapshot undergoes native compilation, Rust unit tests and synthetic 10
 or CommonJS mode, ShellCheck on the launcher, and verbose unittest discovery.
 A missing required tool, missing input or failed stage returns nonzero.
 
+### Native build concurrency
+
+After the manifest, scan and compiler input audit, `make check` can compile the
+Rust test harness and player together. macOS also builds a separate test harness
+with the temporary import launcher binding. Only that build receives
+`MPX_NATIVE_IMPORT`. Each compiler has a separate home, scratch directory and
+output. They read the same staged source and can finish in any order. A failed
+compiler or missing output stops the gate after workers join. All builds must
+succeed before the first test runs. The harness keeps Rust test invocations,
+audio and scale runs, import checks and player integration in their existing
+sequence. No test deadline changes.
+
+`MPX_CHECK_JOBS` accepts `auto` (default), `1`, `2` or `3`. Use `MPX_CHECK_JOBS=1 make check`
+for serial builds. The other numbers cap concurrency. The gate reports the
+requested setting, logical CPU count, memory estimate and actual worker count.
+It budgets two logical CPUs and 2 GiB per compiler after reserving 1 GiB, with
+at least one worker and at most one per target. These estimates limit concurrent
+compiler processes. Rust can use internal threads and memory usage can change
+during a build.
+
+macOS requires normal memory pressure. `vm_stat` reports free and speculative
+pages separately, so the gate adds those two counts before converting to MiB.
+Both fields must be valid, including when either count is zero. Inactive pages
+are excluded. Linux uses CPU affinity and `MemAvailable`, bounded by visible
+cgroup v2 CPU quotas and remaining memory limits. Unknown capacity, unavailable
+probes, malformed limits or elevated macOS pressure select one worker. The
+integration build always runs singly.
+
+Run the focused tests with `python3 -B -m unittest -v tests.test_check`.
+For paired native compile measurements, alternate these commands on an idle
+machine with the same revision and toolchain.
+
+```sh
+MPX_CHECK_JOBS=auto python3 -IB tools/check.py --time-native serial-first
+MPX_CHECK_JOBS=auto python3 -IB tools/check.py --time-native serial-last
+```
+
+Each invocation audits one snapshot, resolves the compiler once and builds
+every native target twice, once serially and once with the selected limit.
+Both batches discard their outputs. Record both worker counts and compare
+`Native batch` wall times within each pair. These include scratch setup and
+cleanup and exclude the audit, compiler selection and capacity probes. A pair
+with one worker in both arms only measures serial variation. Timing mode runs
+no tests and cannot establish a passing gate.
+
 ## Separate player integration
 
 ```sh
