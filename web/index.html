@@ -41,15 +41,24 @@
 <symbol id="i-repeat" viewBox="0 0 24 24"><path d="M3 12V9a4 4 0 0 1 4-4h13l-3-3m3 3-3 3M21 12v3a4 4 0 0 1-4 4H4l3 3m-3-3 3-3"/></symbol>
 <!-- /library-only -->
 </svg>
+<!-- library-only -->
+<span hidden id="connectionLabel">Connection status</span>
+<span hidden id="transportLabel">current track</span>
+<button class="skip" id="skipResults" aria-controls="collection">Skip to results</button>
+<button class="skip" id="skipActions" aria-controls="featured">Skip to album actions</button>
+<!-- /library-only -->
 <header><div class="wrap top">
 <div class="brand"><svg viewBox="0 0 36 30"><path d="M2 11v8m6-14v20M14 2v26m6-20v14m6-17v20m6-15v10"/></svg>MPX</div>
-<nav><button id="library" aria-pressed="true" title="Refresh collection">Collection</button><button id="playlists">Playlists</button><button id="saved" aria-pressed="false">Offline</button><button id="settings" aria-haspopup="dialog" aria-controls="soundSheet">Settings</button></nav>
+<nav><button id="library" aria-pressed="true" title="Refresh collection">Collection</button><button id="playlists">Playlists</button><button id="saved" aria-label="Offline collection" aria-pressed="false">Offline</button><button id="settings" aria-haspopup="dialog" aria-controls="soundSheet">Settings</button></nav>
 <!-- library-only -->
 <button hidden id="source" title="Add music" aria-label="Add music"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></button>
 <button id="shortcuts" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
 <!-- /library-only -->
 <label class="search"><svg><use href="#i-search"/></svg><input type="search" id="query" placeholder="Search your music" aria-label="Search your music" maxlength="256"></label>
-<button id="connection" title="Reconnect to library"><span></span><b>Connecting</b></button>
+<!-- library-only -->
+<button class="skip" id="skipMatches" aria-controls="collection">Skip to search results</button>
+<!-- /library-only -->
+<button id="connection" title="Reconnect to library" aria-labelledby="connectionLabel connectionState"><span></span><b id="connectionState">Connecting</b></button>
 </div></header>
 <main class="wrap">
 <section id="featured" hidden>
@@ -73,8 +82,8 @@
 </section>
 <div class="section" role="group" aria-label="Collection controls">
 <div class="layouts">
-<button id="grid" aria-label="Sleeve view" aria-pressed="true" title="Albums"><svg><use href="#i-grid"/></svg><!-- library-only --><span>Albums</span><!-- /library-only --></button>
-<button id="list" aria-label="Track list" aria-pressed="false" title="Songs"><svg><use href="#i-list"/></svg><!-- library-only --><span>Songs</span><!-- /library-only --></button>
+<button id="grid" aria-label="Albums" aria-pressed="true" title="Albums"><svg><use href="#i-grid"/></svg><!-- library-only --><span>Albums</span><!-- /library-only --></button>
+<button id="list" aria-label="Songs" aria-pressed="false" title="Songs"><svg><use href="#i-list"/></svg><!-- library-only --><span>Songs</span><!-- /library-only --></button>
 <!-- library-only -->
 <button id="artists" aria-label="Artists" title="Browse artists"><svg><use href="#i-artist"/></svg><span>Artists</span></button>
 <button id="organize" aria-label="Organize" title="Filter your library and edit MPX tags"><svg><use href="#i-controls"/></svg><span>Organize</span></button>
@@ -91,7 +100,7 @@
 <!-- /library-only -->
 </div>
 <div id="collection"></div>
-<p id="empty" role="status">Opening your library…</p>
+<p id="empty" role="status" tabindex="-1">Opening your library…</p>
 <button hidden id="more">Show more</button>
 </main>
 <footer><div class="wrap bar">

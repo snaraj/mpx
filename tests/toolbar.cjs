@@ -2,6 +2,80 @@
 const assert=require('node:assert/strict');
 const {chromium,webkit}=require('playwright');
 const {Bridge,attach,origin,childEnv}=require('../tools/client.cjs');
+// Exercise the actual tab sequence. Locator.press would focus a target for us.
+async function keyboard(p){
+  const press=key=>p.keyboard.press(key);
+  const focused=async selector=>assert.ok(await p.evaluate(selector=>{
+    const node=document.activeElement,style=getComputedStyle(node),r=node.getBoundingClientRect();
+    return node.matches(selector+':focus-visible')&&style.outlineStyle!=='none'&&
+      parseFloat(style.outlineWidth)>0&&r.top>=0&&r.bottom<=innerHeight&&
+      node.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+  },selector),'Expected visible keyboard focus on '+selector);
+  const named=async (id,name)=>assert.equal(await p.getByRole('button',{name,exact:true}).getAttribute('id'),id);
+  await named('grid','Albums');
+  await named('list','Songs');
+  await named('saved','Offline collection');
+  await named('connection','Connection status Connected');
+  await named('toggle','Play current track');
+  await press('Tab');await focused('#skipResults');
+  await press('Tab');await focused('#skipActions');
+  await press('Shift+Tab');await focused('#skipResults');
+  await press('Enter');await focused('#collection .tile:first-child');
+  const album=await p.locator('.tile strong').first().textContent();
+  await press('Enter');await focused('#play');
+  await named('play','Play '+album);
+  await press('Tab');await focused('#download');
+  await press('Enter');await p.waitForSelector('#saveSong:enabled');
+  await press('Escape');await p.waitForSelector('#panel',{state:'hidden'});
+  await focused('#download');
+  await press('Shift+Tab');await focused('#play');
+
+  await press('/');
+  const missing='qzxqzx';
+  await p.keyboard.type(missing);
+  assert.equal(await p.inputValue('#query'),missing);
+  assert.ok(!await p.isVisible('#panel'));
+  await press('Tab');await focused('#skipMatches');
+  await press('Enter');await focused('#empty');
+  await press('Shift+Tab');await focused('#direction');
+  await backTo(p,'#list');await press('Enter');
+  await press('/');
+  for(let i=0;i<missing.length;i++)await press('Backspace');
+  await p.keyboard.type('light between');
+  await press('Tab');await press('Enter');
+  await focused('#collection .track:first-child button:first-child');
+  await backTo(p,'#grid');await press('Enter');
+  await press('/');await press('Tab');await press('Enter');
+  await focused('#collection .tile:first-child');
+  await press('Enter');await focused('#play');
+  await backTo(p,'#skipActions');
+  await press('Enter');await focused('#play');
+}
+async function backTo(p,selector){
+  for(let i=0;i<12;i++){
+    await p.keyboard.press('Shift+Tab');
+    if(await p.locator(selector+':focus-visible').count())return;
+  }
+  assert.fail('Could not tab back to '+selector);
+}
+async function offlineKeys(p){
+  // Start on the saved shelf, without a locator click or a synthetic focus().
+  await p.keyboard.press('/');
+  await backTo(p,'#skipResults');
+  await p.keyboard.press('Enter');
+  await p.waitForSelector('#collection .tile:first-child:focus-visible');
+  await p.keyboard.press('Enter');
+  await p.waitForSelector('#play:focus-visible');
+  await p.keyboard.press('Enter');
+  await p.waitForSelector('#play[title="Pause"]');
+  await p.getByRole('button',{name:'Pause current track',exact:true}).waitFor();
+  await p.keyboard.press('q');
+  await p.getByRole('dialog',{name:'Up next'}).waitFor();
+  const before=await p.inputValue('#seek');
+  await p.waitForFunction(value=>document.querySelector('#seek').valueAsNumber>value,Number(before));
+  await p.keyboard.press('Escape');
+  await p.waitForSelector('#play:focus-visible');
+}
 async function run(engine){
   const browser=await engine.launch({env:childEnv(),headless:true,
     ...(engine===chromium?{chromiumSandbox:true,args:['--mute-audio','--disable-background-networking']}:{} )});
@@ -17,6 +91,8 @@ async function run(engine){
     p.on('pageerror',e=>errors.push(e.name));
     await p.goto(origin);
     await p.waitForSelector('.tile',{timeout:12000});
+    await keyboard(p);
+    await p.fill('#query','');
     for(const width of [1440,1180,1024,881,768,661,640,430,390,360,320]){
       await p.setViewportSize({width,height:920});
       const result=await p.evaluate(()=>{
@@ -121,7 +197,7 @@ async function run(engine){
       await p.waitForSelector('#download:enabled[aria-label^="Song saved"]');
       await p.click('#saved');
       await p.waitForSelector('#removeOffline');
-      await p.click('#play');
+      await offlineKeys(p);
       await p.waitForSelector('#toggle[aria-label="Pause"]');
       const old=await room();
       await p.click('#library');

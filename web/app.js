@@ -25,7 +25,10 @@ function sessionReply(result,slot){
     result.session_rev.split('.')[1]===String(result.rev);
 }
 const el=(tag,content,cls)=>{const node=document.createElement(tag);if(content!=null)node.textContent=content;if(cls)node.className=cls;return node;};
-const button=(label,fn)=>{const b=el('button',label,'action');b.onclick=fn;return b;};
+// WebKit can skip implicit button stops. Explicit zero keeps DOM order
+// without handling Tab or changing the system keyboard preference.
+for(const control of document.querySelectorAll(':is(button,select):not([tabindex])'))control.tabIndex=0;
+const button=(label,fn)=>{const b=el('button',label,'action');b.tabIndex=0;b.onclick=fn;return b;};
 const time=value=>Number.isFinite(value)?Math.floor(value/60)+':'+String(Math.floor(value%60)).padStart(2,'0'):'–:––';
 const attr=(node,name,value)=>node.setAttribute('aria-'+name,String(value));
 const icon=(node,name)=>node.querySelector('use').setAttribute('href','#i-'+name);
@@ -454,6 +457,10 @@ function copyStatus(t){
   if(!versions?.length)return '';
   return versions.some(s=>t.sha256===''?sameVersion(t,s):s.sha256===t.sha256)?'saved':'outdated';
 }
+// Keep the transport's Play/Pause state for Settings. Include context in
+// the accessible names when the listener browses away from the current song.
+attr($('toggle'),'labelledby','toggle transportLabel');
+attr($('play'),'labelledby','play album');
 function updateControls(){
   platform.sync();
   transfers.update();
@@ -486,6 +493,25 @@ function updateControls(){
 // when the user visits every page or a single release contains thousands of rows.
 const smallCatalog=2048, windowSize=240;
 let releasePending=false;
+// A late search reply can rebuild the row reached by Tab. Restore only the
+// same control, and only if it still had keyboard focus at replacement time.
+function rowFocus(box){
+  const active=document.activeElement;
+  if(!box.contains(active)||!active.matches(':focus-visible'))return;
+  const row=active.closest('.track,.tile');
+  if(!row)return;
+  const field=row===active?'release':'track',key=row.dataset[field];
+  if(!key)return;
+  const index=[...row.children].indexOf(active);
+  // A saved playlist can repeat a track. Keep its occurrence as well as its ID.
+  const slot=box.id==='tracks'?[...box.children].indexOf(row):-1;
+  return ()=>{
+    if(document.activeElement!==document.body)return;
+    const next=slot<0?[...box.children].find(item=>item.dataset[field]===key):box.children[slot];
+    if(next?.dataset[field]!==key)return;
+    (field==='release'?next:next.children[index])?.focus({preventScroll:true});
+  };
+}
 function showTracks(tracks,start=0){
   const box=$('tracks'),batch=document.createDocumentFragment();
   const end=tracks.length<=smallCatalog?tracks.length:Math.min(start+windowSize,tracks.length);
@@ -497,7 +523,9 @@ function showTracks(tracks,start=0){
   if(start)batch.append(button('Previous tracks',()=>move(start-windowSize)));
   for(let i=start;i<end;i++)batch.append(trackRow(tracks[i],false,shownCopy&&{...shownCopy,index:i}));
   if(end<tracks.length)batch.append(button('Next tracks',()=>move(end)));
+  const restore=rowFocus(box);
   box.replaceChildren(batch);
+  restore?.();
 }
 function select(t,copy=null) {
   releasePending=false;
@@ -535,6 +563,7 @@ function albumTile(t,placeholder=false,tile=null){
   tile??=el('button',null,'tile');
   tile.dataset.release=t.release;
   tile.disabled=placeholder;
+  tile.tabIndex=placeholder?-1:0;
   attr(tile,'current',t.release===selected?.release);
   tile.title=[t.album,t.album_artist,t.edition,t.year].filter(Boolean).join(' · ');
   if(fresh){
@@ -546,9 +575,21 @@ function albumTile(t,placeholder=false,tile=null){
   tile.children[2].textContent=[t.album_artist,t.year,t.edition].filter(Boolean).join(' · ');
   // An in-flight preview has no handler and can never become a playback
   // target. Bind only the actual live row on arrival.
-  if(!placeholder)tile.onclick=()=>{select(t);window.scrollTo({top:0,behavior:matchMedia('(prefers-reduced-motion:reduce)').matches?'instant':'smooth'});};
+  if(!placeholder)tile.onclick=event=>{
+    select(t);
+    if(event.detail===0)jumpTo($('play'));
+    else window.scrollTo({top:0,behavior:matchMedia('(prefers-reduced-motion:reduce)').matches?'instant':'smooth'});
+  };
   return tile;
 }
+function jumpTo(target){
+  // During loading there may be only disabled sleeve previews.
+  target??=$('empty').hidden?$('query'):$('empty');
+  target.focus({preventScroll:true});
+  target.scrollIntoView({block:'center'});
+}
+$('skipResults').onclick=$('skipMatches').onclick=()=>jumpTo($('collection').querySelector('button:enabled'));
+$('skipActions').onclick=()=>jumpTo($('featured').hidden?null:$('play'));
 function plainGrid(){
   return view==='library'&&layout==='grid'&&!offset&&!results.filtered&&!results.ordered;
 }
@@ -708,7 +749,9 @@ function render(keep=false,added=null){
     }
   }
   if(reusable&&!filtered&&!restoredOrder)sortedView={items,sort,reverse,layout,results};
+  const restore=added?null:rowFocus($('collection'));
   paint(!added);
+  restore?.();
   const target=(keep&&(added?selected:rows.find(t=>t.id===selected?.id)))||results.songs[0];
   if(!added||target!==selected||(!fetching&&releasePending))select(target);
 }

@@ -29,14 +29,21 @@ Repeat the index command after changing the folder. For slow network storage, ap
 printf '%s\n' '{"op":"search","limit":1}' | .local/mpx-native serve "$PWD/.local/collection"
 ```
 
-This returns real catalog data. Keep output private. See [Mac application setup](docs/macos.md) for the signed desktop bundle and [cluster installation](docs/cluster.md) for persistent hosting. A browser-only [portable player](docs/portable.md) remains available for other computers.
+On macOS, `open` launches the indexed player. The `serve` command reads one JSON request per line on standard input and writes replies to standard output. It opens no player window or web page. Keep catalog output private. See [Mac application setup](docs/macos.md) for the signed desktop bundle and [cluster installation](docs/cluster.md) for persistent hosting. A browser-only [portable player](docs/portable.md) remains available for other computers.
+
+## First listen in the indexed player
+
+1. Wait for the album heading. From the start of the page, press **Tab** to reveal **Skip to results**, then **Enter** to focus the first sleeve. Use **Tab** or **Shift+Tab** to move between sleeves. Press **Enter** on a sleeve to focus **Play** for that album, then **Enter** again to listen. If the heading already shows the album you want, press **Tab** twice from the start for **Skip to album actions**, then **Enter** to focus Play. The bottom bar controls the current track while you browse.
+2. To queue a song, tab to **+** beside its numbered title (named **Queue** followed by the title) and press **Enter**. Wait for **Added to queue**. Press **Q** outside a text field to open **Up next**, then **Escape** to return to the song’s queue button.
+3. To save music, use **Shift+Tab** to go back to **Save offline** (the down arrow), one Tab after the album’s Play or Pause button. Press **Enter**, choose **Save selected song** or **Save album** and press **Enter**. Wait for **Saved and verified on this device** or the counts of tracks offline and newly saved.
+4. With the source disconnected, use the same player and profile. If the saved collection doesn’t open automatically, tab to **Offline** in the top navigation (**Offline collection**) and press **Enter**. The connection status can also read **Offline**. In **Albums**, use **Skip to results** to reach a saved sleeve. Press **Enter** on it, then tab to a numbered title and press **Enter** to play the copy.
 
 ## Listen and organize
 
 - Choose **Albums**, **Songs** or **Artists**. Use the information button to open the recording, artist and release notes. Credits and related records come from this collection. Curated writing appears when configured.
 - Open **Organize** to narrow the library across several fields at once. Find missing tags, filter by resolution, save a live view or make a reviewed batch edit. [How organizing works](docs/organizing.md) explains which data changes.
-- Press **L** for embedded, sidecar or imported lyrics. Use **+** or **Play next** to queue a track. Press **Q** to change the order and **?** for keyboard shortcuts.
-- **Save offline** verifies the recording and cover before publishing a device copy. Keep that copy's title edits independent from the server.
+- Press **L** for embedded, sidecar or imported lyrics. Use **Play next** in a song’s **More options** menu to put it first in the queue. Press **?** for keyboard shortcuts.
+- **Save offline** verifies the recording and cover before publishing a device copy. Title edits to a saved copy stay on this device.
 
 ## Playback and operations
 
