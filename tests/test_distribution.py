@@ -135,13 +135,20 @@ class DistributionTests(unittest.TestCase):
 
     def test_alpha_six_describes_indexed_features_and_portable_scope(self):
         meta, charts = pkg["assets"](pkg["ROOT"], HEAD, "6")
-        meta["platform"] = "arm64"
+        meta.update(platform="arm64", tag="v0.3.0-alpha.6", version="0.3.0")
         text = pkg["release_notes"](meta, charts, "d" * 64, MERGE, BASE)
         for term in ("Review credits", "Lyrics", "Rust FLAC", "portable player is unchanged",
                      "Illustrated guide", "Linux ARM64", "Mac player"):
             self.assertIn(term, text)
         self.assertNotIn("Review credits", pkg["release_notes"](
             dict(meta, tag="v0.3.0-nightly.6"), charts, "d" * 64, MERGE))
+
+    def test_listener_preview_describes_its_local_boundary(self):
+        meta, charts = pkg["assets"](pkg["ROOT"], HEAD, "1")
+        meta.update(platform="arm64", tag="v0.4.0-alpha.1", version="0.4.0")
+        text = pkg["release_notes"](meta, charts, "d" * 64, MERGE, BASE)
+        for term in ("Local listener protocol 1", "read-only", "no remote listener endpoint"):
+            self.assertIn(term, text)
 
     def test_notes_require_both_merge_and_verification(self):
         for args in (["--notes", "notes.md"], ["--merge", MERGE],

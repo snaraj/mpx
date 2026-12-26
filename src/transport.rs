@@ -92,24 +92,33 @@ impl Frame {
     }
 }
 
-pub fn reply(engine: &Engine, line: &[u8]) -> Frame {
-    let run = || -> Result<Frame> {
-        let req = json::parse(std::str::from_utf8(line).map_err(|_| "invalid")?)?;
-        let op = crate::catalog::string(&req, "op")?;
-        if !matches!(op, "state" | "control") {
-            crate::room::session_slot(&req, op)?;
-        }
-        match op {
-            CAPABILITY => Ok(success(VERSION.into()).into()),
-            READ => Frame::audio(&req, engine.audio(&req)?),
-            _ => Ok(success(engine.request(&req)?).into()),
-        }
-    };
-    run().unwrap_or_else(|e| {
+pub(crate) fn respond(result: Result<Frame>) -> Frame {
+    result.unwrap_or_else(|e| {
         object([("ok", false.into()), ("error", e.into())])
             .stringify()
             .into()
     })
+}
+
+pub(crate) fn dispatch(engine: &Engine, req: &Value) -> Result<Frame> {
+    let op = crate::catalog::string(req, "op")?;
+    if !matches!(op, "state" | "control") {
+        crate::room::session_slot(req, op)?;
+    }
+    match op {
+        CAPABILITY => Ok(success(VERSION.into()).into()),
+        READ => Frame::audio(req, engine.audio(req)?),
+        _ => Ok(success(engine.request(req)?).into()),
+    }
+}
+
+pub fn reply(engine: &Engine, line: &[u8]) -> Frame {
+    respond(
+        std::str::from_utf8(line)
+            .map_err(|_| "invalid")
+            .and_then(json::parse)
+            .and_then(|req| dispatch(engine, &req)),
+    )
 }
 
 pub fn length(header: &[u8; 8]) -> io::Result<usize> {

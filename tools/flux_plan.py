@@ -10,7 +10,7 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "deploy/flux/library.yaml.in"
-TEMPLATE_SHA = "e3a68a5271cadc7948184b5dcc719857120d96bbf7349b2f387b74a80baaac1a"
+TEMPLATE_SHA = "963d67affc5d62cbba8b37a5316c857e6d05bc76c480f05decf5f57e91ba420b"
 
 
 def local_module(name, path):
@@ -228,11 +228,18 @@ def check_source(root, files, source_file, commit):
     require(current(source) and status["artifact"]["revision"] == "sha1:" + commit,
             "Source not current and ready")
     directory = Path(controller["spec"]["path"])
-    for part in (root, root / directory.parent, root / directory):
+    # The signed plan supplies the private controller. The public artifact
+    # must contain just the selected workload and index, even on rollback.
+    require(directory.parent == Path("mpx") and re.fullmatch("[0-9a-f]{64}", directory.name),
+            "Unexpected source path")
+    names = {"library.yaml", "kustomization.yaml"}
+    for part, children in ((root, {"mpx"}), (root / "mpx", {directory.name}),
+                           (root / directory, names)):
         require(stat.S_ISDIR(part.lstat().st_mode), "Invalid source directory")
-    require({p.name for p in (root / directory).iterdir()} == {"library.yaml", "kustomization.yaml"},
-            "Unexpected bundle contents")
-    for path, data in files.items():
+        require({p.name for p in part.iterdir()} == children, "Unexpected bundle contents")
+    for name in names:
+        path = directory / name
+        data = files[path]
         require(read(root / path, len(data)) == data, "Source differs from reviewed plan")
 
 

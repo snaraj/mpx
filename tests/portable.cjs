@@ -436,7 +436,11 @@ async function browserChecks(demo){
     assert.equal(await p.innerText('#year'),'2025');
     assert.equal((await p.innerText('#description')).split('2025').length,2);
     assert.equal(await p.locator('#description .kicker').count(),0);
-    const artist=await p.locator('#artist').boundingBox(),year=await p.locator('#year').boundingBox();
+    // Selecting a sleeve smoothly scrolls to the album. Two separate browser
+    // calls can sample different scroll offsets even for perfectly aligned text.
+    const [artist,year]=await p.evaluate(()=>['artist','year'].map(id=>
+      document.getElementById(id).getBoundingClientRect().toJSON()));
+    assert.ok([artist,year].every(box=>box.width>0&&box.height>0));
     assert.ok(year.x>=artist.x+artist.width-1&&year.y>=artist.y-1&&year.y+year.height<=artist.y+artist.height+1);
     assert.match(await p.innerText('#format'),/24 BIT.*96 kHz/i);
     await p.click('#info');

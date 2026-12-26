@@ -1,4 +1,4 @@
-# MPX 0.3.0 listening and recovery checks
+# MPX 0.4.0 listening and recovery checks
 
 Start with an indexed folder or a connected private library. Keep the server and controllers on the same version. Back up the catalog before changing versions. A 0.1 controller cannot manage shared lists or seek another player. Old lists remain private and existing offline copies upgrade on opening the player. Close other windows during the upgrade. A previous client may be unable to open the upgraded device store.
 

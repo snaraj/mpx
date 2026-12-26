@@ -123,13 +123,17 @@ its checksum. The generated tree contains exactly three files.
   storage, Service, access grant or source object is generated.
 
 Review the resulting files and the actual Kustomize build against the signed
-render. Separately approve their inclusion at the root of the authorized
-source with no parent auto-applying `controller.json`. Require a dedicated
+render. Keep `controller.json` private, outside the composition repository.
+Separately approve only the two files under `mpx/<manifest-sha256>/` in the
+authorized source. Require a dedicated
 GitRepository fixed to the full reviewed **bundle repository commit**. The
 planner rejects either the MPX source or pin commit as the bundle revision.
 Keep the controller suspended throughout.
 Independently verify artifact provenance and compare a local materialization
-of that exact artifact, including the suspended controller file.
+of that exact artifact. Require a sparse checkout containing only the selected
+digest directory under `mpx/`. Do not add a local copy of the controller to
+the materialization. The verifier regenerates it from the approved inputs
+and compares the live controller separately when checking rollout evidence.
 
 ```sh
 check=(--check "$ARTIFACT_ROOT" --source-status "$SOURCE_STATUS"

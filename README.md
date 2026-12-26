@@ -1,6 +1,6 @@
-# MPX 0.3.0
+# MPX 0.4.0
 
-[Five-minute start and illustrated guide](docs/guide.html) · [Updates](docs/updates.md) · [Session CLI](docs/continuity.md#agent-cli) · [Project brief](docs/project.md)
+[Five-minute start and illustrated guide](docs/guide.html) · [Updates](docs/updates.md) · [Session CLI](docs/continuity.md#agent-cli) · [Local listener](docs/listener.md) · [Project brief](docs/project.md)
 
 For screenshots and the silent walkthrough, unpack the matching guide ZIP and open index.html. The source template references captures generated at release time.
 
@@ -46,7 +46,7 @@ This returns real catalog data. Keep output private. See [Mac application setup]
 
 ## Listening and recovery
 
-Follow the [0.3.0 walkthrough](docs/alpha.md) for playlist sync, device handoff, gapless playback, portable listening, incremental imports and restore tests.
+Follow the [0.4.0 walkthrough](docs/alpha.md) for playlist sync, device handoff, gapless playback, portable listening, incremental imports and restore tests.
 
 ## Release versions
 
