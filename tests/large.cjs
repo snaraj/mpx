@@ -160,6 +160,7 @@ async function run() {
     await p.waitForSelector('#panel .artist-release');
     assert.equal(await p.locator('#panel .artist-release').count(),10);
     await p.keyboard.press('Escape');
+    await artistIndex(p);
     // Only a hidden match changed. The 40 visible versions are unchanged.
     generation=2;
     await p.click('#organize');
@@ -185,4 +186,66 @@ async function run() {
     await browser.close();
   }
 }
+
+// Exercise the actual dialog, including names outside the initial batch.
+async function artistIndex(p) {
+  const rows=p.locator('.artist-entry'), filter=p.locator('#artist-filter');
+  const all=Array.from({length:1000},(_,i)=>'Artist '+(i+1));
+  const names=()=>rows.evaluateAll(nodes=>nodes.map(n=>n.dataset.artist));
+  const focus=()=>p.evaluate(()=>document.activeElement.dataset.artist||document.activeElement.id);
+  await p.click('#artists');
+  await filter.waitFor({timeout:120_000});
+  const initial=await rows.count();
+  assert(initial>0&&initial<=240,'Artist list must start with a bounded set of rows');
+  const batch=await p.locator('.artist-index>div').first().locator('.artist-entry').count();
+  assert.deepEqual(await names(),[...all.slice(0,batch),...all.slice(batch-initial)]);
+  await p.getByText('1,000 artists',{exact:true}).waitFor();
+
+  // Tab across the batch boundary without skipping an artist.
+  await rows.nth(batch-2).focus();
+  for(let i=batch-1;i<batch+3;i++){
+    await p.keyboard.press('Tab');
+    assert.equal(await focus(),all[i]);
+  }
+  // A scrollbar jump should fill just the nearby blocks.
+  await p.locator('#panel').evaluate(box=>{box.scrollTop=box.scrollHeight/2;});
+  await p.waitForFunction(()=>{
+    const box=document.querySelector('#panel').getBoundingClientRect();
+    const row=document.elementFromPoint(box.left+box.width/2,box.top+box.height/2)?.closest('.artist-entry');
+    return row&&/^Artist [456]../.test(row.dataset.artist);
+  });
+  assert(await rows.count()<all.length/2);
+  // A jump to the end must expose the last artist immediately.
+  await p.locator('#panel').evaluate(box=>{box.scrollTop=box.scrollHeight;});
+  await p.waitForFunction(()=>{
+    const box=document.querySelector('#panel').getBoundingClientRect();
+    const row=document.querySelector('[data-artist="Artist 1000"]')?.getBoundingClientRect();
+    return row&&row.top<box.bottom&&row.bottom>box.top;
+  });
+  await rows.last().focus();
+  for(let i=all.length-2;i>=all.length-(initial-batch)-2;i--){
+    await p.keyboard.press('Shift+Tab');
+    assert.equal(await focus(),all[i]);
+  }
+  await rows.last().click();
+  await p.waitForSelector('#panel .artist-release');
+  await p.click('#panel .artist-back');
+  assert.equal(await focus(),'Artist 1000');
+  await filter.fill('ÁRTIST 70');
+  assert.equal(await focus(),'artist-filter');
+  assert.deepEqual(await names(),all.filter(name=>name.includes('Artist 70')));
+  await filter.fill('missing');
+  await p.getByText('No artists match this filter.',{exact:true}).waitFor();
+  await filter.fill('');
+  assert.equal(await rows.count(),initial);
+  const more=p.locator('.artist-index .explore-chip').first();
+  await more.evaluate(button=>button.click());
+  assert.equal(await focus(),all[batch]);
+  // Walking the entire list must produce a single heading and no duplicate rows.
+  for(let i=0;i<all.length/batch&&await more.count();i++)await more.evaluate(button=>button.click());
+  assert.deepEqual(await names(),all);
+  assert.equal(await p.locator('.artist-letter').count(),1);
+  await p.keyboard.press('Escape');
+}
+
 run().catch(error=>{console.error(error);process.exitCode=1;});

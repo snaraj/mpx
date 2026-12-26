@@ -1086,7 +1086,7 @@ export function explore({panel, el, button, call, audio, select, items, current,
     }, loading);
     if (!page.alive()) return;
     const sorted = [...groups.values()].sort((a,b) => byName.compare(a.name, b.name));
-    function index(view, query = '', position = 0, previous) {
+    function index(view, query = '', position = 0, previous, restored) {
       const filter = el('input');
       filter.type = 'search';
       filter.placeholder = 'Filter artists';
@@ -1098,33 +1098,74 @@ export function explore({panel, el, button, call, audio, select, items, current,
       view.root.replaceChildren(filter, status, list);
       if (!complete) filter.before(message('Could not load all artists. Showing available entries.'));
       const fold = name => key(name).normalize('NFD').replace(/\p{M}/gu, '');
-      function render() {
-        const term = fold(filter.value);
-        const entries = sorted.filter(entry => fold(entry.name).includes(term));
-        status.textContent = join([offline ? 'Saved selection' : '', count(entries.length, 'artist')]);
-        list.replaceChildren();
-        if (!entries.length) {
-          list.append(el('p', term ? 'No artists match this filter.' : 'No artists available.', 'explore-empty'));
-          return;
-        }
-        let letter;
-        for (const entry of entries) {
-          const initial = Array.from(entry.name)[0].toUpperCase();
-          if (letter !== initial) {
-            letter = initial;
-            list.append(el('h3', letter, 'artist-letter'));
+      // Keep both ends available for End and reverse Tab. Reserve one block
+      // at a time in between, so a thumb jump can go straight to any artist.
+      const batch = 64, rowHeight = 76; // intrinsic content height plus padding
+      const initial = entry => Array.from(entry.name)[0].toUpperCase();
+      const pending = new Map();
+      let entries, shown;
+      function fill(start) {
+        const block = pending.get(start);
+        if (!block) return;
+        pending.delete(start);
+        shown.add(start);
+        block.style.height = '';
+        block.replaceChildren();
+        let letter = start ? initial(entries[start - 1]) : null;
+        for (const entry of entries.slice(start, start + batch)) {
+          const next = initial(entry);
+          if (letter !== next) {
+            letter = next;
+            block.append(el('h3', letter, 'artist-letter'));
           }
           const row = action('', 'artist-entry', () => {
             const pos = view.dialog?.scrollTop || 0;
-            artist({album_artist:entry.name}, offline, () => index(open('Artists', 'artists'), filter.value, pos, entry));
+            artist({album_artist:entry.name}, offline, () =>
+              index(open('Artists', 'artists'), filter.value, pos, entry, shown));
           });
           row.dataset.artist = entry.name;
           row.append(el('strong', entry.name), el('small', join([count(entry.releases.size, 'release'),
             count(entry.tracks, 'track')])));
-          list.append(row);
+          block.append(row);
           if (entry === previous) row.focus({preventScroll:true});
         }
+        const first = block.querySelector('button');
+        first.onfocus = () => fill(start - batch);
+        if (first !== block.lastElementChild) block.lastElementChild.onfocus = () => fill(start + batch);
+        return first;
       }
+      function render() {
+        const term = fold(filter.value);
+        entries = term ? sorted.filter(entry => (entry.folded ??= fold(entry.name)).includes(term)) : sorted;
+        status.textContent = join([offline ? 'Saved selection' : '', count(entries.length, 'artist')]);
+        list.replaceChildren();
+        pending.clear();
+        shown = new Set();
+        for (let start = 0; start < entries.length; start += batch) {
+          const block = el('div');
+          list.append(block);
+          pending.set(start, block);
+          if (!start || entries.length - start < batch * 1.5 || restored?.has(start)) {
+            fill(start);
+          } else {
+            block.style.height = batch * rowHeight + 'px';
+            block.append(action('Show artists ' + (start + 1) + '–' + (start + batch),
+              'explore-chip', () => fill(start)?.focus()));
+          }
+        }
+        if (!entries.length) list.append(el('p', term ? 'No artists match this filter.' : 'No artists available.', 'explore-empty'));
+        restored = previous = null;
+      }
+      view.dialog?.addEventListener('scroll', () => {
+        if (!pending.size || !view.alive()) return;
+        const {top, bottom, height} = view.dialog.getBoundingClientRect();
+        const near = [];
+        for (const [start, block] of pending) {
+          const box = block.getBoundingClientRect();
+          if (box.top < bottom + height && box.bottom > top - height) near.push(start);
+        }
+        for (const start of near) fill(start);
+      }, {signal:view.signal});
       filter.oninput = render;
       render();
       if (view.dialog) view.dialog.scrollTop = position;
