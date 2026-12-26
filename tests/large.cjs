@@ -20,13 +20,15 @@ function row(n,total) {
 // Count reads of one sampled summary per reply. Rebuilding totals or formats
 // from the full prefix on every append would read each sample hundreds of times.
 function measure() {
-  const stats = window.collectionWork = {samples:0,reads:0,added:0,removed:0,formats:0};
+  const stats = window.collectionWork = {samples:0,reads:0,titles:0,added:0,removed:0,formats:0};
   const json = Response.prototype.json;
   Response.prototype.json = async function() {
     const response = await json.call(this);
     const sample = response?.result?.items?.[0];
     if (sample) {
       stats.samples++;
+      const title = sample.title;
+      Object.defineProperty(sample,'title',{get(){stats.titles++;return title;}});
       for (const key of ['release','album_artist','mime']) {
         const value = sample[key];
         Object.defineProperty(sample,key,{get(){stats.reads++;return value;}});
@@ -277,7 +279,7 @@ async function reuse(browser) {
 }
 
 async function run() {
-  let shortStarts=0;
+  let shortStarts=0,renamed=false;
   let generation = 1, total = large, pages = 0, blocked = 0, errors = 0, resume;
   const hold = new Promise(resolve=>{resume=resolve;});
   const ok = result => ({ok:true,result});
@@ -294,9 +296,10 @@ async function run() {
           const end = Math.min(total,req.after+req.limit);
           pages++;
           if(total===small&&!req.after)shortStarts++;
-          const display=total===small?{display_generation:version(shortStarts===1&&!req.after?2:3)}:{};
-          return ok({...display,items:Array.from({length:end-req.after},(_,i)=>row(req.after+i+1,total)),
-            next:end===total?null:end});
+          const display=total===small?{display_generation:version(renamed?4:shortStarts===1&&!req.after?2:3)}:{};
+          const items=Array.from({length:end-req.after},(_,i)=>row(req.after+i+1,total));
+          if(renamed&&!req.after)items[0].title='Updated';
+          return ok({...display,items,next:end===total?null:end});
         }
       }
       if (req.op==='artist' && req.name==='Artist 1000') {
@@ -372,18 +375,33 @@ async function run() {
     assert(await pager.isHidden());
     await p.selectOption('#codec','');
     await p.click('#direction');
-    await p.selectOption('#sort','library');
+    await p.selectOption('#sort','title');
     await p.selectOption('#scope','title');
     await p.fill('#query','Row 100000');
     assert.equal(await songs.count(),1);
     assert.equal(await title(0),'Row '+large);
+    const titles = () => p.evaluate(()=>window.collectionWork.titles);
+    const before = await titles();
     await p.fill('#query','');
+    // Clearing the filter should only need titles for the mounted page and featured release.
+    assert((await titles())-before < pages,'Repeated full title sort on clearing search');
+    assert.equal(await title(0),'Row 1');
+    assert.equal(await title(-1),'Row '+windowSize);
+    assert.equal(await p.locator('#collection .active').getAttribute('data-track'),id(1));
+    assert.equal(await p.locator('#tracks .track').count(),10);
+    await p.fill('#query','Row 100000');
+    await p.click('#direction');
+    await p.fill('#query','');
+    assert.equal(await title(0),'Row '+large);
+    await p.click('#direction');
     await p.selectOption('#scope','all');
     await p.fill('#query','index-marker');
     await songs.first().waitFor();
     assert.equal(await songs.count(),1);
     assert.equal(await title(0),'Row '+large);
     await p.fill('#query','');
+    assert.equal(await title(0),'Row 1');
+    await p.selectOption('#sort','library');
     await p.click('#organize');
     await p.locator('#panel .org-track:enabled').first().click();
     assert.equal(await p.innerText('#album'),'Album 10000');
@@ -391,6 +409,8 @@ async function run() {
     await p.waitForSelector('#panel .artist-release');
     assert.equal(await p.locator('#panel .artist-release').count(),10);
     await p.keyboard.press('Escape');
+    await artistIndex(p);
+    await artistHeadings(p,bridge);
     // Only a hidden match changed. The 40 visible versions are unchanged.
     generation=2;
     await p.click('#organize');
@@ -408,6 +428,13 @@ async function run() {
     await p.click('#list');
     assert.equal(await songs.count(),small);
     assert.equal(await title(-1),'Row '+small);
+    // A replacement can change both the order and the data at the same length.
+    await p.selectOption('#sort','title');
+    renamed=true;
+    await p.click('#library');
+    await p.waitForSelector('#collection[aria-busy=false] .track');
+    assert.equal(await title(0),'Row 2');
+    assert.equal(await title(-1),'Updated');
     assert.equal(blocked,0);
     assert.equal(errors,0);
     await reuse(browser);
@@ -417,4 +444,102 @@ async function run() {
     await browser.close();
   }
 }
+
+// Exercise the actual dialog, including names outside the initial batch.
+async function artistIndex(p) {
+  const rows=p.locator('.artist-entry'), filter=p.locator('#artist-filter');
+  const all=Array.from({length:1000},(_,i)=>'Artist '+(i+1));
+  const names=()=>rows.evaluateAll(nodes=>nodes.map(n=>n.dataset.artist));
+  const focus=()=>p.evaluate(()=>document.activeElement.dataset.artist||document.activeElement.id);
+  await p.click('#artists');
+  await filter.waitFor({timeout:120_000});
+  const initial=await rows.count();
+  assert(initial>0&&initial<=240,'Artist list must start with a bounded set of rows');
+  const batch=await p.locator('.artist-index>div').first().locator('.artist-entry').count();
+  assert.deepEqual(await names(),[...all.slice(0,batch),...all.slice(batch-initial)]);
+  await p.getByText('1,000 artists',{exact:true}).waitFor();
+
+  // Tab across the batch boundary without skipping an artist.
+  await rows.nth(batch-2).focus();
+  for(let i=batch-1;i<batch+3;i++){
+    await p.keyboard.press('Tab');
+    assert.equal(await focus(),all[i]);
+  }
+  // A scrollbar jump should fill just the nearby blocks.
+  await p.locator('#panel').evaluate(box=>{box.scrollTop=box.scrollHeight/2;});
+  await p.waitForFunction(()=>{
+    const box=document.querySelector('#panel').getBoundingClientRect();
+    const row=document.elementFromPoint(box.left+box.width/2,box.top+box.height/2)?.closest('.artist-entry');
+    return row&&/^Artist [456]../.test(row.dataset.artist);
+  });
+  assert(await rows.count()<all.length/2);
+  // A jump to the end must expose the last artist immediately.
+  await p.locator('#panel').evaluate(box=>{box.scrollTop=box.scrollHeight;});
+  await p.waitForFunction(()=>{
+    const box=document.querySelector('#panel').getBoundingClientRect();
+    const row=document.querySelector('[data-artist="Artist 1000"]')?.getBoundingClientRect();
+    return row&&row.top<box.bottom&&row.bottom>box.top;
+  });
+  await rows.last().focus();
+  for(let i=all.length-2;i>=all.length-(initial-batch)-2;i--){
+    await p.keyboard.press('Shift+Tab');
+    assert.equal(await focus(),all[i]);
+  }
+  await rows.last().click();
+  await p.waitForSelector('#panel .artist-release');
+  await p.click('#panel .artist-back');
+  assert.equal(await focus(),'Artist 1000');
+  await filter.fill('ÁRTIST 70');
+  assert.equal(await focus(),'artist-filter');
+  assert.deepEqual(await names(),all.filter(name=>name.includes('Artist 70')));
+  await filter.fill('missing');
+  await p.getByText('No artists match this filter.',{exact:true}).waitFor();
+  await filter.fill('');
+  assert.equal(await rows.count(),initial);
+  const more=p.locator('.artist-index .explore-chip').first();
+  await more.evaluate(button=>button.click());
+  assert.equal(await focus(),all[batch]);
+  // Walking the entire list must produce a single heading and no duplicate rows.
+  for(let i=0;i<all.length/batch&&await more.count();i++)await more.evaluate(button=>button.click());
+  assert.deepEqual(await names(),all);
+  assert.equal(await p.locator('.artist-letter').count(),1);
+  await p.keyboard.press('Escape');
+}
+
+// The first B is in a deferred block. A jump to the tail must still
+// introduce B, and filling the intervening rows must keep a single heading.
+async function artistHeadings(p,bridge) {
+  const artists=Array.from({length:320},(_,i)=>i<64?'A '+(i+1):'B '+(i-63));
+  const call=bridge.call;
+  bridge.call=async req=>{
+    if(req.op!=='search'||req.query)return call(req);
+    // The replacement index must have a different generation from the library.
+    const items=artists.slice(req.after,req.after+req.limit).map((artist,i)=>
+      ({...row(req.after+i+1,artists.length),catalog_generation:version(6),artist,album_artist:artist}));
+    const next=req.after+items.length;
+    return {ok:true,result:{items,next:next===artists.length?null:next}};
+  };
+  try {
+    await p.click('#artists');
+    await p.waitForSelector('#artist-filter');
+    const contents=()=>p.locator('.artist-letter,.artist-entry').evaluateAll(nodes=>
+      nodes.map(node=>node.dataset.artist||node.textContent));
+    const partial=['A',...artists.slice(0,64),'B',...artists.slice(-64)];
+    assert.deepEqual(await contents(),partial);
+    await p.locator('#panel').evaluate(box=>{box.scrollTop=box.scrollHeight;});
+    await p.waitForFunction(()=>{
+      const box=document.querySelector('#panel').getBoundingClientRect();
+      const last=document.querySelector('[data-artist="B 256"]').getBoundingClientRect();
+      return last.top<box.bottom&&last.bottom>box.top;
+    });
+    assert.deepEqual(await contents(),partial);
+    const more=p.locator('.artist-index .explore-chip').first();
+    for(let i=0;i<3&&await more.count();i++)await more.evaluate(button=>button.click());
+    assert.deepEqual(await contents(),['A',...artists.slice(0,64),'B',...artists.slice(64)]);
+    await p.keyboard.press('Escape');
+  } finally {
+    bridge.call=call;
+  }
+}
+
 run().catch(error=>{console.error(error);process.exitCode=1;});

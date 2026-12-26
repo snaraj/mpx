@@ -1,4 +1,4 @@
-# First implementation decisions
+# How MPX stores and plays music
 
 ## Identity and preservation
 
@@ -109,6 +109,9 @@ The client reads original chunks with the selected source digest, checks the ful
 
 [Resumable downloads](offline.md) checkpoint 512 KiB ranges and hash the stored bytes before publication. Editing can still require an entire recording in memory. The player leaves the server files unchanged.
 
-## Decisions deliberately left open
+## Limits of local testing
 
-Validate real media distributions, metadata preservation and startup latency on the source machines before committing to a permanent database or client stack. Physical output, mobile battery life, accessibility with assistive technology and listener enjoyment require direct evaluation. A public endpoint, licensing choice, or new path into a home network would require separate decisions.
+The [verification checks](verification.md) report results for the tested files
+and platform. Test the intended storage and playback device separately for
+startup time, metadata preservation and audio output. Battery use and
+assistive technology support also depend on the device and player.

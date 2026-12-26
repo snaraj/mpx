@@ -187,21 +187,22 @@ function parseLrc(text) {
       times.push(seconds(m));
       position = marker.lastIndex;
     }
-    if (!times.length) {
-      if (previous) {
-        previous.text += '\n' + line;
-        previous.parts = null;
-      }
-      else return []; // Preserve mixed text without inventing a start time.
-      continue;
-    }
-    // Enhanced LRC marks the starts of individual words or syllables.
-    // Never synthesize timings for repeats or non-monotonic markers.
+    // Check for actual text on both timed lines and their continuations.
     const content = line.slice(position);
     const inline = /<(\d{1,5}):([0-5]\d)(?:[.:](\d{1,3}))?>/g;
-    const words = content.replace(inline, '');
+    const stripped = content.replace(inline, '');
+    const words = stripped.trim() ? stripped : '';
+    if (!times.length) {
+      if (!previous) return []; // Preserve mixed text without inventing a start time.
+      if (words) {
+        previous.text += '\n' + words;
+        previous.parts = null;
+      }
+      continue;
+    }
+    // Never synthesize timings for repeats or non-monotonic markers.
     let parts;
-    if (times.length === 1 && words !== content && segments < 12000) {
+    if (words && times.length === 1 && words !== content && segments < 12000) {
       let start = 0, time = times[0];
       parts = [];
       for (const m of content.matchAll(inline)) {
@@ -222,6 +223,19 @@ function parseLrc(text) {
     }
   }
   return rows.some(row => row.text) ? rows.sort((a,b) => a.time - b.time) : [];
+}
+
+function lyricFormat(cues) {
+  if (!cues.length) return 'Plain text';
+  // Simultaneous lines share an end time. At equal word times the last part wins.
+  let next = 0;
+  for (const {time, parts} of cues) {
+    while (cues[next]?.time === time) next++;
+    const end = cues[next]?.time ?? Infinity;
+    if (parts?.some((part,i) => part.time > time && part.time < end &&
+        part.time !== parts[i+1]?.time && part.text.trim())) return 'Timed · Word markers';
+  }
+  return 'Timed';
 }
 
 export function explore({panel, el, button, call, audio, select, items, current, remote,
@@ -414,10 +428,12 @@ export function explore({panel, el, button, call, audio, select, items, current,
     copy.id = 'lyrics-recover';
     recovery.append(el('span', 'An earlier import has no recording version. Copy it only if it matches.'), copy);
     toolbar.append(source, add, clear, file);
-    root.append(el('h3', t.title, 'explore-title'), el('div', join([t.artist, t.album]), 'explore-subtitle'),
+    const recording = join([t.artist, t.album, t.edition,
+      t.disc_no && 'Disc '+t.disc_no, t.track_no && 'Track '+t.track_no]);
+    root.append(el('h3', t.title, 'explore-title'), el('div', recording, 'explore-subtitle'),
       toolbar, status, recovery, review, content,
       el('small', 'Imports stay on this device for this version. Original files are unchanged.', 'lyrics-note'));
-    let mode, original, legacy;
+    let mode, legacy, currentTimed;
     signal.addEventListener('abort', () => mode?.abort(), {once:true});
 
     async function loadOriginal() {
@@ -429,17 +445,18 @@ export function explore({panel, el, button, call, audio, select, items, current,
     async function display(custom) {
       mode?.abort();
       mode = new AbortController();
-      const result = custom ? {text:custom, source:'imported'} : (original ||= await loadOriginal());
+      const result = custom ? {text:custom, source:'imported'} : await loadOriginal();
       if (!alive()) return;
       content.replaceChildren();
       const text = result.text?.trim() || '';
-      const cues = text && parseLrc(text);
+      const cues = parseLrc(text);
+      currentTimed = cues.length > 0;
       clear.hidden = !custom;
       recovery.hidden = !!custom || !legacy;
       add.textContent = custom ? 'Replace lyrics' : 'Import lyrics';
       source.dataset.source = result.source;
       const label = {embedded:'Embedded', sidecar:'Sidecar', imported:'On this device', none:''}[result.source];
-      source.textContent = join([label, text && (cues.length ? 'Timed' : 'Plain text')]);
+      source.textContent = join([label, text && lyricFormat(cues), result.unavailable && 'Library unavailable']);
       if (!text) {
         const reason = result.unavailable ? 'The library could not be reached to check lyrics.' :
           offline ? 'No lyrics are embedded in this saved copy.' : 'No embedded lyrics or sidecar were found for this recording.';
@@ -504,8 +521,19 @@ export function explore({panel, el, button, call, audio, select, items, current,
           }
         });
         confirm.id = 'lyrics-confirm';
-        review.append(el('p',label),el('small','Only this version · '+scope[2].slice(0,12)+' · Original files stay unchanged.'));
+        const summary = el('div');
+        summary.id = 'lyrics-summary';
+        summary.append(el('p',label),el('small','Only this version · '+scope[2].slice(0,12)+' · Original files stay unchanged.'),
+          el('small','Current · '+(source.textContent || 'No lyrics')));
+        confirm.setAttribute('aria-describedby',summary.id);
+        review.append(summary);
         if (!removing) {
+          const proposed = parseLrc(text.trim());
+          summary.append(el('small','After saving · On this device · '+lyricFormat(proposed)));
+          if (currentTimed && !proposed.length) {
+            summary.append(el('p',previous ? 'This will replace your timed import with plain text.' :
+              'Timing will be hidden until you clear this import.'));
+          }
           const preview = el('div',text,'lyrics-plain');
           preview.dir = 'auto';
           preview.tabIndex = 0;
@@ -1114,7 +1142,7 @@ export function explore({panel, el, button, call, audio, select, items, current,
     }, loading);
     if (!page.alive()) return;
     const sorted = [...groups.values()].sort((a,b) => byName.compare(a.name, b.name));
-    function index(view, query = '', position = 0, previous) {
+    function index(view, query = '', position = 0, previous, restored) {
       const filter = el('input');
       filter.type = 'search';
       filter.placeholder = 'Filter artists';
@@ -1126,33 +1154,82 @@ export function explore({panel, el, button, call, audio, select, items, current,
       view.root.replaceChildren(filter, status, list);
       if (!complete) filter.before(message('Could not load all artists. Showing available entries.'));
       const fold = name => key(name).normalize('NFD').replace(/\p{M}/gu, '');
-      function render() {
-        const term = fold(filter.value);
-        const entries = sorted.filter(entry => fold(entry.name).includes(term));
-        status.textContent = join([offline ? 'Saved selection' : '', count(entries.length, 'artist')]);
-        list.replaceChildren();
-        if (!entries.length) {
-          list.append(el('p', term ? 'No artists match this filter.' : 'No artists available.', 'explore-empty'));
-          return;
-        }
-        let letter;
-        for (const entry of entries) {
-          const initial = Array.from(entry.name)[0].toUpperCase();
-          if (letter !== initial) {
-            letter = initial;
-            list.append(el('h3', letter, 'artist-letter'));
+      // Keep both ends available for End and reverse Tab. Reserve one block
+      // at a time in between, so a thumb jump can go straight to any artist.
+      const batch = 64, rowHeight = 76; // intrinsic content height plus padding
+      const initial = entry => Array.from(entry.name)[0].toUpperCase();
+      const pending = new Map();
+      let entries, shown;
+      function fill(start) {
+        const block = pending.get(start);
+        if (!block) return;
+        pending.delete(start);
+        shown.add(start);
+        block.style.height = '';
+        block.replaceChildren();
+        // Each visible run needs a heading, even if the same initial begins
+        // in an earlier block that has not been shown yet.
+        let letter = shown.has(start - batch) ? initial(entries[start - 1]) : null;
+        for (const entry of entries.slice(start, start + batch)) {
+          const next = initial(entry);
+          if (letter !== next) {
+            letter = next;
+            block.append(el('h3', letter, 'artist-letter'));
           }
           const row = action('', 'artist-entry', () => {
             const pos = view.dialog?.scrollTop || 0;
-            artist({album_artist:entry.name}, offline, () => index(open('Artists', 'artists'), filter.value, pos, entry));
+            artist({album_artist:entry.name}, offline, () =>
+              index(open('Artists', 'artists'), filter.value, pos, entry, shown));
           });
           row.dataset.artist = entry.name;
           row.append(el('strong', entry.name), el('small', join([count(entry.releases.size, 'release'),
             count(entry.tracks, 'track')])));
-          list.append(row);
+          block.append(row);
           if (entry === previous) row.focus({preventScroll:true});
         }
+        // Joining two runs can make the following block's heading redundant.
+        const heading = block.nextElementSibling?.firstElementChild;
+        if (heading?.classList.contains('artist-letter') && heading.textContent === letter) heading.remove();
+        const first = block.querySelector('button');
+        first.onfocus = () => fill(start - batch);
+        if (first !== block.lastElementChild) block.lastElementChild.onfocus = () => fill(start + batch);
+        return first;
       }
+      function render() {
+        const term = fold(filter.value);
+        entries = term ? sorted.filter(entry => (entry.folded ??= fold(entry.name)).includes(term)) : sorted;
+        status.textContent = join([offline ? 'Saved selection' : '', count(entries.length, 'artist')]);
+        list.replaceChildren();
+        pending.clear();
+        shown = new Set();
+        for (let start = 0; start < entries.length; start += batch) {
+          const block = el('div');
+          list.append(block);
+          pending.set(start, block);
+          if (!start || entries.length - start < batch * 1.5 || restored?.has(start)) {
+            fill(start);
+          } else {
+            block.style.height = batch * rowHeight + 'px';
+            block.append(action('Show artists ' + (start + 1) + '–' + (start + batch),
+              'explore-chip', () => fill(start)?.focus()));
+          }
+        }
+        if (!entries.length) list.append(el('p', term ? 'No artists match this filter.' : 'No artists available.', 'explore-empty'));
+        restored = previous = null;
+      }
+      view.dialog?.addEventListener('scroll', () => {
+        if (!pending.size || !view.alive()) return;
+        const {top, bottom, height} = view.dialog.getBoundingClientRect();
+        // A short lead covers a wheel step without rendering distant blocks
+        // when the user moves the scrollbar to a different part of the index.
+        const lead = height / 4;
+        const near = [];
+        for (const [start, block] of pending) {
+          const box = block.getBoundingClientRect();
+          if (box.top < bottom + lead && box.bottom > top - lead) near.push(start);
+        }
+        for (const start of near) fill(start);
+      }, {signal:view.signal});
       filter.oninput = render;
       render();
       if (view.dialog) view.dialog.scrollTop = position;

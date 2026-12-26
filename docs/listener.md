@@ -43,12 +43,139 @@ A revoke request permanently retires its own channel. The host can terminate
 the local process to close access. No operation on this channel can issue a
 grant, extend it, reassign it or revoke someone else's access. Reads after
 expiry or revocation return errors without payloads. Already delivered bytes
-and intentionally saved copies remain on the device. A control accepted before
-a deadline may have committed even if its reply expires. A host with multiple grants can
+and intentionally saved copies remain on the device. A control may have
+committed even when expiry or host retirement suppressed the reply. Probe
+with a fresh grant before retrying so an enqueue cannot be applied twice.
+A host with multiple grants can
 check fresh state only through a new authorized grant on the same running
 engine and session. Standalone processes have separate in-memory sessions.
 Starting another process cannot recover that state. An abandoned owner's
 [lease](continuity.md) expires by the normal rules while the engine runs.
+
+### Retiring a busy listener
+
+A host embedding the runtime can keep the handle from `Listener::revoker()`
+before handing a listener to a worker. Calling `revoke()` on this handle is
+permanent and idempotent. A second worker can keep reading the same engine.
+The handle stays in the trusted host and is never serialized. The standalone
+command still uses in-order requests and process termination.
+
+The runtime checks the grant before dispatch and after the source returns,
+just before admitting a reply to the transport. Retirement during that
+interval discards the prepared range, even when the disk read succeeded.
+The reply contains only the JSON error `revoked`. A pending disk read may
+still need to finish. Expiry uses the same checks and returns `expired`.
+
+### Delivering a pending binary reply
+
+The local stdio command and embedding hosts use `Listener::pending(line)`
+once per request within the line limit. An oversized line produces one
+`invalid` reply and ends the stream. An unterminated final request is
+invalid and cannot commit a control.
+`delivery::Reply::Json` carries the ordinary frame, including denials and
+the self-revoke acknowledgement. The host remains responsible for ordering
+JSON delivery with retirement. Queuing a raw frame from `reply` loses
+the delivery checks below.
+
+`delivery::Reply::Binary` owns the original range and exclusively borrows
+its listener. Keep at most this one pending reply per grant. Call its
+consuming `write` method with the writer for that same channel. It uses the
+existing MPX1 framing and borrows slices of the payload. Dropping an
+undelivered reply or failing a write retires the grant. An expired grant
+stays expired. A successful write permits the next request.
+
+The runtime checks revocation and expiry before each underlying write,
+including short-write and interrupted retries, before flush and once more
+on return. Retirement observed before the first write sends zero bytes.
+After a prefix, the runtime stops without appending an error or retrying
+the frame. Close the channel on **any** delivery error.
+
+A call is admitted at its last successful check. Retirement can race the
+call itself, including the gap between that check and entry into the
+writer. One admitted write may still accept its entire slice of up to
+16 KiB. An admitted flush may release all previously buffered bytes.
+Even a complete frame may already have reached the client when delivery
+reports retirement. The runtime cannot interrupt a blocked call, recall
+bytes or attest to receipt. No later call is admitted once retirement is
+observed.
+
+Stdio exits the request loop on a delivery error, including expiry during
+binary delivery. A request that finds an already expired grant still gets
+the ordinary JSON denial. An in-order revoke request cannot interrupt an
+earlier write. A blocked stdout can stall until the reader drains or closes
+the pipe. Bytes already accepted by stdout may be flushed on exit.
+
+Choose a writer with bounded waits and independent cancellation. Set
+deadlines for idle grants and stalled output. `Revoker::retired()` reports
+explicit revocation only. The runtime samples expiry during requests and
+delivery. The host must enforce its own deadline even while a call blocks.
+Keep queue locks out of blocking I/O. Serialize queue insertion with
+retirement and check both the latch and deadline under that lock. Discard
+queued output and abort the affected transport without flushing stale
+buffers. Ensure delayed completions cannot refill the queue. The client
+discards incomplete and retired replies. Keep other grants independent.
+
+The Rust tests `host_retires_in_flight_range_without_stalling_other_grants`
+and `host_delivery` exercise dispatch and delivery using local synthetic
+data. They do not exercise an encrypted connection or a phone.
+
+## Synthetic observer profiles (offline tests only)
+
+The Rust test host selects one fixed sequence before the first request.
+The adapter exists only under `#[cfg(test)]`. No command, configuration,
+device or network path selects it. The ordinary protocol 1 observer keeps
+its five scopes. Checking each parsed object before dispatch keeps even a
+different client from using a wider operation on a scoped grant.
+
+Both profiles bind library `demo`, session 2 and a null controller. Every
+request includes integer `protocol: 1`. The first two operations are
+`capabilities` and `state` for that slot. State must be empty with a fresh
+generation at revision zero. The host grants 1 to 300 seconds once. A
+request cannot create, extend, upgrade or transfer a grant.
+
+| Profile | Exact scopes in order | Successful sequence |
+| --- | --- | --- |
+| Probe | `session.observe` | Seal input after state |
+| Read | `catalog.read`, `audio.read`, `session.observe` | After state, prepare one detail and serve three ranges, then seal input |
+
+The read host pins one synthetic copy, its expected detail and an independently
+generated reference before opening. The WAV has a 44-byte header and four
+seconds of silent stereo PCM16 at 44,100 Hz. Its 705,644 bytes have SHA-256
+`0a90d04342bfc159bae46c1dfd351be1d646c6378b5d60b7aee3c722b48c38db`.
+Only `detail` with that track and `prepare: true` is allowed. Each subsequent
+`read_binary` must name that track and digest. The adapter checks every byte
+and the complete trailer before writing, including MIME `audio/wav`, size
+and offset. It also hashes the complete recording before delivery.
+
+| Offset | Requested count | MPX1 payload bytes | Trailer bytes including LF |
+| ---: | ---: | ---: | ---: |
+| 123 | 237 | 237 | 188 |
+| 705607 | 64 | 37 | 191 |
+| 0 | 705644 | 705644 | 186 |
+
+Allow one outstanding LF-terminated request. Requests and probe replies
+are limited to 65,536 bytes, detail to 1 MiB and trailers to 512 bytes,
+each including LF. The 8-byte MPX1 header precedes at most 1 MiB of
+payload. The two capability replies measure 127 and 155 bytes respectively.
+Empty state measures 162. The tests pin both complete transcripts after
+mapping the generated track, session generation, release and version.
+
+The adapter shares the listener parser, expiry checks, engine and checked
+writer. Extra fields, skipped or repeated steps, mismatches, cancellation,
+zero-progress writes and delivery errors terminate that grant. No error
+line follows a failed exchange. A successful final checked flush seals
+input. Further requests produce no output. The host retains the grant
+through final delivery and controls close. Revocation and expiry still
+override completion. The host must discard stale buffers, interrupt blocked
+I/O and tear down that channel independently.
+
+Only grant lifetime is sampled here. A future host must enforce the absolute
+cutoff, idle and blocked-call deadlines, handshake (10 s), each probe and
+short read (10 s), preparation (125 s), full read (30 s), render (5 s)
+and teardown (20 s). These tests establish no transport security, live
+revocation or deployment readiness. Remove the test adapter and its cases
+if compatibility fails. Revisit hosting only after independent client and
+server qualification.
 
 ## Operations
 
@@ -77,6 +204,11 @@ header, big-endian 32-bit length, payload and JSON trailer. An error is a
 plain JSON line. Verify size, track, digest and offset before consuming the
 range. A valid last block can be shorter than requested. Drop a truncated or
 cancelled stream and start a new channel. Verify the full file before saving.
+The SHA-256 identifies the entire copy. A partial read alone cannot establish
+that digest. A remote adapter must authenticate the channel and bind each
+reply to the same server, library, grant, content version and outstanding
+request. Validate the matching trailer and exact expected length, including
+any short final block, before consuming the range.
 
 ## Error handling
 

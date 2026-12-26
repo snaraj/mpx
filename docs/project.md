@@ -1,40 +1,28 @@
-# MPX project brief
+# Playback options
 
-I want one private music app for a collection I own. I want to open a folder and listen immediately, then connect a library or another device without changing how I browse or play. This is my product vision. I count a capability as delivered only when its acceptance checks have evidence for the named build and platform.
+To listen to files already on your device, start with the portable player.
+For an indexed collection, use the Mac app or connect to an existing private
+library. Check the [files included with your build](release.md#choose-a-download)
+before installing.
 
-## What I want to hear and see
-
-Preserve my originals, editions, duplicate copies and multi-disc order. Make a large library fast to browse by sleeve, song, artist or tag. Show local credits, notes, artwork and timed or plain lyrics. Tell me what is missing. Let me review imports and edits before publication.
-
-Prioritize uninterrupted, faithful playback. Keep processing off by default. Give me optional EQ, level-matched comparisons, accessible controls and a clear description of the output path. Let me keep verified albums and playlists offline, with exact versions, order and repeats intact.
+| Where the music is | How to start | What to check |
+| --- | --- | --- |
+| Files on a phone or computer | Open [MPX Portable](portable.md) in a browser, select **Choose files**, select a track and press **Play**. | A file preview may show a static page. Open the HTML in a browser that supports local JavaScript. |
+| A folder on a Mac | Open the [standalone Mac preview](macos.md#start-without-private-configuration) and select the folder. | The first scan builds an index. Reconnect the drive if the folder becomes unavailable. |
+| Local files on Android | In the [Android app](android.md), tap **Choose files** and select recordings in the system picker. | This separate build plays local files. It requires Android 9 or later and a current WebView. |
+| An existing private library | Open a [configured Mac app](macos.md) and check the connection status before selecting an album. | Keep the library reachable or [save music offline](offline.md) before disconnecting. |
 
 ## One app, four independent roles
 
-I want to combine roles on one device or run them separately with only the permissions each needs.
+The **server** indexes the library and supplies recordings. The **client**
+plays the audio. A **session** holds the queue, position and current output.
+A **controller** lets you browse and change that session.
 
-| Role | Responsibility |
-| --- | --- |
-| Server | Index and serve an authorized library without needing an audio device or graphical login. |
-| Client | Play a local, saved or streamed recording through the chosen output. |
-| Session | Keep the queue, current occurrence, position, play state and output ownership independent of any open screen. |
-| Controller | Browse and direct a selected session. Opening a controller must never start playback or steal output. |
+Opening a second controller leaves the current output in place. To move
+playback, open **Playback** on the second controller and choose **Take over here**. A paused track stays paused. If you select the track again instead,
+it starts at the beginning. See [device handoff](continuity.md) for recovery
+after a lost connection.
 
-Give agents a documented CLI for discovery, search, queue inspection and playback control. Use explicit session targets, stable machine-readable results, meaningful exit codes and revision checks. Default to read-only access. Require specific authorization for changes.
-
-## How I want changes delivered
-
-Let each user opt into a private update channel, including alpha and nightly, independently. Show the proposed version, compatibility and rollback path. Verify provenance and artifact hashes before installation. Keep the last working version when verification fails.
-
-Make merge-driven GitOps configurable. One private writer reconciles the approved signed revision and immutable image. A merge alone grants no deployment authority. Keep admission, ownership, policy, health and recovery checks in force.
-
-## Evidence I require
-
-- **Library and sound.** Measure indexing and search at scale. Interrupt an import and reconnect it. Verify original hashes, offline restart and edit isolation. Compare decoded samples and joins against independent references. Record physical output tests separately.
-- **Continuity.** On a real phone and desktop, transfer playing and paused sessions both ways. Test duplicate entries, stale commands, disconnection and recovery without double playback.
-- **Delivery.** Extend the [private release workflow](release.md) to account for every installable, including desktop packages, portable HTML, Android, CLI, server image and application and storage charts. Record platform, source, checksums, signature status, clean install, upgrade and rollback. Mark unavailable or untested targets explicitly. Prove two users can choose different channels and reject a tampered update.
-- **Operations.** Demonstrate one writer, drift repair, failed rollout recovery and rollback. [Restore](recovery.md) media and catalog into empty storage, verify both and play a restored recording. Keep private evidence of the running digest and health.
-- **First use.** Publish a five-minute guide with captioned images captured from the actual build using approved demo media. Have a new listener follow it from installation through first play, queue control and offline replay. Check keyboard and screen reader access. Exercise the same session with the agent CLI.
-
-## Exclusions
-
-I want no public library endpoint, unsolicited lookups, telemetry, paid infrastructure, bundled credentials, private inventory or personal media in releases or examples. Avoid new runtime dependencies. Never infer device fidelity, installation success or live recovery from a build or simulation alone.
+Portable and offline playback use local files. They do not take over a
+connected session. For a trip, open **Offline** and try playing a saved track
+with the library disconnected. Keep a separate backup of the original files.
