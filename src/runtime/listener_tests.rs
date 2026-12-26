@@ -198,3 +198,35 @@ fn scope_is_host_bound_and_truncated_commands_do_not_commit() {
     ch.issued += Duration::from_secs(300);
     deny(&mut ch, "D", STATE, "expired");
 }
+
+#[test]
+fn shelf_only_advertises_available_artwork_operations() {
+    let volume = Volume::new();
+    let media = volume.0.join("media");
+    fs::create_dir(&media).unwrap();
+    fs::write(media.join("cover.flac"), flac(&["TITLE=Cover"], true)).unwrap();
+    scan(&volume.0, &media, false).unwrap();
+    storage::subdir(&volume.0.join("sleeves-v1")).unwrap();
+    let engine = Engine::open(&volume.0).unwrap();
+    let operator = object([("op", "search".into()), ("shelf", "".into())]);
+    let mut expected = engine.request(&operator).unwrap();
+    assert_eq!(expected.get("previews"), Some(&Value::Bool(true)));
+    if let Value::Object(ref mut fields) = expected {
+        fields.insert("previews".into(), false.into());
+    }
+    for control in [false, true] {
+        let mut ch = Listener::new(&engine, "demo", 2, 60, control).unwrap();
+        ch.request(format!("{CAPS}\n").as_bytes()).unwrap();
+        let page = ch
+            .request(b"{\"op\":\"search\",\"shelf\":\"\",\"protocol\":1}\n")
+            .unwrap();
+        assert_eq!(
+            json::parse(&page.line).unwrap().get("result"),
+            Some(&expected)
+        );
+        assert!(matches!(
+            ch.request(b"{\"op\":\"previews\",\"protocol\":1}\n"),
+            Err(DENIED)
+        ));
+    }
+}

@@ -168,6 +168,7 @@ impl<'a> Listener<'a> {
         if !self.negotiated {
             return Err("negotiation_required");
         }
+        let search = op == "search";
         let state = op == "state";
         let control = op == "control";
         let action = fields.get("action").and_then(Value::as_str);
@@ -231,7 +232,20 @@ impl<'a> Listener<'a> {
             }
         }
         self.live()?;
-        let result = transport::dispatch(self.engine, &Value::Object(fields));
+        let request = Value::Object(fields);
+        let result = if search {
+            // The operator can batch previews. A listener can only read covers.
+            self.engine.request(&request).map(|mut page| {
+                if let Value::Object(ref mut fields) = page {
+                    if let Some(flag) = fields.get_mut("previews") {
+                        *flag = false.into();
+                    }
+                }
+                success(page)
+            })
+        } else {
+            transport::dispatch(self.engine, &request)
+        };
         if state {
             self.observed = result.is_ok();
         }

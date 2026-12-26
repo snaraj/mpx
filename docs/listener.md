@@ -44,9 +44,11 @@ the local process to close access. No operation on this channel can issue a
 grant, extend it, reassign it or revoke someone else's access. Reads after
 expiry or revocation return errors without payloads. Already delivered bytes
 and intentionally saved copies remain on the device. A control accepted before
-a deadline may have committed even if its reply expires. Inspect fresh state
-through another authorized connection. An abandoned owner's [lease](continuity.md)
-expires by the normal rules.
+a deadline may have committed even if its reply expires. A host with multiple grants can
+check fresh state only through a new authorized grant on the same running
+engine and session. Standalone processes have separate in-memory sessions.
+Starting another process cannot recover that state. An abandoned owner's
+[lease](continuity.md) expires by the normal rules while the engine runs.
 
 ## Operations
 
