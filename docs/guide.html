@@ -58,7 +58,7 @@ code,pre{font: .88em/1.65 ui-monospace,monospace;overflow-wrap:anywhere}pre{padd
 <ol><li>Check the release checksums and signed deployment pin. Use the supplied OCI archive on the selected ARM64 node. Confirm its exact digest in the node image store before deploying. The chart uses a local image with pulling disabled.</li>
 <li>Use a restricted namespace with an enforced deny-all network policy. Provide two existing claims named <code>mpx-media</code> and <code>mpx-catalog</code> for read-only media and writable state. The optional storage chart supports separate classes and retained claims. Back up both before adopting a new version.</li>
 <li>Render the chart first. Inspect the pod context, image and mounts. Apply network policy before starting the workload. Use the signed operator workflow in the source guide for rollout, readiness, verification and rollback. Keep one writer.</li></ol>
-<pre>helm template library mpx-0.5.0.tgz --namespace mpx \
+<pre>helm template library mpx-0.5.1.tgz --namespace mpx \
   --set-string storage=library --set-string image="$IMAGE"
 kubectl -n mpx rollout status deployment/library-mpx
 kubectl -n mpx exec deployment/library-mpx -- /app/mpx health</pre>

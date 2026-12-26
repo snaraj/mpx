@@ -37,7 +37,7 @@ function event(name,values={}){
       fs.renameSync(filename,filename+'.previous');
     const fd=fs.openSync(filename,fs.constants.O_APPEND|fs.constants.O_NOFOLLOW|fs.constants.O_CREAT|fs.constants.O_WRONLY,0o600);
     try{
-      fs.writeFileSync(fd,JSON.stringify({timestamp:new Date().toISOString(),event:name,version:'0.3.0',...values})+'\n');
+      fs.writeFileSync(fd,JSON.stringify({timestamp:new Date().toISOString(),event:name,version:'0.4.0',...values})+'\n');
     }finally{fs.closeSync(fd);}
   }catch{/* A logging error must not break playback. */}
 }

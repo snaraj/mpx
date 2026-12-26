@@ -392,6 +392,11 @@ def release_notes(meta, charts, digest, merge, image_source=None):
                       "Album thumbnails cancel earlier when the player reloads.\n\n"
                       "Use the indexed player for credit review and lyric imports. "
                       "The standalone portable player is unchanged in this preview.\n")
+    elif meta["tag"] == "v0.4.0-alpha.1":
+        highlights = ("\n## Local listener protocol 1\n\n"
+                      "The native CLI now supports a scoped, expiring channel over local standard "
+                      "input and output. It starts read-only. Playback control requires explicit "
+                      "opt-in. This preview includes no remote listener endpoint or mobile pairing.\n")
     return f"""# MPX {meta['tag']}
 
 This preview describes the verified release candidate. It does not install an update or

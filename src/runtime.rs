@@ -8,6 +8,7 @@ use std::time::Instant;
 
 mod activity;
 mod bootstrap;
+pub(crate) mod listener;
 pub(crate) use bootstrap::{publish_catalog, resume_catalog};
 #[cfg(target_os = "linux")]
 mod linux;
@@ -205,7 +206,7 @@ fn explicit_scan(dir: &Path) -> Result<()> {
 fn frames(
     mut input: impl BufRead,
     mut output: impl Write,
-    reply: impl Fn(&[u8]) -> crate::transport::Frame,
+    mut reply: impl FnMut(&[u8]) -> crate::transport::Frame,
     mut delivered: impl FnMut(&[u8], &crate::transport::Frame),
     stopping: impl Fn() -> bool,
 ) -> io::Result<()> {

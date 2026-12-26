@@ -65,6 +65,7 @@ fn execute() -> Result<()> {
         Some(_) => return Err("invalid"),
     };
     match action {
+        "listener" => runtime::listener::run(&args[1..]),
         "session" => session_cli::run(&args[1..]),
         "intake-transfer" => intake_transfer::run(&args[1..]),
         "join-flac" => {
@@ -100,6 +101,7 @@ fn execute() -> Result<()> {
                 "  session N state | session N ACTION [VALUE] --client ID    emit one JSON request"
             );
             println!("    play, pause, next, take, select ID, enqueue ID, seek MS    prior reply on stdin");
+            println!("  listener DIRECTORY LIBRARY SLOT SECONDS [--control]    local scoped stdio");
             println!("  intake-transfer SUFFIX LOCK PUBLISHER -- RECEIVER [ARG...]   confirmed copy on stdin");
             #[cfg(target_os = "macos")]
             println!("  output-info     current output formats and rates\n  play-native FILE...     same-format local FLAC on current output");
