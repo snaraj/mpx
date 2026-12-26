@@ -1732,10 +1732,20 @@ impl Engine {
         Ok(index.rows.len())
     }
     fn checksum(&self, idx: &Index, row: &Row, prepare: bool) -> Result<String> {
+        // A known digest describes the indexed copy, even when it is offline.
+        // Only explicit preparation needs a fresh binding here. Range reads
+        // and first-time hashing already check it around their own I/O.
+        let known = |hash: String| {
+            if prepare {
+                idx.media()?
+                    .snapshot(row.rel.as_ref(), &row.sig, |_| Ok(()))?;
+            }
+            Ok(hash)
+        };
         let value = idx.raw(row)?.get("data").ok_or(IO)?.clone();
         let hash = string(&value, "sha256")?;
         if !hash.is_empty() {
-            return Ok(hash.to_owned());
+            return known(hash.to_owned());
         }
         let key = string(&value, "version")?;
         if !hex(key, 64) {
@@ -1743,7 +1753,7 @@ impl Engine {
         }
         let path = self.dir.join("verified").join(key);
         if let Some(value) = cached(&self.dir, key)? {
-            return Ok(value);
+            return known(value);
         }
         if !prepare {
             return Ok(String::new());
