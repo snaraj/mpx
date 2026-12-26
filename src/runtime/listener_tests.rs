@@ -1667,4 +1667,62 @@ mod selected {
             assert_eq!(reply.get("ok"), Some(&false.into()));
         }
     }
+
+    #[test]
+    fn stale_page_cannot_prepare_a_deferred_replacement() {
+        let (volume, engine, id, _) = fixture();
+        let mut ch = Selected::new(grant(&engine)).unwrap();
+        browse(&mut ch);
+        let media = volume.0.join("media");
+        fs::write(
+            media.join("sample.flac"),
+            flac(&["TITLE=Replacement"], false),
+        )
+        .unwrap();
+        assert_eq!(scan(&volume.0, &media, true), Ok(1));
+        let current = || {
+            let page = engine.request(&object([("op", "search".into())])).unwrap();
+            let row = &page.get("items").unwrap().as_array().unwrap()[0];
+            assert_eq!(row.get("id"), Some(&id.as_str().into()));
+            assert_eq!(row.get("title"), Some(&"Replacement".into()));
+            row.get("sha256").unwrap().clone()
+        };
+        assert_eq!(current(), "".into());
+        refused(&mut ch, &detail(&id));
+        assert_eq!(current(), "".into(), "replacement must remain unprepared");
+        let mut fresh = Selected::new(grant(&engine)).unwrap();
+        browse(&mut fresh);
+        result(&send(&mut fresh, &detail(&id)));
+        assert_ne!(current(), "".into());
+    }
+
+    #[test]
+    fn projected_detail_excludes_large_source_comments() {
+        let volume = Volume::new();
+        let media = volume.0.join("media");
+        fs::create_dir(&media).unwrap();
+        let data = flac(
+            &[
+                "TITLE=Selected",
+                &format!("COMMENT={}", "x".repeat(1_100_000)),
+            ],
+            false,
+        );
+        fs::write(media.join("large.flac"), &data).unwrap();
+        assert_eq!(scan(&volume.0, &media, true), Ok(1));
+        let engine = Engine::open(&volume.0).unwrap();
+        let mut ch = Selected::new(grant(&engine)).unwrap();
+        let item = browse(&mut ch);
+        let id = string(&item, "id").unwrap();
+        let ordinary = engine
+            .request(&object([("op", "detail".into()), ("track", id.into())]))
+            .unwrap();
+        assert!(ordinary.stringify().len() > 1 << 20);
+        let wire = send(&mut ch, &detail(id));
+        assert!(wire.len() < 1024);
+        let reply = result(&wire);
+        assert_eq!(reply.get("tags"), Some(&Value::Null));
+        assert_eq!(string(&reply, "title"), Ok("Selected"));
+        verify(&mut ch, id, &data, 0, 64);
+    }
 }

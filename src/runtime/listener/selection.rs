@@ -127,15 +127,21 @@ impl<'a> Selected<'a> {
         }
         let mut request = None;
         let phase = &self.phase;
-        let result = self.grant.authorized(line, transport::dispatch, |v| {
+        let generation = &self.generation;
+        let dispatch = |engine: &Engine, req: &Value| match string(req, "op")? {
+            "detail" => Ok(success(
+                engine.selected_detail(generation, string(req, "track")?)?,
+            )),
+            transport::READ => Frame::audio(req, engine.selected_audio(generation, req)?),
+            "state" => transport::dispatch(engine, req),
+            _ => Err(DENIED),
+        };
+        let result = self.grant.authorized(line, dispatch, |v| {
             request = Some(phase.admit(v)?);
             Ok(SCOPES)
         })?;
         if self.grant.engine.catalog_generation()? != self.generation {
             return Err("changed");
-        }
-        if result.line.len() >= CATALOG {
-            return Err("range");
         }
         match request.ok_or(BAD)? {
             Request::Capabilities => {
@@ -231,7 +237,7 @@ impl<'a> Selected<'a> {
 
     // A refusal is terminal. Never attempt a second frame after a partial write.
     pub(super) fn exchange(&mut self, line: &[u8], out: &mut impl io::Write) -> io::Result<()> {
-        let result = self.next(line);
+        let result = self.next(line).and_then(bounded);
         let failed = result.is_err();
         let write = self.grant.write_checked(&transport::respond(result), out);
         if failed || write.is_err() {
@@ -258,4 +264,25 @@ impl Drop for Selected<'_> {
     fn drop(&mut self) {
         self.grant.revoker.revoke();
     }
+}
+
+// The envelope limit includes LF. Binary payload and trailer have their
+// own smaller bounds. Apply this only to the projected, outbound frame.
+fn bounded(frame: Frame) -> Result<Frame> {
+    if frame.line.len() >= CATALOG {
+        return Err("range");
+    }
+    Ok(frame)
+}
+
+#[cfg(test)]
+#[test]
+fn projected_wire_limit_counts_lf() {
+    let make = |n| success(object([("title", Value::from("x".repeat(n)))]));
+    let overhead = make(0).line.len() + 1;
+    assert!(bounded(make(CATALOG - overhead)).is_ok());
+    assert!(matches!(
+        bounded(make(CATALOG - overhead + 1)),
+        Err("range")
+    ));
 }
