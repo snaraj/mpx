@@ -124,6 +124,12 @@ dialog dd{margin:0}
 @media(prefers-reduced-motion:reduce){.tile .art{transition:none}}
 
 /* Library player */
+.skip{position:fixed;z-index:4;top:12px;left:12px;background:var(--ink);color:white;padding:10px 16px}
+.skip:not(:focus){transform:translateY(calc(-100% - 20px))}
+.skip:hover{color:#ffc591}
+.search:has(:placeholder-shown)+#skipMatches{display:none}
+#empty:focus-visible{outline:3px solid var(--orange);outline-offset:3px}
+.track button:focus-visible{outline-offset:-3px}
 .top{gap:clamp(14px,2vw,36px)}
 .search,.search input{min-width:0}
 #source,#shortcuts{font-size:13px;border:1px solid var(--line);color:var(--muted);background:transparent}
