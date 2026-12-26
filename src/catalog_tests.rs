@@ -733,10 +733,10 @@ fn cover_lookup_prefers_embedded_rejects_stale_and_checks_stored_bytes() {
     assert_eq!(cover(&hash), Err("changed"));
 }
 
-const LEGACY_ID: &str = "0123456789abcdef0123456789abcdef";
+pub(crate) const LEGACY_ID: &str = "0123456789abcdef0123456789abcdef";
 
 // The exporter sends one room header followed by path digests, never paths.
-fn header(identity: &str, count: usize, entries: usize) -> String {
+pub(crate) fn header(identity: &str, count: usize, entries: usize) -> String {
     let room = object([
         ("rev", 7usize.into()),
         ("track", V::Null),
@@ -753,7 +753,7 @@ fn header(identity: &str, count: usize, entries: usize) -> String {
     .stringify()
 }
 
-fn mapping(path: &str, id: &str, seq: u64, present: bool) -> String {
+pub(crate) fn mapping(path: &str, id: &str, seq: u64, present: bool) -> String {
     object([
         ("path", sha256(path.as_bytes()).into()),
         ("id", id.into()),

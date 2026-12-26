@@ -24,7 +24,7 @@ the channel. Here are four requests in order.
 
 ## Authority and lifetime
 
-A trusted host creates each grant out of band. Anyone with the channel can
+A trusted host creates each grant out of band. Anyone with the ordinary observer channel can
 read the selected library, artwork, original media and shared playlist data.
 Use only private inherited pipes. Never forward a shell, operator pipe or
 this command directly to remote callers. The protocol has no login, device
@@ -118,6 +118,45 @@ discards incomplete and retired replies. Keep other grants independent.
 The Rust tests `host_retires_in_flight_range_without_stalling_other_grants`
 and `host_delivery` exercise dispatch and delivery using local synthetic
 data. They do not exercise an encrypted connection or a phone.
+
+## Listening to one selection
+
+For a local client that only browses and plays, start a dedicated process
+with `listener "$INDEX" demo 2 300 --selected`. The host selects this profile
+before handing over the private channel. It cannot be combined with
+`--control`. The lifetime is 1 to 300 seconds. Closing the channel and
+selecting again requires another grant. An external host must budget for
+setup, transfer and draining within its own earlier deadline.
+
+1. Request capabilities, then state for the assigned numbered session.
+   Expect exactly `catalog.read`, `session.observe` and `audio.read`, a null
+   controller and an unused empty session. An occupied session is refused.
+2. Send `{"op":"search","protocol":1,"query":"","limit":32}`. Use the
+   returned positive `next` as `after` to continue. Stop at null. Each
+   search replaces the eligible page, including when the page is empty.
+   Rows contain the copy ID, sequence, version, digest if known, size, MIME,
+   title, artist, album, codec, channel count, sample rate, bit depth and
+   catalog generation. Honor any display generation and source-only marker.
+3. Request `detail` with protocol 1, the chosen `track` from the latest page
+   and `prepare` set to true. Check that the row still matches and keep
+   the full digest. Detail omits catalog generation and returns null tags.
+4. Only `read_binary` is now available. Supply protocol 1, that same
+   `track` and `sha256`, a byte offset within the file and a count from
+   1 through 131,072. A final range can be shorter at EOF. Validate the
+   complete MPX1 frame and trailer before using a range.
+
+No additional request fields are accepted. Catalog and detail replies are
+bounded to 1 MiB including the newline. A rejected request, catalog replacement
+with a new generation, expired grant or delivery failure ends the channel.
+A short error reply can precede closure. Never reuse a failed channel.
+The host cancels by retiring the grant and interrupting the transport.
+This profile cannot accept in-band changes to authorization or playback.
+
+The restriction is on caller operations. The engine still uses its normal
+room lock and can cache a prepared checksum. Use disposable state during
+development. This command supplies neither device enrollment nor a network
+service. Keep the existing observer for clients that need its full operation
+set. The synthetic test profiles below are separate.
 
 ## Synthetic observer profiles (offline tests only)
 

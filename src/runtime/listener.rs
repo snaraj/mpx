@@ -18,9 +18,10 @@ const DENIED: &str = "forbidden";
 const BAD: &str = "invalid";
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
-    let control = match args {
-        [_, _, _, _] => false,
-        [_, _, _, _, flag] if flag == "--control" => true,
+    let (control, selected) = match args {
+        [_, _, _, _] => (false, false),
+        [_, _, _, _, flag] if flag == "--control" => (true, false),
+        [_, _, _, _, flag] if flag == "--selected" => (false, true),
         _ => return Err(BAD),
     };
     let dir = Path::new(&args[0]).canonicalize().map_err(|_| "missing")?;
@@ -32,9 +33,14 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         args[3].parse().map_err(|_| BAD)?,
         control,
     )?;
-    channel
-        .stdio(io::stdin().lock(), io::stdout().lock())
-        .map_err(|_| super::IO)
+    let input = io::stdin().lock();
+    let output = io::stdout().lock();
+    if selected {
+        selection::Selected::new(channel)?.stdio(input, output)
+    } else {
+        channel.stdio(input, output)
+    }
+    .map_err(|_| super::IO)
 }
 
 /// A trusted host may keep this handle on another thread. No method on it
@@ -411,7 +417,36 @@ pub(super) mod delivery {
     }
 }
 
-// No embedding host yet. Only the offline test host can select a profile.
+mod selection;
+
+fn hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn empty_state(line: &str, slot: u64) -> Result<bool> {
+    let reply = json::parse(line)?;
+    let state = reply.get("result").ok_or(BAD)?;
+    let rev = crate::catalog::string(state, "session_rev")?;
+    if !rev.strip_suffix(".0").is_some_and(|id| hex(id, 32)) {
+        return Err(DENIED);
+    }
+    Ok(line
+        == success(object([
+            ("session", slot.into()),
+            ("session_rev", rev.into()),
+            ("rev", 0u64.into()),
+            ("occurrence", 0u64.into()),
+            ("owner", Value::Null),
+            ("playing", false.into()),
+            ("queue", Value::Array(vec![])),
+            ("track", Value::Null),
+        ]))
+        .line)
+}
+
+// Only the offline test host can select the synthetic trial profiles.
 // Keep the underlying listener private: there is no route back to stdio,
 // unchecked replies, a controller or a different profile.
 #[cfg(test)]
@@ -442,33 +477,6 @@ mod offline {
         State(u64),
         Detail(&'a Value),
         Audio { trailer: String, bytes: &'a [u8] },
-    }
-
-    fn hex(s: &str, len: usize) -> bool {
-        s.len() == len
-            && s.bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    }
-
-    fn empty_state(line: &str, slot: u64) -> Result<bool> {
-        let reply = json::parse(line)?;
-        let state = reply.get("result").ok_or(BAD)?;
-        let rev = crate::catalog::string(state, "session_rev")?;
-        if !rev.strip_suffix(".0").is_some_and(|id| hex(id, 32)) {
-            return Err(DENIED);
-        }
-        Ok(line
-            == success(object([
-                ("session", slot.into()),
-                ("session_rev", rev.into()),
-                ("rev", 0u64.into()),
-                ("occurrence", 0u64.into()),
-                ("owner", Value::Null),
-                ("playing", false.into()),
-                ("queue", Value::Array(vec![])),
-                ("track", Value::Null),
-            ]))
-            .line)
     }
 
     impl Expected<'_> {

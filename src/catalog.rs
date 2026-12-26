@@ -923,6 +923,15 @@ impl Index {
         }
         Ok(notes)
     }
+    fn summary(&self, row: &Row, pos: usize, edits: &Overlay) -> Result<V> {
+        let V::Object(mut entry) = self.raw(row)? else {
+            return Err(IO);
+        };
+        let mut item = entry.remove("data").ok_or(IO)?;
+        row.summary(edits, pos, &mut item);
+        Ok(item)
+    }
+
     fn search(&self, dir: &Path, req: &V) -> Result<V> {
         let query = match req.get("query") {
             None => "",
@@ -1006,11 +1015,7 @@ impl Index {
                 next = V::from(last);
                 break;
             }
-            let V::Object(mut entry) = self.raw(r)? else {
-                return Err(IO);
-            };
-            let mut item = entry.remove("data").ok_or(IO)?;
-            r.summary(&edits, pos, &mut item);
+            let mut item = self.summary(r, pos, &edits)?;
             if string(&item, "sha256")?.is_empty() {
                 let hash = cached(dir, string(&item, "version")?)?;
                 if let (Some(sha), V::Object(ref mut fields)) = (hash, &mut item) {
@@ -1765,6 +1770,49 @@ impl Engine {
         store(&path, h.as_bytes())?;
         Ok(h)
     }
+    // Selection grants bind the published catalog, not a path or a row number.
+    pub(crate) fn catalog_generation(&self) -> Result<String> {
+        Ok(self.active(true)?.generation.clone())
+    }
+
+    // The generation check and the I/O must use the same Arc. Checking the
+    // current index and then looking up the row again in a new one could
+    // prepare the replacement copy before detecting a stale selection.
+    fn selected_index(&self, generation: &str) -> Result<Arc<Index>> {
+        let index = self.active(true)?;
+        if index.generation != generation {
+            return Err(CHANGED);
+        }
+        Ok(index)
+    }
+
+    pub(crate) fn selected_detail(&self, generation: &str, id: &str) -> Result<V> {
+        let index = self.selected_index(generation)?;
+        let row = index.entry(id)?;
+        let overlay = index.overlay(&self.dir);
+        let source_only = overlay.is_err();
+        // Use the same bounded catalog row as search. Do not serialize the
+        // original tag map just to discard it at the listener boundary.
+        let mut item = index.summary(row, index.ids[id], &overlay.unwrap_or_default())?;
+        let V::Object(fields) = &mut item else {
+            return Err(IO);
+        };
+        if source_only {
+            fields.insert("source_tags_only".into(), true.into());
+        }
+        fields.insert("sha256".into(), self.checksum(&index, row, true)?.into());
+        Ok(item)
+    }
+
+    pub(crate) fn selected_audio(
+        &self,
+        generation: &str,
+        req: &V,
+    ) -> Result<crate::transport::Block> {
+        let index = self.selected_index(generation)?;
+        self.audio_block(&index, req)
+    }
+
     pub(crate) fn audio(&self, req: &V) -> Result<crate::transport::Block> {
         let index = self.active(true)?;
         self.audio_block(&index, req)
