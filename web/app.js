@@ -755,11 +755,14 @@ function render(keep=false,added=null){
   restore?.();
   // A refresh leaves the old sleeves usable until the first reply. Never
   // silently retarget a focused album action between selection and Enter.
-  const active=panelOrigin?.opener||document.activeElement;
-  const onAlbum=$('featured').contains(active)&&(panelOrigin||active.matches(':focus-visible'));
+  // close() releases focus before the queued close event. A new search in
+  // that interval belongs to the input, not to the previous dialog opener.
+  const dialog=$('panel').open?panelOrigin:null;
+  const active=dialog?.opener||document.activeElement;
+  const onAlbum=$('featured').contains(active)&&(dialog||active.matches(':focus-visible'));
   const target=((keep||onAlbum)&&(added?selected:rows.find(t=>t.id===selected?.id)))||results.songs[0];
   if(onAlbum&&(target?.id!==selected?.id||target?.release!==selected?.release||shownCopy)){
-    if(panelOrigin)panelOrigin.changed=true;
+    if(dialog)dialog.changed=true;
     else jumpTo($('skipResults'));
   }
   if(!added||target!==selected||(!fetching&&releasePending))select(target);

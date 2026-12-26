@@ -53,6 +53,27 @@ async function keyboard(p){
   await press('Enter');await focused('#play');
   await backTo(p,'#skipActions');
   await press('Enter');await focused('#play');
+
+  // A new search can start after the dialog closes but before its queued
+  // close event. The old opener must no longer pin the previous edition.
+  await press('/');await p.keyboard.type('light between');
+  await press('Tab');await press('Enter');await press('Tab');
+  await focused('#collection .tile:nth-child(2)');
+  await press('Enter');await focused('#play');
+  assert.match(await p.locator('#album').getAttribute('title'),/Night/);
+  await press('q');await p.getByRole('dialog',{name:'Up next'}).waitFor();
+  await p.evaluate(()=>new Promise(resolve=>{
+    const dialog=document.querySelector('#panel');
+    dialog.addEventListener('close',()=>resolve(),{once:true});
+    dialog.close();
+    const query=document.querySelector('#query');
+    query.focus();
+    query.value='';
+    query.dispatchEvent(new Event('input',{bubbles:true}));
+  }));
+  assert.match(await p.locator('#album').getAttribute('title'),/Day/);
+  assert.ok(await p.locator('#query').evaluate(input=>input.matches(':focus-visible')&&
+    getComputedStyle(input.closest('.search')).boxShadow!=='none'));
 }
 async function backTo(p,selector){
   for(let i=0;i<12;i++){
