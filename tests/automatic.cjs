@@ -133,11 +133,54 @@ function rig(continuous){
 function frames(ctx){
   return ctx.live().reduce((total,node)=>total+node.buffer.length,0);
 }
+// Compare exact binary fractions, independent of the player's conversion.
+// The chosen timestamp must reach the frame and its predecessor must not.
+function checkStart(at,frame,rate){
+  const bytes=Buffer.alloc(8);
+  bytes.writeDoubleBE(at);
+  const word=bytes.readBigUInt64BE();
+  function reaches(bits){
+    const significand=(1n<<52n)|(bits&((1n<<52n)-1n));
+    const target=BigInt(frame)<<(1075n-(bits>>52n));
+    return significand*BigInt(rate)>=target;
+  }
+  assert(reaches(word)&&!reaches(word-1n),'wrong source time for frame '+frame+' at '+rate);
+}
 function contiguous(nodes,rate){
   let start=Math.round(nodes[0].at*rate);
   for(const node of nodes){
     assert(Math.abs(node.at*rate-start)<1e-7,'gap or overlap');
+    checkStart(node.at,start,rate);
     start+=node.buffer.length;
+  }
+}
+// A seek near the FLAC frame limit must keep the device clock separate
+// from the position in the recording, even after days of playback.
+async function longSeek(rolling){
+  const frames=2**36-1,entry={first:0,count:frames};
+  for(const rate of [8000,44100,48000,96000,192000]){
+    const ctx=new Context({sampleRate:rate}),errors=[];
+    ctx.currentTime=7*86400+1/rate;
+    async function* open(item,index,offset){
+      assert.equal(offset,frames-33);
+      yield {planes:[new Float32Array(33)],frames:33};
+    }
+    const layout={rate,frames,channels:1,entries:[entry]};
+    let tail;
+    const link={scheduled:time=>{tail=time;}};
+    const clock=rolling(ctx,layout,ctx.createGain(),()=>{},open,e=>errors.push(e),()=>{},link);
+    clock.skip((frames-33)/rate);
+    clock.play();
+    await flush();
+    assert.deepEqual(errors,[]);
+    assert.equal(ctx.nodes.length,1);
+    const first=Math.ceil((ctx.currentTime+.025)*rate);
+    assert.equal(link.at,first/rate);
+    assert.equal(tail,(first+33)/rate);
+    checkStart(ctx.nodes[0].at,first,rate);
+    assert.equal(ctx.nodes[0].buffer.length,33);
+    clock.close();
+    ctx.close();
   }
 }
 async function single(continuous){
@@ -150,6 +193,8 @@ async function single(continuous){
     assert.equal(e.start(invalid),false);
     assert(!e.active);
   }
+  for(const sample_rate of [0,-1,7999,48000.5,192001,Infinity,NaN])
+    assert.equal(e.start({...a,audio:{...a.audio,sample_rate}}),false);
   Context.forceRate=48000;
   assert.equal(e.start(a),false);
   assert.equal(contexts.at(-1).state,'closed');
@@ -598,12 +643,13 @@ async function legacyPartition(queuePlan,blocks){
 }
 async function run(){
   const source=fs.readFileSync(path.join(__dirname,'../web/gapless.js'),'utf8');
-  const {continuous,queuePlan,blocks}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
+  const {continuous,queuePlan,blocks,rolling}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
   await legacyPartition(queuePlan,blocks);
   globalThis.AudioContext=Context;
   globalThis.performance={now:()=>0};
   globalThis.setInterval=(run,ms)=>{assert.equal(ms,100);timers.add(run);return run;};
   globalThis.clearInterval=run=>timers.delete(run);
+  await longSeek(rolling);
   await single(continuous);
   await joins(continuous,44100,16);
   await joins(continuous,192000,24);

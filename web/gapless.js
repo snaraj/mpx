@@ -418,6 +418,22 @@ export function timeline(context,program,target,ended){
   };
 }
 
+// Web Audio can interpolate an entire block if frame/rate rounds early.
+// Split the quotient into high and low parts (Dekker). Each product with
+// the integer rate (at most 18 bits) fits exactly in a double, even when
+// multiplying the unsplit time by the rate would hide the rounding error.
+function sourceStart(frame,rate){
+  check(Number.isSafeInteger(frame)&&frame>=0);
+  const time=frame/rate,split=(2**27+1)*time;
+  const high=split-(split-time);
+  const early=(high*rate-frame)+(time-high)*rate<0;
+  // An early quotient cannot be a power of two. Adding half the relative
+  // epsilon therefore rounds to its immediate successor.
+  const start=early?time+time*(Number.EPSILON/2):time;
+  check(Math.round(start*rate)===frame);
+  return start;
+}
+
 // Each play owns its reads and scheduled sources. The clock advances only
 // through frames already scheduled. Only an underrun needs a new anchor.
 export function rolling(context,layout,target,ended,open,failed,buffering,link=null){
@@ -536,7 +552,9 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
         r.origin=r.tail;
         at=r.when=anchor();
       }
-      node.start(at,0);
+      // Keep the original clock for queue transitions and accounting.
+      // Standalone callers can deliberately supply a fractional start.
+      node.start(link?sourceStart(Math.round(at*rate),rate):at,0);
       if(link)link.at??=at;
     }catch(error){node.disconnect();throw error;}
     r.nodes.add(node);
