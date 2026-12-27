@@ -637,7 +637,16 @@ export function playbackCache(resolve){
     check(signal);
     item=source(item);
     let job=select(item);
+    const reused=job.ready&&!job.local;
     await open(job,item,signal);
+    if(reused){
+      // A save may have published since this stream or hint was opened.
+      // Recheck the pinned original without touching another reader's
+      // blocks, verification state or in-flight request.
+      const fresh={item:job.item,closed:job.closed};
+      await open(fresh,item,signal);
+      if(fresh.local)job=fresh;
+    }
     if(job.local){
       // A preload may have outlived a deletion or replacement in another
       // window. Check the catalog again at promotion, even for legacy Blobs.
