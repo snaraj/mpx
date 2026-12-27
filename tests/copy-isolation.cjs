@@ -79,7 +79,8 @@ class Reader extends Bridge {
     const keys=(...names)=>Object.keys(req).every(k=>k==='op'||(k==='collection'&&identify)||names.includes(k));
     const allowed=
       (req.op==='state'&&keys('client'))||
-      (req.op==='search'&&keys('query','after','limit')&&!req.query&&!req.after)||
+      (req.op==='search'&&keys('query','after','limit','shelf')&&!req.query&&!req.after&&
+        (req.shelf===undefined||req.shelf===''||req.shelf===this.fixture.generation))||
       (req.op==='detail'&&keys('track','prepare')&&req.track===target.id&&
         (req.prepare===undefined||req.prepare===false))||
       (req.op==='cover'&&keys('hash','preview')&&covers.has(req.hash))||
@@ -196,12 +197,15 @@ async function run(){
   const initial=fixture(args),t=initial.target;
   phase='source baseline';
   const before=await snapshot(args,initial);
+  const generation=before.page.items[0].catalog_generation;
+  check(digest(generation));
   // No collection ID, playback preference or extra property may be sent.
   // Even an accidentally admitted negative case must stay disconnected.
   phase='request validation';
   for(const req of [
     {op:'state',collection:1},{op:'state',collection:true,history:false},
     {op:'search',collection:before.page.collection},{op:'search',collection:false},
+    {op:'search',collection:true,shelf:'wrong generation'},
     {op:'detail',track:t.id,collection:{}},{op:'detail',track:t.id,collection:true,prepare:true},
     {op:'cover',hash:t.cover,collection:true},
     {op:'read',track:t.id,sha256:t.sha256,offset:0,count:1,collection:true}
@@ -215,7 +219,7 @@ async function run(){
   const tmp=fs.mkdtempSync(path.join(process.cwd(),'copy-profiles-'));
   const a=path.join(tmp,'first'),b=path.join(tmp,'second');
   async function visit(profile,offline,exercise){
-    const reader=new Reader(args,{...initial,collection:before.page.collection},offline);
+    const reader=new Reader(args,{...initial,generation,collection:before.page.collection},offline);
     const options=mobile?{viewport:{width:390,height:844},hasTouch:true,isMobile:true}:{
       chromiumSandbox:true,
       args:['--mute-audio','--disable-background-networking','--disable-sync','--no-first-run',

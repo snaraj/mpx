@@ -1,7 +1,9 @@
 # Gallery delivery
 
-The native catalog serves original artwork to the player, hero, downloads
-and older clients. To prepare faster album grids, run the optional host
+The desktop app and desktop browser player use prepared previews when the
+native catalog offers them. They still request original artwork for the selected
+album and downloads. Older servers can use the existing per-cover path.
+To prepare faster album grids, run the optional host
 tool after an index refresh as the catalog owner, outside the server image.
 
 ```sh
@@ -26,7 +28,8 @@ Full grid images have up to 448 pixels on their longest edge. A batch
 contains up to 512 KiB of compressed grid images before base64. A partial
 batch reports how many keys were considered so the rest can be retried.
 A missing, damaged or obsolete derivative falls back to normal artwork
-loading. Only live catalog hashes are eligible. Each checksum covers the
+loading. The browser accepts 1 to 24 artwork hashes in a batch from the
+current player origin. Only live catalog hashes are eligible. Each checksum covers the
 original digest, the tier and the actual JPEG. This detects accidental
 corruption and swaps within the private cache. It cannot authenticate a
 malicious catalog owner.
