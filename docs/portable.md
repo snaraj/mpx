@@ -93,6 +93,11 @@ neither Node nor a graphical interface. A nonzero exit means the operation
 failed. If a drive is unavailable, reconnect it and choose the original
 folder. A missing folder never triggers a fallback scan.
 
+This launcher can play your music and show earlier listening history.
+It cannot reliably tell two restored collections apart, so it leaves
+new recording off. Use the native player for [listening history](history.md)
+by collection.
+
 ## What to include
 
 - Keep the existing `mpx/` Python package, `web/`, `tools/client.cjs`,

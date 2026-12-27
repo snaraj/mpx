@@ -2260,6 +2260,59 @@ fn contextual_text_is_scoped_to_the_release_and_uses_current_notes() {
 }
 
 #[test]
+fn lyrics_and_coverage_agree_on_sibling_fallback() {
+    let f = Fixture::new();
+    f.put("item.flac", &flac(&["TITLE=One"], false));
+    let db = f.index(true, 1);
+    let page = search(&db, "one");
+    let id = text(&items(&page)[0], "id");
+    let upper = "[00:02]Cue";
+    f.put("item.LRC", upper.as_bytes());
+    let distinct = !f.media.join("item.lrc").exists();
+    for lower in [
+        b" \r\t".as_slice(),
+        b"\xff",
+        b"\xff\xfe\x41",
+        b"\xfe\xff\xd8\x00",
+        b"a\0b",
+    ] {
+        f.put("item.lrc", lower);
+        let (source, body) = if distinct {
+            ("sidecar", upper)
+        } else {
+            ("none", "")
+        };
+        assert_eq!(
+            track(&db, "lyrics", id),
+            Ok(object([("source", source.into()), ("text", body.into())]))
+        );
+        let counts = crate::extra::coverage(&f.state).unwrap();
+        assert_eq!(
+            counts.get("lyrics_sidecar_timed"),
+            Some(&(distinct as usize).into())
+        );
+        assert_eq!(
+            counts.get("lyrics_none"),
+            Some(&(!distinct as usize).into())
+        );
+    }
+    f.put("item.lrc", &vec![b'x'; 256 * 1024]);
+    assert_eq!(
+        text(&track(&db, "lyrics", id).unwrap(), "text").len(),
+        256 * 1024
+    );
+    f.put("item.lrc", &vec![b'x'; 256 * 1024 + 1]);
+    assert_eq!(track(&db, "lyrics", id), Err("invalid"));
+    assert_eq!(crate::extra::coverage(&f.state), Err("invalid"));
+    if distinct {
+        assert_eq!(
+            fs::read(f.media.join("item.LRC")).unwrap(),
+            upper.as_bytes()
+        );
+    }
+}
+
+#[test]
 fn timed_text_prefers_embedded_cues_then_safe_sidecar_and_rejects_reused_id() {
     let f = Fixture::new();
     let timed = "[offset:+100]\n[00:01.20]<00:01.20>A <00:01.60>B";
@@ -2520,4 +2573,90 @@ fn coverage_rejects_duplicate_paths_and_malformed_tags_despite_valid_checksums()
         assert_eq!(Engine::open(&f.state).unwrap().count(), 2);
         assert!(crate::extra::coverage(&f.state).is_err());
     }
+}
+
+#[test]
+fn collection_label_survives_rescan_without_exposing_the_bootstrap_record() {
+    let f = Fixture::new();
+    let g = Fixture::new();
+    for fixture in [&f, &g] {
+        fixture.put("track.flac", &flac(&["TITLE=One"], false));
+    }
+    let first = f.index(false, 1);
+    let second = g.index(false, 1);
+    let request = object([("op", "search".into()), ("collection", true.into())]);
+    let page = first.request(&request).unwrap();
+    let label = text(&page, "collection");
+    assert_eq!(label.len(), 64);
+    assert!(label.bytes().all(|b| b.is_ascii_hexdigit()));
+    let marker = f.state.join(".mpx-rust-initialized");
+    let original = fs::read_to_string(&marker).unwrap();
+    let nonce = original.lines().nth(1).unwrap();
+    assert!(!page.stringify().contains(nonce));
+    assert_ne!(
+        text(&second.request(&request).unwrap(), "collection"),
+        label
+    );
+    assert!(search(&first, "").get("collection").is_none());
+    let id = text(&items(&page)[0], "id");
+    assert!(track(&first, "detail", id)
+        .unwrap()
+        .get("collection")
+        .is_none());
+    let detail = object([
+        ("op", "detail".into()),
+        ("track", id.into()),
+        ("collection", true.into()),
+    ]);
+    assert_eq!(text(&first.request(&detail).unwrap(), "collection"), label);
+    f.put("second.flac", &flac(&["TITLE=Two"], false));
+    f.scan(false).unwrap();
+    let updated = first.request(&request).unwrap();
+    assert_eq!(items(&updated).len(), 2);
+    assert_ne!(
+        items(&page)[0].get("catalog_generation"),
+        items(&updated)[0].get("catalog_generation")
+    );
+    assert_eq!(text(&updated, "collection"), label);
+    assert_eq!(
+        text(&f.open().request(&request).unwrap(), "collection"),
+        label
+    );
+    let pin = sha256(&fs::read(f.state.join("library.mpx")).unwrap());
+    let published = Engine::open_published(&f.state, &pin).unwrap();
+    assert!(published
+        .request(&request)
+        .unwrap()
+        .get("collection")
+        .is_none());
+    let clone = Fixture::new();
+    for name in [".mpx-rust-initialized", "library.mpx"] {
+        fs::copy(f.state.join(name), clone.state.join(name)).unwrap();
+    }
+    let restored = clone.open().request(&request).unwrap();
+    assert_ne!(text(&restored, "collection"), label);
+    assert_eq!(items(&restored).len(), items(&updated).len());
+    let pending = f.state.join(".mpx-bootstrap");
+    fs::write(&pending, b"unconfirmed").unwrap();
+    assert!(first.request(&request).unwrap().get("collection").is_none());
+    fs::remove_file(&pending).unwrap();
+    assert_eq!(text(&first.request(&request).unwrap(), "collection"), label);
+    for invalid in [
+        "".to_owned(),
+        format!("{original}extra"),
+        format!("MPXBOOT1\n{nonce}\n{}\n-\n-\n", "0".repeat(64)),
+    ] {
+        fs::write(&marker, invalid).unwrap();
+        assert!(first.request(&request).unwrap().get("collection").is_none());
+        let unbound = f.open().request(&request).unwrap();
+        assert_eq!(items(&unbound).len(), 2);
+        assert!(unbound.get("collection").is_none());
+    }
+    fs::remove_file(marker).unwrap();
+    assert!(f
+        .open()
+        .request(&request)
+        .unwrap()
+        .get("collection")
+        .is_none());
 }

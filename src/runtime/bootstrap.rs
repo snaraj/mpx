@@ -110,7 +110,10 @@ impl Transaction {
 
     fn read(dir: &Path) -> Result<Self> {
         check(!exists(dir, INITIALIZED)?)?;
-        let file = private_file(&dir.join(PENDING))?;
+        Self::parse(private_file(&dir.join(PENDING))?)
+    }
+
+    fn parse(file: File) -> Result<Self> {
         check(file.metadata().map_err(|_| IO)?.mode() & 0o7777 == 0o600)?;
         let mut data = String::new();
         file.take(MAX_RECORD + 1)
@@ -200,6 +203,29 @@ pub(super) fn begin(dir: &Path, source: &Path) -> Result<()> {
         outputs: None,
     }
     .save(dir)
+}
+
+// A collection label is local to this installation, not a recording hash,
+// listener identity or credential. Copies restored to new roots start with
+// fresh consent. Missing legacy markers leave history unavailable.
+pub(crate) fn collection_label(dir: &Path, stamp: &str, media: &str) -> Result<String> {
+    let parent = storage::state_fd(dir)?;
+    storage::check_catalog(&parent, stamp)?;
+    let committed = || matches!(storage::private_leaf(&parent, PENDING), Err("missing"));
+    check(committed())?;
+    let marker = || storage::private_leaf(&parent, INITIALIZED);
+    let file = marker()?;
+    let before = signature(&file.metadata().map_err(|_| IO)?);
+    let txn = Transaction::parse(file)?;
+    check(txn.outputs.is_some() && txn.id != "0".repeat(32))?;
+    check(signature(&marker()?.metadata().map_err(|_| IO)?) == before)?;
+    let volume = identity(&parent.metadata().map_err(|_| IO)?);
+    check(identity(&storage::state_fd(dir)?.metadata().map_err(|_| IO)?) == volume)?;
+    storage::check_catalog(&parent, stamp)?;
+    check(committed())?;
+    Ok(sha256(
+        format!("mpx-collection-v1:{}:{volume}:{media}", txn.id).as_bytes(),
+    ))
 }
 
 pub(super) fn validate_pending(dir: &Path, source: &Path) -> Result<()> {

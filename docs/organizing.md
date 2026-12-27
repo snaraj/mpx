@@ -91,6 +91,8 @@ The connected recording view also looks for album notes on up to 32 other tracks
 
 **Lyrics** shows a device import for this recording version first. Otherwise the connected view prefers timed embedded text, then a timed sibling file with the same base name and a `.lrc` or `.LRC` extension, then embedded plain text or the sibling text. Sibling files are limited to 256 KiB and support UTF-8 or UTF-16 with a byte order mark. Saved copies can use their embedded text and device imports.
 
+If both names exist, MPX checks `.lrc` first. It tries `.LRC` if the first file is blank, contains a null character or cannot be decoded. Valid plain text keeps its place even when the other file has timestamps. A read error or a file over the limit stops the search. Embedded text remains available.
+
 LRC line timestamps support offsets, repeated times and simultaneous lines. Enhanced LRC markers such as `<00:12.50>` can highlight individual words where the file supplies their times. Select a line to seek when the same recording is playing on this device. Plain text remains readable without timing.
 
 To add your own text, choose **Import lyrics** and a UTF-8 `.lrc` or `.txt` file up to 512 KiB. Check the edition, disc and track when available. Compare **Current** with **After saving**. MPX detects timing from the text and shows **Word markers** when it can highlight parts of a line. A plain import hides original timing until cleared. Replacing a timed device import discards that import.
