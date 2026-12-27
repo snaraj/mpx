@@ -78,8 +78,176 @@ async function touchGuide(browser){
   }finally{await ctx.close();}
 }
 
+function scopedBridge(bridge,collection){
+  const call=bridge.call.bind(bridge);
+  bridge.call=async r=>{
+    const reply=await call(r);
+    const label=collection();
+    if(!r.collection||!reply.ok||!label)return reply;
+    return {...reply,result:{...reply.result,collection:label}};
+  };
+  return bridge;
+}
+
+// A server can change underneath an existing browser profile. Exercise
+// the real preference, confirmations and IndexedDB under one origin.
+async function collectionScope(browser){
+  const ctx=await browser.newContext({serviceWorkers:'block',reducedMotion:'reduce'});
+  const a='a'.repeat(64),b='b'.repeat(64);
+  let label=a;
+  const bridge=scopedBridge(fixtureBridge(fixtures()),()=>label);
+  try{
+    await attach(ctx,bridge);
+    await ctx.addInitScript(guardOutput);
+    const page=await ctx.newPage();
+    page.setDefaultTimeout(10000);
+    const sheet=page.locator('#soundSheet'),keep=sheet.locator('#historyKeep');
+    const button=name=>sheet.getByRole('button',{name,exact:true});
+    async function open(scope){
+      label=scope;
+      await page.goto(origin);
+      await page.waitForSelector('#tracks .track');
+      await page.locator('#settings').press('Enter');
+      await button('History').click();
+    }
+    async function record(scope,ms){
+      // Same recording ID can occur in each collection. The extra
+      // callback is a late completion for a different collection.
+      return page.evaluate(async({scope,ms})=>{
+        const {listeningHistory,collectionHistory}=await import('/history.js');
+        const audio=document.createElement('audio');
+        const item={id:'same',title:String(ms),collection:scope};
+        const selected=()=>({item,local:false});
+        const log=scope?collectionHistory(audio,selected):listeningHistory(audio,selected);
+        if(scope)log.observe(scope);
+        if(!await log.change('on'))throw Error('Consent refused');
+        if(scope)log.played({...item,collection:'c'.repeat(64)},2,1,0,1,0);
+        log.played(item,1,1,0,ms/1000,0);
+        log.cut('paused');
+        if(!await log.change('paused'))throw Error('Pause refused');
+        return (await log.exportPage()).count;
+      },{scope,ms});
+    }
+    async function read(ms){
+      await sheet.locator('#historyExport').click();
+      await button('Confirm export').click();
+      const box=sheet.locator('textarea');
+      if(!ms)return sheet.getByText('No saved intervals.').waitFor();
+      const data=JSON.parse(await box.inputValue());
+      assert.deepEqual(data.intervals.map(r=>[r.title,r.listened_ms]),[[String(ms),ms]]);
+      assert.ok(!JSON.stringify(data).includes(label));
+    }
+    async function clear(){
+      await sheet.locator('#historyClear').click();
+      await button('Confirm clear').click();
+      await sheet.locator('#historyExport:enabled').waitFor();
+      await read(0);
+    }
+    await open(a);
+    assert.deepEqual(await page.evaluate(async label=>{
+      const {collectionLabel}=await import('/history.js');
+      return [label,null,'0'.repeat(64),label.toUpperCase(),label+'0',label.slice(1),[label],true,1]
+        .map(value=>collectionLabel(value)??null);
+    },a),[a,null,null,null,null,null,null,null,null]);
+    // A read admitted before a source swap cannot return the earlier page.
+    assert.deepEqual(await page.evaluate(async scope=>{
+      const {collectionHistory}=await import('/history.js');
+      const log=collectionHistory(document.createElement('audio'),()=>null);
+      log.observe(scope);
+      const read=log.exportPage().then(()=>'stale',e=>e.message);
+      const result=log.summarize(()=>({summary:()=>0}),()=>true).then(()=>'stale',e=>e.message);
+      log.observe('d'.repeat(64));
+      return Promise.all([read,result]);
+    },a),['Collection changed','Collection changed']);
+    // Hold the append at the writer boundary. A label change can
+    // arrive after the interval was queued but before checking consent.
+    for(const mode of ['append','pause'])assert.equal(await page.evaluate(async mode=>{
+      const {collectionHistory}=await import('/history.js');
+      const item={id:'late',collection:'c'.repeat(64)};
+      const logger=()=>{
+        const log=collectionHistory(document.createElement('audio'),()=>({item}));
+        log.observe(item.collection);
+        return log;
+      };
+      const log=logger();
+      if(!await log.change('on'))throw Error('Consent refused');
+      if(!localStorage.getItem('mpx.history.v1.'+item.collection))throw Error('Missing scoped preference');
+      const original=IDBDatabase.prototype.transaction;
+      let pause,timer;
+      try{
+        await new Promise((resolve,reject)=>{
+          timer=setTimeout(()=>reject(Error('Expected scoped writer')),5000);
+          IDBDatabase.prototype.transaction=function(...args){
+            const tx=original.apply(this,args);
+            if(this.name==='mpx-history.'+item.collection&&args[1]==='readwrite'){
+              tx.addEventListener('complete',resolve);
+              tx.addEventListener('abort',()=>reject(Error('Unexpected abort')));
+              log.observe('d'.repeat(64));
+            }
+            return tx;
+          };
+          log.played(item,1,1,0,0.12,0);
+          log.cut('paused');
+          if(mode==='pause')pause=log.change('paused');
+        });
+        if(pause&&!await pause)throw Error('Pause rejected');
+      }finally{
+        clearTimeout(timer);
+        IDBDatabase.prototype.transaction=original;
+      }
+      const reopened=logger();
+      if(!await reopened.change('paused'))throw Error('Pause refused');
+      return (await reopened.exportPage()).count;
+    },mode),0,'Late '+mode+' reached the earlier collection after a source change');
+    assert.equal(await record('',55),1);
+    assert.equal(await record(a,70),1);
+    await open(b);
+    assert.equal(await keep.isChecked(),false);
+    assert.equal(await sheet.locator('#historyPause').isChecked(),false);
+    await read(0);
+    assert.equal(await record(b,90),1);
+    await open(a);
+    await read(70);
+    await sheet.locator('#historyClear').click();
+    const stale=await button('Confirm clear').elementHandle();
+    label=b;
+    await sheet.getByText(/Collection changed/).waitFor();
+    assert.ok(await keep.isDisabled());
+    assert.equal(await button('Confirm clear').count(),0);
+    await stale.evaluate(node=>node.click());
+    await open(a);
+    await read(70);
+    await sheet.locator('#historySwitch').press('Enter');
+    assert.equal(await keep.count(),0);
+    await read(55);
+    label=b;
+    await sheet.locator('textarea').waitFor({state:'detached'});
+    await open(a);
+    await sheet.locator('#historySwitch').click();
+    await read(55);
+    await clear();
+    await sheet.locator('#historySwitch').press('Enter');
+    await read(70);
+    await clear();
+    await open(b);
+    await read(90);
+    label='';
+    await sheet.getByText(/Collection changed/).waitFor();
+    assert.equal(await sheet.locator('textarea').count(),0);
+    await open('0'.repeat(64));
+    assert.ok(await keep.isDisabled());
+    await open('not-a-collection');
+    assert.ok(await keep.isDisabled());
+    assert.ok(await sheet.locator('#historyClear').isDisabled());
+    assert.deepEqual(bridge.controls,[]);
+    assert.ok(bridge.reads.every(n=>n===0));
+    assert.equal(await page.evaluate(()=>!!window.__audioAttempt),false);
+  }finally{await ctx.close();}
+}
+
+
 async function run(browser){
-  const bridge=fixtureBridge(fixtures());
+  const bridge=scopedBridge(fixtureBridge(fixtures()),()=>'a'.repeat(64));
   const [first,second]=bridge.rows;
   bridge.room.queue.push(second.id,first.id,second.id);
   const before=structuredClone(bridge.room);
@@ -234,7 +402,7 @@ async function run(browser){
     await help();
     await tab('History').click();
     const keep=sheet.locator('#historyKeep'),pause=sheet.locator('#historyPause');
-    assert.match(await sheet.locator('#soundBody').innerText(),/all libraries opened at this address/);
+    assert.match(await sheet.locator('#soundBody').innerText(),/for this collection and browser profile/);
     assert.equal(await keep.isChecked(),false);
     assert.equal(await pause.isDisabled(),true);
     await keep.check();
@@ -257,7 +425,7 @@ async function run(browser){
     await sheet.locator('#historyStats').click();
     await sheet.getByText('No recorded listening time to show.').waitFor();
     await page.evaluate(name=>new Promise((resolve,reject)=>{
-      const open=indexedDB.open('mpx-history',1);
+      const open=indexedDB.open('mpx-history.'+'a'.repeat(64),1);
       open.onerror=()=>reject(open.error);
       open.onsuccess=()=>{
         const db=open.result,tx=db.transaction('intervals','readwrite');
@@ -297,12 +465,12 @@ async function run(browser){
     assert.equal(savedRows.reduce((n,row)=>n+row.listened_ms,0),120000);
     await coverage();
     await sheet.locator('#historyClear').click();
-    assert.match(await sheet.locator('#soundBody').innerText(),/Permanently erase history for all libraries opened at this address/);
+    assert.match(await sheet.locator('#soundBody').innerText(),/Permanently erase history for this collection/);
     await sheet.getByRole('button',{name:'Cancel',exact:true}).click();
     assert.ok(await pause.isChecked());
     await sheet.locator('#historyClear').click();
     // Simulate a crossed preference change before the storage event arrives.
-    const pref='mpx.history.v1';
+    const pref='mpx.history.v1.'+'a'.repeat(64);
     const prior=await page.evaluate(key=>{
       const previous=localStorage.getItem(key);
       localStorage.setItem(key,'off:'+crypto.randomUUID());
@@ -641,28 +809,41 @@ async function compareProfiles(browser){
       if(match.B!==0)throw Error('Level match B trim '+match.B+' dB, expected unchanged (0 dB)');
       const ctx=new OfflineAudioContext(2,frames,rate);
       const graph=rack(ctx,ctx.destination,{...A,enabled:true,matchDb:match.A});
-      const input=ctx.createBufferSource();
-      input.buffer=ctx.createBuffer(2,frames,rate);
-      channels.forEach((plane,i)=>input.buffer.getChannelData(i).set(plane));
-      input.connect(graph.input);
-      input.start();
-      const rendered=await ctx.startRendering();
-      graph.close();
+      // Exercise the independent stereo graph with the same source lifetime
+      // as the four-channel comparison. Keep the original buffer and clock.
+      function startStereo(){
+        const input=ctx.createBufferSource();
+        input.buffer=ctx.createBuffer(2,frames,rate);
+        channels.forEach((plane,i)=>input.buffer.getChannelData(i).set(plane));
+        input.connect(graph.input);
+        input.start();
+      }
+      let rendered;
+      try{
+        startStereo();
+        rendered=await ctx.startRendering();
+      }finally{graph.close();}
       // Scan in frame order. Report only error magnitude and zero-based location.
       const output=channels.map((_,c)=>rendered.getChannelData(c));
       const gain=10**(-6/20),limit=1e-6;
-      let peak=0,firstChannel=-1,firstIndex=-1;
+      const peaks=[0,0],first=[-1,-1];
+      let firstChannel=-1,firstIndex=-1;
       for(let i=0;i<frames;i++){
         for(let c=0;c<2;c++){
           const error=Math.abs(output[c][i]-channels[c][i]*gain);
           if(!Number.isFinite(error))
             throw Error('Level match nonfinite sample error at channel '+c+', index '+i);
-          if(error>=limit&&firstIndex===-1){firstChannel=c;firstIndex=i;}
-          peak=Math.max(peak,error);
+          if(error>=limit){
+            if(first[c]===-1)first[c]=i;
+            if(firstIndex===-1){firstChannel=c;firstIndex=i;}
+          }
+          peaks[c]=Math.max(peaks[c],error);
         }
       }
+      const peak=Math.max(...peaks);
       if(peak>=limit)throw Error('Level match peak absolute sample error '+peak+' must be < '+limit+
-        ', first mismatch at channel '+firstChannel+', index '+firstIndex);
+        ', first mismatch at channel '+firstChannel+', index '+firstIndex+
+        ', peaks L/R '+peaks.join('/')+', first indices L/R '+first.join('/'));
       const swap=await compareLevels(channels,rate,A,{...B,mode:'swap'});
       if(!(Math.abs(swap.A+6)<1e-5&&swap.B===0))
         throw Error('Unexpected stereo swap comparison');
@@ -672,23 +853,33 @@ async function compareProfiles(browser){
         if(!refused)throw Error('Invalid gain-only trim accepted');
       }
       // Gain-only comparisons need no offline clock. For an active mixer,
-      // introduce a mismatch solely in the second dry channel. The measured
-      // pair must be refused even though the wet channels are untouched.
+      // corrupt each dry channel separately. Refuse a shifted quantum and a
+      // final-frame error even when the wet channels are untouched.
       const original=OfflineAudioContext.prototype.startRendering;
       let renders=0;
       try{
         OfflineAudioContext.prototype.startRendering=async function(){
           renders++;
           const out=await original.call(this);
-          out.getChannelData(3)[frames-1]=2;
+          for(let c=0;c<2;c++){
+            const plane=out.getChannelData(c+2);
+            if(plane.some((x,i)=>x!==channels[c][i]))throw Error('Unreliable dry control on channel '+c);
+          }
+          if(renders===1){
+            const left=out.getChannelData(2);
+            left.copyWithin(3072+128,3072);
+            left.fill(0,3072,3072+128);
+          }else out.getChannelData(3)[frames-1]=2;
           return out;
         };
         const reverse=await compareLevels(channels,rate,{...B,preamp:-12,matchDb:-3},B);
         if(renders||reverse.A!==0||Math.abs(reverse.B+9)>=1e-5)
           throw Error('Constant profile gain and trim did not compose');
-        const invalid=await compareLevels(channels,rate,A,{...B,balance:100})
-          .then(()=>false,e=>e.message.includes('skipped samples'));
-        if(!invalid||renders!==1)throw Error('Unverified input accepted for comparison');
+        for(let i=0;i<2;i++){
+          const invalid=await compareLevels(channels,rate,A,{...B,balance:100})
+            .then(()=>false,e=>e.message.includes('skipped samples'));
+          if(!invalid||renders!==i+1)throw Error('Unverified comparison input on channel '+i);
+        }
       }finally{OfflineAudioContext.prototype.startRendering=original;}
       const silent=channels.map(()=>new Float32Array(frames));
       const refused=await compareLevels(silent,rate,A,B).then(()=>false,()=>true);
@@ -743,4 +934,4 @@ async function compareProfiles(browser){
   }finally{await context.close();}
 }
 
-module.exports={run:async browser=>{await compareProfiles(browser);await run(browser);await touchGuide(browser);await processedJoin(browser);await mediaContinuity(browser,false);await mediaContinuity(browser,true);}};
+module.exports={run:async browser=>{await compareProfiles(browser);await run(browser);await collectionScope(browser);await touchGuide(browser);await processedJoin(browser);await mediaContinuity(browser,false);await mediaContinuity(browser,true);}};

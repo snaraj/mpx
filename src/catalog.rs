@@ -518,6 +518,7 @@ struct Index {
     // This snapshot is the entire host-approved view. Sidecars and
     // subsequent publications belong to a different authorization.
     published: bool,
+    collection: Option<String>,
     ranges: Vec<Span>,
     edits: Arc<Mutex<Cache>>,
     facets: std::sync::OnceLock<Result<crate::organize::Organizer>>,
@@ -810,6 +811,11 @@ impl Index {
         drop(vocab.terms);
         Ok(Self {
             published: expected.is_some(),
+            collection: if expected.is_none() {
+                crate::runtime::collection_label(dir, &snapshot.stamp, &snapshot.identity).ok()
+            } else {
+                None
+            },
             ranges: spans(&rows, &vocab.words),
             edits: Arc::default(),
             facets: std::sync::OnceLock::new(),
@@ -880,19 +886,23 @@ impl Index {
         extra::lyrics(entry.get("tags").ok_or(IO)?, prefer_timed, || {
             let media = self.media()?;
             media.snapshot(r.rel.as_ref(), &r.sig, |_| {
-                for ext in ["lrc", "LRC"] {
+                let mut previous = None;
+                extra::sidecar(|ext| {
                     let p = r.rel.with_extension(ext);
                     let f = match media.access(&p) {
                         Ok(f) => f,
-                        Err("missing") => continue,
+                        Err("missing") => return Ok(None),
                         Err(e) => return Err(e),
                     };
-                    let bytes = media.snapshot(&p, &stamp(&f)?, |f| small(f, 256 * 1024))?;
-                    if !bytes.is_empty() {
-                        return Ok(Some(bytes));
+                    // Case-folding volumes can resolve both suffixes to one file.
+                    let sig = stamp(&f)?;
+                    if previous.as_ref() == Some(&sig) {
+                        return Ok(None);
                     }
-                }
-                Ok(None)
+                    let bytes = media.snapshot(&p, &sig, |f| small(f, extra::MAX_LYRICS))?;
+                    previous = Some(sig);
+                    Ok(Some(bytes))
+                })
             })
         })
     }
@@ -1896,11 +1906,16 @@ impl Engine {
         let op = string(req, "op")?;
         let index = self.active(matches!(op, "control" | "state" | "read"))?;
         let row = || index.entry(string(req, "track")?);
-        match op {
+        let mut answer = match op {
             "playlists" => {
                 crate::playlists::request(&self.dir, req, |id| index.ids.contains_key(id))
             }
-            "state" | "control" => room::request(&self.dir, req, |id| index.ids.contains_key(id)),
+            "state" | "control" => {
+                before_publish();
+                room::request(&self.dir, req, &index.stamp, |id| {
+                    index.ids.contains_key(id)
+                })
+            }
             "previews" => index.previews(&self.dir, req),
             "search" => index.search(&self.dir, req),
             "organize" => {
@@ -2053,7 +2068,23 @@ impl Engine {
             }
             "read" => Ok(self.audio_block(&index, req)?.legacy()),
             _ => Err(BAD),
+        }?;
+        // Only the first-party view requests this optional field. Keep
+        // legacy clients, health checks and published readers unchanged.
+        if matches!(op, "search" | "detail" | "state")
+            && req.get("collection").and_then(V::as_bool) == Some(true)
+        {
+            if let (Some(label), V::Object(fields)) = (&index.collection, &mut answer) {
+                // The catalog can stay open while its identifying marker
+                // disappears or the storage location is being restored.
+                let verified =
+                    crate::runtime::collection_label(&self.dir, &index.stamp, &index.identity);
+                if verified.as_ref() == Ok(label) {
+                    fields.insert("collection".into(), label.as_str().into());
+                }
+            }
         }
+        Ok(answer)
     }
 }
 

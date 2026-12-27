@@ -1,10 +1,7 @@
-// Private to this library origin and browser profile. No room operations,
+// Private to one collection, player origin and browser profile. No room operations,
 // media bytes, lookup requests, device IDs or stable listener identifiers.
-const preference='mpx.history.v1',exportSize=250,summarySize=500;
+const exportSize=250,summarySize=500;
 const key=row=>[row.start_utc,row.play,row.interval];
-const reading=()=>{
-  try{return localStorage.getItem(preference)??'off';}catch{return null;}
-};
 const enabled=value=>/^on:[0-9a-f-]{36}$/.test(value);
 const pending=value=>value?.startsWith('pending:');
 const readable=value=>value==='off'||/^(off|paused):[0-9a-f-]{36}$/.test(value);
@@ -22,11 +19,11 @@ function precedes(left,right){
 
 // Like playlists, use a dedicated database. Never upgrade, lock or write
 // the offline audio stores. Open lazily, only for an explicit history action.
-function database(){
+function database(name,reading,current){
   let pending;
   function open(){
     if(!pending)pending=new Promise((resolve,reject)=>{
-      const request=indexedDB.open('mpx-history',1);
+      const request=indexedDB.open(name,1);
       request.onupgradeneeded=()=>{
         request.result.createObjectStore('control');
         request.result.createObjectStore('intervals');
@@ -64,7 +61,9 @@ function database(){
       return run('readwrite',({rows,grant})=>{
         // Check again under the writer lock. A delayed flush from another
         // tab cannot resurrect cleared intervals after a fresh opt-in.
-        if(reading()!==token)return;
+        // The original source may have been replaced while waiting
+        // for the writer even when its preference has not changed.
+        if(!current()||reading()!==token)return;
         if(grant!==token)throw Error();
         put(rows,batch);
       });
@@ -73,7 +72,7 @@ function database(){
       return run('readwrite',({rows,grant,control})=>{
         if(reading()!==marker)throw Error();
         if(clear)rows.clear();
-        else if(previous===grant&&enabled(previous))put(rows,batch);
+        else if(current()&&previous===grant&&enabled(previous))put(rows,batch);
         // A paused/off generation also pins every page of an export.
         control.put(token,'grant');
       });
@@ -109,8 +108,13 @@ function database(){
 
 // The owner supplies the actual output, independent of the visible album,
 // slider preview, polling cursor, or the room's next predicted recording.
-export function listeningHistory(audio,source,report=()=>{},drain=()=>{}){
-  const store=database(),dirty=new Map();
+export function listeningHistory(audio,source,report=()=>{},drain=()=>{},collection='',current=()=>true){
+  const suffix=collection?'.'+collection:'';
+  const preference='mpx.history.v1'+suffix;
+  const reading=()=>{
+    try{return localStorage.getItem(preference)??'off';}catch{return null;}
+  };
+  const store=database('mpx-history'+suffix,reading,current),dirty=new Map();
   let token=reading(),since=performance.now(),error=false,changing=false,away=false;
   let play,segment,native,started=false,timer,writing,lastWrite=-Infinity;
   let refresh=()=>{},inFlight,recovery;
@@ -436,6 +440,65 @@ export function listeningHistory(audio,source,report=()=>{},drain=()=>{}){
       refresh=fn;
       signal.addEventListener('abort',()=>{if(refresh===fn)refresh=()=>{};},{once:true});
       fn();
+    }
+  };
+}
+
+export function collectionLabel(label){
+  if(typeof label==='string'&&/^[0-9a-f]{64}$/.test(label)&&!/^0+$/.test(label))return label;
+}
+
+// Bind once per page. A connection to a different source must never
+// redirect an existing confirmation, export, playback callback or write.
+// Each recorder closes over immutable storage names, including pending work.
+export function collectionHistory(audio,source,report,drain){
+  let scope,active,previous,watcher,changed=false;
+  function observe(label){
+    if(changed)return;
+    const valid=collectionLabel(label);
+    if(active&&valid&&scope===label)return;
+    if(active){
+      changed=true;
+      active.stop('interrupted');
+      active=null;
+      watcher?.fn();
+      return;
+    }
+    if(!valid)return;
+    scope=label;
+    active=listeningHistory(audio,path=>{
+      if(changed)return;
+      const info=source(path);
+      if(info?.item?.collection===scope)return info;
+    },report,drain,scope,()=>!changed);
+    if(watcher)active.watch(watcher.fn,watcher.signal);
+  }
+  async function read(operation){
+    const log=active;
+    if(!log)throw Error('Collection unavailable');
+    const result=await operation(log);
+    if(log!==active)throw Error('Collection changed');
+    return result;
+  }
+  return {
+    observe,
+    // Earlier records belong to an entire address. They have no reliable
+    // collection assignment. Never give their recorder a playback source.
+    earlier:()=>previous??=listeningHistory(audio,()=>null,report),
+    played:(item,...args)=>{if(active&&item?.collection===scope)active.played(item,...args);},
+    stop:(...args)=>active?.stop(...args),
+    cut:(...args)=>active?.cut(...args),
+    beforeSeek:()=>active?.beforeSeek(),
+    splitMode:()=>active?.splitMode(),
+    change:mode=>active?active.change(mode):Promise.resolve(false),
+    exportPage:cursor=>read(log=>log.exportPage(cursor)),
+    summarize:(create,valid)=>read(log=>log.summarize(create,()=>log===active&&valid())),
+    get state(){return active?.state??{unavailable:true,changed};},
+    watch(fn,signal){
+      watcher={fn,signal};
+      signal.addEventListener('abort',()=>{if(watcher?.signal===signal)watcher=null;},{once:true});
+      if(active)active.watch(fn,signal);
+      else fn();
     }
   };
 }

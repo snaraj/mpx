@@ -183,7 +183,11 @@ async function attach(context,hosted,folder=null) {
         const data = req.postData();
         if(!data || Buffer.byteLength(data)>65535) return send(400);
         const request = JSON.parse(data);
-        if(!['search','control','state','detail','artist','lyrics','organize','playlists'].includes(request.op)) return send(400);
+        if(request.op==='previews'){
+          const {hashes}=request;
+          if(Object.keys(request).length!==2||!Array.isArray(hashes)||!hashes.length||hashes.length>24||
+            !hashes.every(key=>typeof key==='string'&&/^[a-f0-9]{64}$/.test(key)))return send(400);
+        }else if(!['search','control','state','detail','artist','lyrics','organize','playlists'].includes(request.op))return send(400);
         const reply = await bridge.call(request);
         return send(reply.ok?200:(reply.error==='changed'?409:reply.error==='busy'?429:400),JSON.stringify(reply),{'Content-Type':'application/json'});
       }

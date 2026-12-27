@@ -97,7 +97,9 @@ export function lists({saveList,showCopy,deletedCopy,call,panel,button,el,notify
     if(!await commit(null,shared))return catalog(null,'Library changed. Check the latest playlists.');
     if(p.live())return detail(shared,'Copied to this library. The device version is independent.');
   }
+  let onRoomChange;
   function page(title,view){
+    onRoomChange=null;
     const body=panel(title),dialog=body.closest('dialog');
     const root=el('div',null,'mpx-lists'),status=el('p',null,'ml-status');
     root.dataset.view=view;
@@ -441,7 +443,8 @@ export function lists({saveList,showCopy,deletedCopy,call,panel,button,el,notify
   }
 
   function queue(note='',focus=null){
-    const p=page('Up next','queue'),snap=snapshot();
+    const p=page('Up next','queue');
+    let snap=snapshot();
     p.message(typeof note==='string'?note:'');
     async function update(action,params,aim){
       // command uses the currently observed rev. Never send an old position
@@ -453,16 +456,41 @@ export function lists({saveList,showCopy,deletedCopy,call,panel,button,el,notify
       const message=action==='clear'?'Queue cleared.':action==='remove'?'Track removed.':'Moved to position '+(params.to+1)+'.';
       queue(message,aim);
     }
-    const controls=bar(el('span',count(snap.ids.length)+(remote()?' · Other player':''),'ml-label'),
-      p.action('refresh','Refresh',()=>queue(),'ml-link'));
-    p.root.append(controls);
-    if(!snap.ids.length){
-      p.root.append(el('p','Use + beside a track to add it to the queue.','ml-empty'));
-      return;
+    const label=el('span',null,'ml-label');
+    label.setAttribute('role','status');
+    const controls=bar(label,p.action('refresh','Refresh',()=>queue(),'ml-link'));
+    const empty=el('p','Use + beside a track to add it to the queue.','ml-empty');
+    p.root.append(controls,empty);
+    function render(aim){
+      label.textContent=count(snap.ids.length)+(remote()?' · Other player':'');
+      if(!snap.ids.length)return;
+      empty.remove();
+      controls.append(p.action('clear','Clear queue',()=>update('clear',{}),'ml-danger'));
+      rows(p,snap.ids,(index,to)=>update(to===null?'remove':'move',to===null?{index}:{index,to},
+        position(p,index,to)),aim);
     }
-    controls.append(p.action('clear','Clear queue',()=>update('clear',{}),'ml-danger'));
-    rows(p,snap.ids,(index,to)=>update(to===null?'remove':'move',to===null?{index}:{index,to},
-      position(p,index,to)),focus);
+    render(focus);
+    onRoomChange=()=>{
+      if(!p.live()){onRoomChange=null;return;}
+      if(p.root.hasAttribute('aria-busy')||matches(snap))return;
+      // Only fill an empty queue in place. Preserve focus on Refresh and
+      // never retarget an existing edit, even for two identical occurrences.
+      if(snap.ids.length){
+        // Keep the controls under the user's pointer, even if the owner
+        // changed and the old count included the other player label.
+        if(!label.hasAttribute('aria-label')){
+          label.style.inlineSize=label.getBoundingClientRect().width+'px';
+          label.setAttribute('aria-label','Playback changed. Refresh to review the queue.');
+          label.textContent='Changed';
+        }
+        return;
+      }
+      snap=snapshot();
+      if(snap.ids.length)p.message('');
+      // A previous Remove may have emptied this panel. Its focus target
+      // must never be applied to a track that arrived later.
+      render();
+    };
   }
 
   function add(t){
@@ -485,5 +513,6 @@ export function lists({saveList,showCopy,deletedCopy,call,panel,button,el,notify
       p.action('artist','About the artist',()=>artist(t)));
   }
 
-  return {playlists:()=>catalog(),offlineCatalog,copyQueue,add,queue:()=>queue(),menu};
+  return {playlists:()=>catalog(),offlineCatalog,copyQueue,add,queue:()=>queue(),menu,
+    roomChanged:()=>onRoomChange?.()};
 }
