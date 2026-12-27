@@ -2260,6 +2260,59 @@ fn contextual_text_is_scoped_to_the_release_and_uses_current_notes() {
 }
 
 #[test]
+fn lyrics_and_coverage_agree_on_sibling_fallback() {
+    let f = Fixture::new();
+    f.put("item.flac", &flac(&["TITLE=One"], false));
+    let db = f.index(true, 1);
+    let page = search(&db, "one");
+    let id = text(&items(&page)[0], "id");
+    let upper = "[00:02]Cue";
+    f.put("item.LRC", upper.as_bytes());
+    let distinct = !f.media.join("item.lrc").exists();
+    for lower in [
+        b" \r\t".as_slice(),
+        b"\xff",
+        b"\xff\xfe\x41",
+        b"\xfe\xff\xd8\x00",
+        b"a\0b",
+    ] {
+        f.put("item.lrc", lower);
+        let (source, body) = if distinct {
+            ("sidecar", upper)
+        } else {
+            ("none", "")
+        };
+        assert_eq!(
+            track(&db, "lyrics", id),
+            Ok(object([("source", source.into()), ("text", body.into())]))
+        );
+        let counts = crate::extra::coverage(&f.state).unwrap();
+        assert_eq!(
+            counts.get("lyrics_sidecar_timed"),
+            Some(&(distinct as usize).into())
+        );
+        assert_eq!(
+            counts.get("lyrics_none"),
+            Some(&(!distinct as usize).into())
+        );
+    }
+    f.put("item.lrc", &vec![b'x'; 256 * 1024]);
+    assert_eq!(
+        text(&track(&db, "lyrics", id).unwrap(), "text").len(),
+        256 * 1024
+    );
+    f.put("item.lrc", &vec![b'x'; 256 * 1024 + 1]);
+    assert_eq!(track(&db, "lyrics", id), Err("invalid"));
+    assert_eq!(crate::extra::coverage(&f.state), Err("invalid"));
+    if distinct {
+        assert_eq!(
+            fs::read(f.media.join("item.LRC")).unwrap(),
+            upper.as_bytes()
+        );
+    }
+}
+
+#[test]
 fn timed_text_prefers_embedded_cues_then_safe_sidecar_and_rejects_reused_id() {
     let f = Fixture::new();
     let timed = "[offset:+100]\n[00:01.20]<00:01.20>A <00:01.60>B";
