@@ -1,6 +1,7 @@
 from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr
+import hashlib
 import io
 import json
 import os
@@ -26,6 +27,58 @@ def fixture(path):
     with wave.open(str(path), 'wb') as audio:
         audio.setparams((1, 2, 44100, 0, 'NONE', 'NONE'))
         audio.writeframes(bytes(4096))
+
+
+class PublishedListener(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('MPX_TEST_BINARY'), 'native executable required')
+    def test_launch_binds_publication_before_first_reply(self):
+        binary = os.environ['MPX_TEST_BINARY']
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            view = root / 'view'
+            view.mkdir(mode=0o700)
+            index = view / 'library.mpx'
+            for name in ('approved', 'other'):
+                media = root / name
+                media.mkdir()
+                fixture(media / (name + '.wav'))
+                subprocess.run([binary, 'index', media, root / (name + '-index')],
+                               capture_output=True, check=True, timeout=10)
+            approved = (root / 'approved-index' / 'library.mpx').read_bytes()
+            pin = hashlib.sha256(approved).hexdigest()
+            index.write_bytes(approved)
+            index.chmod(0o400)
+            probe = (b'{"op":"capabilities","protocol":1}\n'
+                     b'{"op":"state","protocol":1,"session":2}\n'
+                     b'{"op":"search","protocol":1,"query":"","limit":32}\n')
+
+            def launch(*args):
+                return subprocess.run([binary, 'listener', view, 'demo', '2', '60',
+                                       '--published', *args], input=probe,
+                                      capture_output=True, timeout=10)
+
+            view.chmod(0o500)
+            try:
+                ok = launch(pin)
+                self.assertEqual(ok.returncode, 0)
+                caps, state, page = map(json.loads, ok.stdout.splitlines())
+                self.assertEqual(caps['result']['scopes'],
+                                 ['catalog.read', 'session.observe', 'audio.read'])
+                self.assertEqual(state['result']['queue'], [])
+                self.assertEqual(page['result']['items'][0]['title'], 'approved')
+                self.assertEqual(list(view.iterdir()), [index])
+                self.assertEqual(index.read_bytes(), approved)
+            finally:
+                view.chmod(0o700)
+            for args in [(), ('invalid',), (pin, '--control'), (pin, '--selected')]:
+                bad = launch(*args)
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertEqual(bad.stdout, b'')
+            (root / 'other-index' / 'library.mpx').replace(index)
+            changed = launch(pin)
+            self.assertNotEqual(changed.returncode, 0)
+            self.assertEqual(changed.stdout, b'')
+            self.assertEqual(list(view.iterdir()), [index])
 
 
 class ContainerLifecycle(unittest.TestCase):

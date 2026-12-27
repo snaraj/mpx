@@ -101,7 +101,7 @@ fn execute() -> Result<()> {
                 "  session N state | session N ACTION [VALUE] --client ID    emit one JSON request"
             );
             println!("    play, pause, next, take, select ID, enqueue ID, seek MS    prior reply on stdin");
-            println!("  listener DIRECTORY LIBRARY SLOT SECONDS [--control|--selected]    local scoped stdio");
+            println!("  listener DIRECTORY LIBRARY SLOT SECONDS [--control|--selected|--published SHA256]    local scoped stdio");
             println!("  intake-transfer SUFFIX LOCK PUBLISHER -- RECEIVER [ARG...]   confirmed copy on stdin");
             #[cfg(target_os = "macos")]
             println!("  output-info     current output formats and rates\n  play-native FILE...     same-format local FLAC on current output");
