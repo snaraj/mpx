@@ -71,11 +71,47 @@ function compare(buffer,bytes){
   return buffer.length;
 }
 
+// After two half-second blocks the nearest time is just early for all
+// four rates. Place distinct PCM24 markers on both sides of that boundary.
+async function linkedMarkers(rolling){
+  for(const rate of [44100,48000,96000,192000]){
+    const first=Math.ceil(.025*rate),frames=rate+33;
+    const ctx=new OfflineAudioContext(2,first+frames+128,rate);
+    const reference=[0,1].map(()=>new Float32Array(ctx.length));
+    async function* blocks(){
+      let pos=first;
+      for(const n of [rate/2,rate/2,33]){
+        const planes=reference.map((target,c)=>{
+          const data=new Float32Array(n);
+          data.set([1/8388608,-1,0,1-1/8388608],0);
+          data[n-1]=-1/8388608;
+          if(c)data.reverse();
+          target.set(data,pos);
+          return data;
+        });
+        pos+=n;
+        yield {planes,frames:n};
+      }
+    }
+    const layout={rate,frames,channels:2,entries:[{first:0,count:frames}]};
+    await new Promise((scheduled,failed)=>{
+      rolling(ctx,layout,ctx.destination,()=>{},blocks,failed,()=>{},{scheduled}).play();
+    });
+    const output=await ctx.startRendering();
+    for(let c=0;c<2;c++){
+      const samples=output.getChannelData(c);
+      const index=samples.findIndex((value,i)=>value!==reference[c][i]);
+      if(index!==-1)throw Error('PCM24 mismatch at '+rate+' Hz, channel '+c+', frame '+index);
+    }
+  }
+}
+
 // Pass this expression to an isolated browser page with networking disabled.
 // The test uses exactly the same prepare() and timeline() as the player.
 function offlineScript(){
   const {files,tracks,pcm}=fixtures();
   return '(async()=>{\n'+source.replace(/^export /gm,'')+'\n'+compare.toString()+'\n'+
+    'await ('+linkedMarkers.toString()+')(rolling);\n'+
     'const bytes=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));\n'+
     'const files='+JSON.stringify(files.map(b=>b.toString('base64')))+'.map(bytes);\n'+
     'const tracks='+JSON.stringify(tracks)+';\n'+
