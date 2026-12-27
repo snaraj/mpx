@@ -75,3 +75,15 @@ Include CPU seconds, peak memory, catalog open, replacement search and warm
 filter latency. A shorter wait can cost more CPU. Run the separate
 `scale_tests::cold_facet_with_audio` check with the synthetic demo to measure
 the first decoded samples during filtering. It does not use an audio device.
+The playback test defaults to 100,000 recordings. Set `MPX_BENCH_ROWS` to
+one of the five sizes above to change it. For example, with the demo in place,
+
+```sh
+MPX_BENCH_ROWS=1000000 .local/scale-tests --exact --ignored scale_tests::cold_facet_with_audio --test-threads=1 --nocapture
+```
+
+Check that one test passed and `playback_rows` equals the requested count.
+The test verifies both the opened catalog and the completed filter count.
+The overlap fields measure the time from filter start to first PCM and from
+first PCM to filter completion. This separate test does not run through the
+memory limits in `tools/scale.py` or change the incremental scan workload.
