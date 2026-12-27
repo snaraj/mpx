@@ -19,7 +19,7 @@ Chrome show it on the MPX tab, Safari does not. MPX Client has its own choice fo
 Home Screen.
 
 They share one drawing, pixel for pixel. Cobalt is the standard icon. It follows light and dark
-with the colors for day and night below. The others keep their colors everywhere.
+with the colors for day and night below. The others look the same in both.
 
 ## Colors
 

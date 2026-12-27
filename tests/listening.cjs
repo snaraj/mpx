@@ -649,6 +649,32 @@ async function iconChoice(browser){
     await group.getByRole('radio',{name:'Cobalt'}).check();
     await used(page,'cobalt',true);
     await used(other,'cobalt',true);
+    // A full storage still answers with the last saved choice. The window keeps its own.
+    const warning=page.getByRole('status').filter({hasText:'Your choice lasts until this window closes.'});
+    await group.getByRole('radio',{name:'Night'}).check();
+    await used(other,'night');
+    await page.evaluate(()=>{
+      window.fullStorage=Storage.prototype.setItem;
+      Storage.prototype.setItem=()=>{throw new DOMException('','QuotaExceededError');};
+    });
+    await group.getByRole('radio',{name:'Silver'}).check();
+    await warning.waitFor();
+    const unsaved=await used(page,'silver');
+    for(const again of [()=>page.evaluate(()=>dispatchEvent(new Event('focus'))),
+      ()=>page.evaluate(()=>dispatchEvent(new StorageEvent('storage',{key:'mpx.icon.v1'}))),
+      ()=>page.click('#soundClose').then(()=>show(page))]){
+      await again();
+      await page.waitForTimeout(100);
+      assert.equal(await used(page,'silver'),unsaved,'A window lost the icon it could not save');
+      await warning.waitFor();
+    }
+    await used(other,'night');
+    await page.evaluate(()=>{Storage.prototype.setItem=window.fullStorage;});
+    await group.getByRole('radio',{name:'Graphite'}).check();
+    await warning.waitFor({state:'detached'});
+    await used(other,'graphite');
+    await page.evaluate(()=>dispatchEvent(new Event('focus')));
+    await used(page,'graphite');
     await page.evaluate(()=>localStorage.setItem('mpx.icon.v1','constructor'));
     await page.reload();
     await show(page);
@@ -658,7 +684,7 @@ async function iconChoice(browser){
     await show(page);
     await group.getByRole('radio',{name:'Silver'}).check();
     await used(page,'silver');
-    await page.getByRole('status').filter({hasText:'Your choice lasts until this window closes.'}).waitFor();
+    await warning.waitFor();
     assert.equal(await page.evaluate(()=>window.__blockedDirective||''),'');
   }finally{await context.close();}
 }

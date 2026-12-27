@@ -98,7 +98,7 @@ export function picture(name){
   return image;
 }
 
-let current='cobalt',url;
+let current='cobalt',unsaved=false,url;
 const link=document.querySelector('link[rel=icon]'),original=link?.getAttribute('href');
 function show(){
   if(url)URL.revokeObjectURL(url);
@@ -109,12 +109,14 @@ function show(){
 }
 
 // Choose an icon, or only ask for the one in use. Returns that icon and
-// whether it will still be there next time.
+// whether it will still be there next time. A choice that could not be saved
+// stays with this window until one can be.
 export async function choose(name){
   if(app)return [current=await window.webkit.messageHandlers.mpx.postMessage(name?'icon:'+name:'icon'),true];
   let kept=true;
   try{
-    if(name)localStorage.setItem(key,name);
+    if(name){unsaved=true;localStorage.setItem(key,name);unsaved=false;}
+    else if(unsaved)kept=false;
     else name=localStorage.getItem(key)??'cobalt';
   }catch{kept=false;}
   if(name&&Object.hasOwn(icons,name)&&name!==current){current=name;show();}
