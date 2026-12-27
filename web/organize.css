@@ -21,6 +21,16 @@
   font:500 clamp(36px,4vw,46px)/1.04 'Iowan Old Style','Palatino Linotype',Georgia,serif;
   letter-spacing:-.045em;
 }
+/* Keep Close beside the scrolling counts, sized by the button itself. */
+#panel[open]:has(.org-coverage) {
+  display:flex;
+  flex-direction:row-reverse;
+  align-items:start;
+  gap:8px;
+}
+#panel:has(.org-coverage)>form[method=dialog] {flex:none}
+#panel:has(.org-coverage)>#body {flex:1;min-width:0}
+#panel:has(.org-coverage) #panel-title {margin-inline-end:0}
 .organize {
   --book:'Iowan Old Style','Palatino Linotype',Georgia,serif;
   --wash:#eceae1;
@@ -80,6 +90,7 @@
 .organize .org-coverage-status {flex:1 1 185px;color:var(--quiet)}
 .organize .org-report {
   display:grid;
+  container-type:inline-size;
   grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));
   gap:14px 28px;
   margin:4px 0 16px;
@@ -94,6 +105,12 @@
 }
 .organize .org-report dt {text-transform:none;color:var(--quiet)}
 .organize .org-report dd {font:13px/1.4 var(--mono);font-variant-numeric:tabular-nums;text-align:end}
+/* Stack labels and counts when large text leaves too few digits per line. */
+@container (width < 12em) {
+  .organize .org-report dl {grid-template-columns:minmax(0,1fr);gap:3px}
+  .organize .org-report dd {text-align:start}
+  .organize .org-report dt:not(:first-child) {margin-block-start:9px}
+}
 .organize .org-search {flex:1 1 48%;position:relative}
 .organize .org-search::before,.organize .org-search::after {
   content:"";

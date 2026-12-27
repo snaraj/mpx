@@ -75,6 +75,25 @@ async function coverageView(p,root,action) {
   const size = async width => {
     await p.setViewportSize({width,height:660});
     assert(await p.locator('#panel').evaluate(d=>d.scrollWidth<=d.clientWidth+1));
+    // A sticky control can hide a number even when both fit the panel.
+    // Scroll each value past Close, including the last reachable position.
+    assert(await view.evaluate(section=>{
+      const panel = section.closest('dialog');
+      const close = panel.querySelector('form[method=dialog] button');
+      const box = () => close.getBoundingClientRect();
+      const center = r => (r.top+r.bottom)/2;
+      const top = panel.scrollTop, target = center(box());
+      const values = [...section.querySelectorAll('dd')];
+      if (values.length!==19) return false;
+      try {
+        return values.every(value=>{
+          panel.scrollTop += center(value.getBoundingClientRect())-target;
+          const button = box(), r = value.getBoundingClientRect();
+          return document.elementFromPoint((button.left+button.right)/2,center(button))===close &&
+            (r.right<=button.left || r.left>=button.right || r.bottom<=button.top || r.top>=button.bottom);
+        });
+      } finally { panel.scrollTop = top; }
+    }),'Close must remain visible and clear of coverage values');
   };
   const previous = p.viewportSize();
   await trigger.press('Enter');
@@ -95,6 +114,24 @@ async function coverageView(p,root,action) {
   await check('Songwriter','Not reported');
   await check('Producer','Not reported');
   await check('Plain among sidecars','3 of 4');
+  await size(320);
+  // A long count can fit the full width yet split inside a two-column row.
+  const tracks = 1048576;
+  const large = {...snapshot,tracks,lyrics_none:tracks-snapshot.lyrics_any};
+  await selected(Buffer.from(JSON.stringify(large)),'Snapshot loaded');
+  assert(await view.evaluate((section,total)=>{
+    const report = section.querySelector('.org-report');
+    report.style.fontSize = '28px';
+    for (const value of report.querySelectorAll('dd')) value.style.fontSize = '26px';
+    const text = report.querySelector('dd').firstChild;
+    const digits = total.toLocaleString(), start = text.data.indexOf(digits);
+    if (start<0) return false;
+    const range = document.createRange();
+    range.setStart(text,start);
+    range.setEnd(text,start+digits.length);
+    return range.getClientRects().length===1;
+  },tracks),'Keep a large total together when it fits across the report');
+  await size(320);
   await selected(Buffer.from(JSON.stringify({...snapshot,name:'private-marker'})),'Invalid snapshot');
   assert.equal(await view.locator('dd').count(),0);
   await selected(Buffer.from(JSON.stringify(snapshot).padEnd(4097)),'too large');
@@ -135,7 +172,10 @@ async function coverageView(p,root,action) {
   await trigger.press('Space');
   await notice.filter({hasText:'No snapshot selected'}).waitFor();
   assert.equal(await view.locator('dd').count(),0);
-  await action('close-coverage').click();
+  await p.keyboard.press('Shift+Tab');
+  assert(await action('close-coverage').evaluate(b=>b===document.activeElement));
+  await p.keyboard.press('Enter');
+  assert(await trigger.evaluate(b=>b===document.activeElement));
   await p.setViewportSize(previous);
   assert(await p.locator('audio').evaluate(a=>a.paused));
 }
@@ -154,7 +194,8 @@ async function localMetadata(engine) {
       if (url===origin+'/') return route.fulfill({contentType:'text/html',body:
         '<!doctype html><link rel="stylesheet" href="/style.css">'+
         '<link rel="stylesheet" href="/organize.css"><link rel="stylesheet" href="/explore.css">'+
-        '<audio></audio><dialog id="panel"></dialog>'});
+        '<audio></audio><dialog id="panel"><form method="dialog"><button aria-label="Close">×</button></form>'+
+        '<div id="body"><h2 id="panel-title">Organize</h2></div></dialog>'});
       for (const file of ['organize.js','explore.js','style.css','organize.css','explore.css']) {
         if (url===origin+'/'+file) return route.fulfill({path:require.resolve('../web/'+file)});
       }
@@ -166,10 +207,12 @@ async function localMetadata(engine) {
       const {organize} = await import('/organize.js');
       const panel = document.querySelector('#panel'), rows = [];
       const el = (tag,text,cls) => Object.assign(document.createElement(tag),{textContent:text,className:cls||''});
-      const button = (text,onclick) => Object.assign(el('button',text),{onclick});
+      // Match the explicit keyboard stops on static and new buttons in app.js.
+      panel.querySelector('button').tabIndex = 0;
+      const button = (text,onclick) => Object.assign(el('button',text),{onclick,tabIndex:0});
       panel.showModal();
       window.calls = [];
-      organize({el,button,panel:()=>panel,items:()=>rows,call:async (op,req)=>{
+      organize({el,button,panel:()=>panel.querySelector('#body'),items:()=>rows,call:async (op,req)=>{
         window.calls.push(req.edit ? 'write' : op);
         return {revision:'fixture',total:0,fields:[],values:[],catalog_generation:'0'.repeat(64),ids:[],versions:[],next:null};
       }})();
@@ -179,7 +222,12 @@ async function localMetadata(engine) {
     assert(before.length && before.every(op=>op==='organize'));
     await coverageView(page,root,name=>root.locator('[data-action="'+name+'"]'));
     assert.deepEqual(await page.evaluate(()=>window.calls),before);
-    await page.locator('#panel').evaluate(panel=>panel.close());
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Shift+Tab');
+    await page.keyboard.press('Shift+Tab');
+    assert(await page.getByRole('button',{name:'Close',exact:true}).evaluate(b=>b===document.activeElement));
+    await page.keyboard.press('Enter');
+    await page.locator('#panel').waitFor({state:'hidden'});
     await page.setViewportSize({width:320,height:660});
     await require('./lyric-versions.cjs').lyricVersions(page);
     assert.deepEqual(unexpected,[]);
