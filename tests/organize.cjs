@@ -115,6 +115,23 @@ async function coverageView(p,root,action) {
   await check('Producer','Not reported');
   await check('Plain among sidecars','3 of 4');
   await size(320);
+  // A long count can fit the full width yet split inside a two-column row.
+  const tracks = 1048576;
+  const large = {...snapshot,tracks,lyrics_none:tracks-snapshot.lyrics_any};
+  await selected(Buffer.from(JSON.stringify(large)),'Snapshot loaded');
+  assert(await view.evaluate((section,total)=>{
+    const report = section.querySelector('.org-report');
+    report.style.fontSize = '28px';
+    for (const value of report.querySelectorAll('dd')) value.style.fontSize = '26px';
+    const text = report.querySelector('dd').firstChild;
+    const digits = total.toLocaleString(), start = text.data.indexOf(digits);
+    if (start<0) return false;
+    const range = document.createRange();
+    range.setStart(text,start);
+    range.setEnd(text,start+digits.length);
+    return range.getClientRects().length===1;
+  },tracks),'Keep a large total together when it fits across the report');
+  await size(320);
   await selected(Buffer.from(JSON.stringify({...snapshot,name:'private-marker'})),'Invalid snapshot');
   assert.equal(await view.locator('dd').count(),0);
   await selected(Buffer.from(JSON.stringify(snapshot).padEnd(4097)),'too large');
