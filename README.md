@@ -1,6 +1,11 @@
 # MPX 0.4.0
 
-[Five-minute start and illustrated guide](docs/guide.html) · [Updates](docs/updates.md) · [Session CLI](docs/continuity.md#agent-cli) · [Local listener](docs/listener.md) · [Playback options](docs/project.md)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/icon/wizard-night.gif">
+  <img src="docs/icon/wizard-day.gif" width="256" height="256" alt="A pixel art wizard in a tall hat. Quavers rise from his pipe, grow and drift apart like smoke.">
+</picture>
+
+[Five-minute start and illustrated guide](docs/guide.html) · [Updates](docs/updates.md) · [Session CLI](docs/continuity.md#agent-cli) · [Local listener](docs/listener.md) · [Playback options](docs/project.md) · [The wizard](docs/icon.md)
 
 For screenshots and the silent walkthrough, unpack the matching guide ZIP and open index.html. The source template references captures generated at release time.
 

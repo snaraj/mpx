@@ -25,7 +25,7 @@ CI, recording selection, ownership, transfers and verification. Linked inputs
 are refused. Review new public files and update the manifest before relying
 on coverage. In a Git checkout the manifest must exactly match tracked paths. Never add private files, generated assets or credentials. The only generated
 assets allowed are the icon files that the manifest names one by one. The tests compare
-the drawn ones with their sources.
+the drawn ones with [their sources](icon.md#change-him).
 
 Gitleaks scans only those copies using default rules, full redaction and no
 inline exceptions. The snapshot has no Git history, credentials, local index,

@@ -1,9 +1,9 @@
-"""Rebuild the MPX wizard's pictures from the files people edit.
+"""Rebuild the MPX wizard's pictures and color table from the files people edit.
 
 python3 tools/icon.py           write everything again
 python3 tools/icon.py --check   write nothing, fail if anything is out of date
 
-People edit these files in docs/icon.
+People edit these files in docs/icon. See docs/icon.md.
   colors.tokens.json   every color once, and which part takes it
   wizard.txt           the small drawings, one letter for each pixel
   wizard-day.png       the detailed drawing at its true size, by day
@@ -16,14 +16,23 @@ import struct
 import sys
 import zlib
 from pathlib import Path
+from statistics import median
 
 ROOT = Path(__file__).resolve().parents[1]
 COLORS = "docs/icon/colors.tokens.json"
 LETTERS = "docs/icon/wizard.txt"
+PAGE = "docs/icon.md"
+SWATCHES = "docs/icon/palette.svg"
 VENDOR = "io.github.snaraj.mpx"
 PAINTED = ("docs/icon/wizard-day.png", "docs/icon/wizard-night.png",
            "docs/icon/wizard-day.gif", "docs/icon/wizard-night.gif")
 SKY = ("sky-top", "sky-upper", "sky", "sky-lower", "sky-bottom")
+TABLE = (("Sky, top", "sky-top"), ("Sky", "sky"), ("Sky, bottom", "sky-bottom"),
+         ("Hat", "hat"), ("Hat, lit", "hat-lit"), ("Hat, in shade", "hat-shade"),
+         ("Hat band", "band"), ("Hair and beard", "beard"), ("Moustache", "moustache"),
+         ("Nose", "nose"), ("Pipe", "pipe"), ("Ember", "ember"), ("Quavers and smoke", "quaver"))
+# The parts people must recognize, and the outline that sets some of them apart.
+STAND_OUT = {"hat": None, "band": None, "beard": "beard-edge", "moustache": "beard-edge", "pipe": None, "quaver": None}
 
 
 def brightness(color):
@@ -208,6 +217,70 @@ def paint_gif(data, palette):
     return data[:13] + bytes.fromhex("".join(colors)) + b"!\xfe" + blocks + b"\0" + frames, used
 
 
+def swatches(palette):
+    """Every color as a square in one picture. A link can ask for one by name."""
+    rows, squares = {}, []
+    for name, color in palette.items():
+        row = rows.setdefault(name.split(".")[0], [])
+        x, y = 16 * len(row), 16 * (len(rows) - 1)
+        row.append(name)
+        squares.append(f'<view id="{name.replace(".", "-")}" viewBox="{x} {y} 16 16"/>'
+                       f'<rect x="{x + .5}" y="{y + .5}" width="15" height="15" rx="3" fill="#{color}" '
+                       'stroke="#808080" stroke-opacity=".5"/>')
+    size = f"{16 * max(map(len, rows.values()))} {16 * len(rows)}"
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 {size}">\n'
+            + "\n".join(squares) + "\n</svg>\n")
+
+
+def contrast(one, other):
+    """The contrast ratio of WCAG 2.2, from 1 to 21."""
+    dark, bright = sorted((brightness(one), brightness(other)))
+    return (bright + .05) / (dark + .05)
+
+
+def behind(x, y, size):
+    """The tone of the sky at a pixel. It runs from the top right to the bottom left."""
+    way = (.82 * y + .3 * (size - 1 - x)) / (1.12 * (size - 1)) * 4.6 - .1
+    return SKY[min(4, int(way + .25))]
+
+
+def table(text, palette, looks, parts, drawings):
+    """The color table of docs/icon.md, with every shade and the contrasts folded below."""
+    def show(name):
+        # On GitHub only kbd keeps a square and its code on one line.
+        square = f'<img src="icon/palette.svg#{name.replace(".", "-")}" alt="{name}" align="absmiddle">'
+        return f"<kbd>{square}&nbsp;#{palette[name].upper()}</kbd>"
+
+    letters, size = {part: letter for letter, part in parts.items()}, max(drawings)
+    out = ["| Part | Day | Night |", "|---|---|---|"]
+    out += [f"| {label} | {show(looks['day'][part])} | {show(looks['night'][part])} |" for label, part in TABLE]
+    out += ["", "<details>", f"<summary>All {len(palette)} colors from dark to light, and their contrast</summary>",
+            "", "| Used for | Colors |", "|---|---|"]
+    for group, colors in json.loads(text)["palette"].items():
+        if group[0] != "$":
+            shades = " ".join(show(name) for name in palette if name.split(".")[0] == group)
+            out.append(f"| {colors['$description']} | {shades} |")
+    out += ["", "Contrast with the sky right behind each part, or with its own outline where that is stronger.",
+            "WCAG 2.2 asks for 3 in graphics that people must recognize, and exempts logos.",
+            "", "| Part | Day | Night |", "|---|---|---|"]
+    for label, part in TABLE:
+        if part in STAND_OUT:
+            spots = [(x, y) for y, row in enumerate(drawings[size]) for x, letter in enumerate(row)
+                     if letter == letters[part]]
+            ratios = [max(median(contrast(palette[look[part]], palette[look[behind(x, y, size)]]) for x, y in spots),
+                          contrast(palette[look[part]], palette[look[STAND_OUT[part] or part]]))
+                      for look in (looks["day"], looks["night"])]
+            out.append(f"| {label} | {ratios[0]:.1f} | {ratios[1]:.1f} |")
+    return "\n".join([*out, "", "</details>"])
+
+
+def between(text, first, last, new):
+    """Replace what stands between two marks."""
+    if text.count(first) != 1 or text.count(last) != 1:
+        raise ValueError(f"Expected one {first!r} and one {last!r}")
+    return text[:text.index(first) + len(first)] + new + text[text.index(last):]
+
+
 def build(root=ROOT):
     """Return every file this script looks after, the way it should be."""
     text, palette, looks, _ = read_colors((root / COLORS).read_text(encoding="utf-8"))
@@ -225,6 +298,9 @@ def build(root=ROOT):
         used.update(colors)
     if set(palette) - used:
         raise ValueError(f"Nothing uses {', '.join(sorted(set(palette) - used))}. Remove it from {COLORS}")
+    files[SWATCHES] = swatches(palette).encode()
+    files[PAGE] = between((root / PAGE).read_text(encoding="utf-8"), "<!-- tools/icon.py writes this table -->\n",
+                          "\n<!-- end of the table -->", table(text, palette, looks, parts, drawings)).encode()
     return files
 
 

@@ -1,4 +1,4 @@
-"""Keep the wizard's pictures in step with their sources."""
+"""Keep the wizard's pictures, color table and page in step with their sources."""
 from functools import cache
 import json
 from pathlib import Path
@@ -86,7 +86,7 @@ class Icon(unittest.TestCase):
         start = self.files[moving].index(b"!\xf9\x04")
         self.assertEqual(files[moving][start:], self.files[moving][start:], "No frame may change")
         color = new[self.looks["anywhere"]["hat"]].encode()
-        for name in (icon.COLORS,):
+        for name in (icon.SWATCHES, icon.PAGE, icon.COLORS):
             self.assertIn(color, files[name].lower(), name)
 
     def test_a_drawing_from_any_editor(self):
@@ -107,6 +107,10 @@ class Icon(unittest.TestCase):
         for new, message in ((row[1:], "16 rows of 16"), ("?" + row[1:], r"uses \?")):
             with self.assertRaisesRegex(ValueError, message):
                 icon.read_letters(text.replace(f"\n{row}\n", f"\n{new}\n"))
+
+    def test_every_square_exists(self):
+        squares = set(re.findall(r'<view id="([\w-]+)"', self.files[icon.SWATCHES].decode()))
+        self.assertEqual(set(re.findall(r"palette\.svg#([\w-]+)", self.files[icon.PAGE].decode())), squares)
 
 
 if __name__ == "__main__":
