@@ -349,6 +349,92 @@ fn check_ids(page: &Value, row: impl Fn(usize) -> usize, more: bool) -> Result<(
     Ok(())
 }
 
+// Keep row order independent of file order. Optionally force a serial tail
+// or a rejected metadata row in the middle of a checked batch.
+fn facet_fixture(dir: &Path, wide: bool, invalid: bool) -> Result<()> {
+    let mut bytes = b"MPXIDX02".to_vec();
+    frame(&mut bytes, r#"{"identity":"synthetic","root":"."}"#)?;
+    bytes.extend_from_slice(&200u64.to_le_bytes());
+    for i in (0..200).rev() {
+        let mut row = record(i, false);
+        if wide && i == 117 {
+            row = row.replace(
+                r#""words":""#,
+                &format!(r#""words":"{}"#, "x".repeat(65536)),
+            );
+            assert!(row.len() > 65536);
+        }
+        if invalid && i == 5 {
+            row = row.replace(r#""tags":{"#, r#""tags":false,"extra":{"#);
+        }
+        frame(&mut bytes, &row)?;
+    }
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    storage::store(&dir.join("library.mpx"), &bytes)
+}
+
+#[test]
+fn facet_batches_preserve_full_replies_and_handle_large_rows() -> Result<()> {
+    let dir = Temp::new()?;
+    for wide in [false, true] {
+        facet_fixture(&dir.0, wide, false)?;
+        let serial = Engine::open(&dir.0)?;
+        let overlap = Engine::open(&dir.0)?;
+        serial.prime_facets(false)?;
+        overlap.prime_facets(true)?;
+        for field in ["artist", "genre", "subgenre", "title", "edition"] {
+            for after in (0..200).step_by(FACET_PAGE) {
+                let req = facet(field, vec![], after);
+                let page = overlap.request(&req)?;
+                assert_eq!(page, serial.request(&req)?);
+                check_ids(&page, |i| after + i, after + FACET_PAGE < 200)?;
+                assert_eq!(number(&page, "total")?, 200);
+                match field {
+                    "artist" => assert_eq!(group(&page, "Guest ensemble")?, 20),
+                    "genre" => check_genre(&page, 200)?,
+                    "subgenre" => assert_eq!(group(&page, "")?, 40),
+                    _ => (),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn facet_batches_stop_at_the_first_failure_and_recover_on_replacement() -> Result<()> {
+    let dir = Temp::new()?;
+    let path = dir.0.join("library.mpx");
+    // Row 5 alone exercises a consumer failure while the producer still has
+    // more batches to send. With a second fault, the earlier error must win.
+    for (invalid, damage) in [
+        (false, Some("T000170")),
+        (true, None),
+        (true, Some("T000009")),
+    ] {
+        facet_fixture(&dir.0, false, invalid)?;
+        let serial = Engine::open(&dir.0)?;
+        let overlap = Engine::open(&dir.0)?;
+        // Damage a later frame in the same file after opening both engines.
+        if let Some(needle) = damage {
+            let mut bytes = fs::read(&path).map_err(|_| IO)?;
+            let pos = bytes
+                .windows(needle.len())
+                .position(|b| b == needle.as_bytes())
+                .unwrap();
+            bytes[pos] = b'X';
+            fs::write(&path, bytes).map_err(|_| IO)?;
+        }
+        let expected = if invalid { "invalid" } else { "changed" };
+        assert_eq!(serial.prime_facets(false), Err(expected));
+        assert_eq!(overlap.prime_facets(true), Err(expected));
+        assert_eq!(overlap.prime_facets(true), Err(expected));
+        facet_fixture(&dir.0, false, false)?;
+        check_genre(&overlap.request(&facet("genre", vec![], 0))?, 200)?;
+    }
+    Ok(())
+}
+
 fn browse_samples(b: &Benchmark, db: &Engine) -> Result<()> {
     // The first sample is the first request after open. Keep the native
     // shelf projection separate from the ordinary 200-record first page.
