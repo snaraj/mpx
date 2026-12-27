@@ -830,6 +830,7 @@ impl Index {
             vocabulary: vocab.words,
         })
     }
+    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
     fn facet_frames(&self, from: usize) -> impl Iterator<Item = Result<Frame>> + '_ {
         // Reuse one private read-ahead buffer for adjacent frames. Sequence
         // order can differ from physical order after a move or a rescan.
@@ -847,6 +848,7 @@ impl Index {
         })
     }
 
+    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
     fn send_facet_batches(&self, tx: std::sync::mpsc::SyncSender<Vec<Result<V>>>) -> Result<()> {
         // The rendezvous channel queues nothing. Bound each side by both
         // serialized bytes and row count. Decoded JSON can occupy more.
@@ -876,7 +878,8 @@ impl Index {
         tx.send(batch).map_err(|_| IO)
     }
 
-    fn build_facets(&self, overlap: bool) -> Result<crate::organize::Organizer> {
+    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+    fn build_facets(&self) -> Result<crate::organize::Organizer> {
         let mut facets = crate::organize::Organizer::for_snapshot(&self.generation, &self.stamp);
         let mut add = |row: &Row, value: V| {
             facets.add(
@@ -886,23 +889,21 @@ impl Index {
             )
         };
         let mut consumed = 0;
-        if overlap {
-            std::thread::scope(|scope| -> Result<()> {
-                let (tx, rx) = std::sync::mpsc::sync_channel(0);
-                let worker = std::thread::Builder::new()
-                    .spawn_scoped(scope, move || self.send_facet_batches(tx));
-                // If spawning fails, the serial path takes the whole index.
-                if let Ok(worker) = worker {
-                    // Dropping the receiver on error unblocks a pending send.
-                    for value in rx.into_iter().flatten() {
-                        add(&self.rows[consumed], value?)?;
-                        consumed += 1;
-                    }
-                    worker.join().map_err(|_| IO)??;
+        std::thread::scope(|scope| -> Result<()> {
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, move || self.send_facet_batches(tx));
+            // If spawning fails, the serial path takes the whole index.
+            if let Ok(worker) = worker {
+                // Dropping the receiver on error unblocks a pending send.
+                for value in rx.into_iter().flatten() {
+                    add(&self.rows[consumed], value?)?;
+                    consumed += 1;
                 }
-                Ok(())
-            })?;
-        }
+                worker.join().map_err(|_| IO)??;
+            }
+            Ok(())
+        })?;
         if consumed < self.rows.len() {
             for (row, frame) in self.rows[consumed..]
                 .iter()
@@ -915,6 +916,7 @@ impl Index {
         Ok(facets)
     }
 
+    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
     fn overlap_facets(rows: usize, available: impl FnOnce() -> Option<usize>) -> bool {
         // Transferring parsed rows between threads slowed the first filter
         // on Linux ARM64. Enable it only on the measured faster target.
@@ -923,17 +925,51 @@ impl Index {
             && available().is_some_and(|n| n >= 3)
     }
 
+    #[inline]
+    fn build_serial_facets(&self) -> Result<crate::organize::Organizer> {
+        let mut facets = crate::organize::Organizer::for_snapshot(&self.generation, &self.stamp);
+        // Reuse a single bounded read-ahead buffer for adjacent frames.
+        // Out-of-order seq values are legal. Never use the physical
+        // order instead of catalog order or share a seek cursor.
+        let mut stream = BufReader::with_capacity(128 * 1024, Cursor(&self.file, 0));
+        let mut next = 0;
+        for row in &self.rows {
+            let frame = if row.offset == next || next == 0 {
+                if next == 0 {
+                    stream.get_mut().1 = row.offset;
+                }
+                let frame = read_frame(&mut stream, None)?;
+                next = row.offset + (frame.marker.len() + frame.bytes.len()) as u64;
+                frame
+            } else {
+                frame_at(&self.file, row.offset)?
+            };
+            let value = parse(&frame.bytes)?;
+            facets.add(
+                &row.id,
+                value.get("data").ok_or(IO)?,
+                value.get("tags").ok_or(IO)?,
+            )?;
+        }
+        facets.share_cache(&self.edits);
+        Ok(facets)
+    }
+
     fn organizer(&self) -> Result<&crate::organize::Organizer> {
         self.facets
             .get_or_init(|| {
-                let overlap = Self::overlap_facets(self.rows.len(), || {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                if Self::overlap_facets(self.rows.len(), || {
                     std::thread::available_parallelism().ok().map(|n| n.get())
-                });
-                self.build_facets(overlap)
+                }) {
+                    return self.build_facets();
+                }
+                self.build_serial_facets()
             })
             .as_ref()
             .map_err(|e| *e)
     }
+
     fn media(&self) -> Result<Root> {
         Root::bind(&self.root, Some(&self.identity))
     }
@@ -2178,7 +2214,13 @@ impl Engine {
         let index = self.current.lock().map_err(|_| IO)?;
         index
             .facets
-            .get_or_init(|| index.build_facets(overlap))
+            .get_or_init(|| {
+                if overlap {
+                    index.build_facets()
+                } else {
+                    index.build_serial_facets()
+                }
+            })
             .as_ref()
             .map(|_| ())
             .map_err(|e| *e)
