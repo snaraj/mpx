@@ -1339,6 +1339,10 @@ impl Organizer {
     }
 
     fn facet(&self, state: &Overlay, selection: &Selection, view: &View) -> Value {
+        // A miss cannot contribute a bucket. Do not evict a useful ranking.
+        if selection.total == 0 {
+            return Value::Array(Vec::new());
+        }
         let hit = |b: &Buckets| {
             b.revision == selection.revision && b.field == view.field && b.find == view.find
         };
@@ -1979,6 +1983,90 @@ mod tests {
         );
         assert_eq!(org.fields["genre"].incomplete, [1]);
         assert!(org.cache.lock().unwrap().stamp.is_empty());
+    }
+
+    #[test]
+    fn empty_selections_preserve_rankings_without_losing_query_identity() -> Result<()> {
+        let dir = Temp::new();
+        let org = index();
+        let request = |q| org.request(&dir.0, &q);
+        let order = || {
+            org.buckets
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|b| b.field.clone())
+                .collect::<Vec<_>>()
+        };
+        let first = request(view("title"))?;
+        for field in ["genre", "artist", "year"] {
+            request(view(field))?;
+        }
+        let warm = ["title", "genre", "artist", "year"];
+        assert_eq!(order(), warm);
+        let mut absent = view("title");
+        put(&mut absent, "query", "absent".into());
+        let mut previous = None;
+        for mut req in [absent.clone(), with_filter("genre", "is", "absent")] {
+            put(&mut req, "after", 1usize.into());
+            let miss = request(req.clone())?;
+            assert_eq!(miss.get("total"), Some(&0usize.into()));
+            assert_eq!(miss.get("next"), Some(&Value::Null));
+            for key in ["ids", "values"] {
+                assert_eq!(miss.get(key), Some(&Value::Array(Vec::new())));
+            }
+            assert_eq!(order(), warm);
+            let revision = text(&miss, "revision")?.to_owned();
+            assert_ne!(previous.as_ref(), Some(&revision));
+            previous = Some(revision);
+            put(&mut req, "after", 0usize.into());
+            assert_eq!(request(req)?, miss);
+        }
+        for (key, value) in [
+            ("after", parse("-1")),
+            ("after", parse("1.5")),
+            ("after", true.into()),
+            ("after", "1".into()),
+            ("limit", 0usize.into()),
+            ("limit", 201usize.into()),
+            ("query", Value::Null),
+            ("find", true.into()),
+            ("filters", "invalid".into()),
+        ] {
+            let mut invalid = absent.clone();
+            put(&mut invalid, key, value);
+            assert_eq!(request(invalid), Err(BAD), "{key}");
+            assert_eq!(order(), warm);
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            let mut far = absent.clone();
+            put(&mut far, "after", parse("18446744073709551615"));
+            assert_eq!(request(far)?, request(absent.clone())?);
+            assert_eq!(order(), warm);
+        }
+        // An empty page can still belong to a nonempty selection.
+        let mut page = view("title");
+        put(&mut page, "after", 3usize.into());
+        let end = request(page.clone())?;
+        assert_eq!(end.get("ids"), Some(&Value::Array(Vec::new())));
+        assert_eq!(end.get("values"), first.get("values"));
+        put(&mut page, "after", 1usize.into());
+        assert_eq!(request(page)?.get("ids"), Some(&parse(r#"["b","c"]"#)));
+        request(view("album_artist"))?;
+        assert_eq!(order(), ["artist", "year", "title", "album_artist"]);
+        let old = request(absent.clone())?;
+        let change = edit(&view("title"), &first, "title", "set", &["Absent"]);
+        request(change.clone())?;
+        let fresh = request(absent)?;
+        assert_ne!(fresh.get("revision"), old.get("revision"));
+        assert_eq!(fresh.get("total"), Some(&3usize.into()));
+        assert_eq!(
+            fresh.get("values"),
+            Some(&parse(r#"[{"value":"Absent","count":3}]"#))
+        );
+        assert_eq!(request(change), Err(CHANGED));
+        Ok(())
     }
 
     #[test]
