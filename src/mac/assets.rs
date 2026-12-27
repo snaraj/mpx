@@ -42,6 +42,7 @@ pub(super) fn get(
         "insights.css" => (CSS, Cow::Borrowed(include_str!("../../web/insights.css"))),
         "sound.css" => (CSS, Cow::Borrowed(include_str!("../../web/sound.css"))),
         "guide.js" => (JS, Cow::Borrowed(include_str!("../../web/guide.js"))),
+        "icons.js" => (JS, Cow::Borrowed(include_str!("../../web/icons.js"))),
         "history.js" => (JS, Cow::Borrowed(include_str!("../../web/history.js"))),
         "insights.js" => (JS, Cow::Borrowed(include_str!("../../web/insights.js"))),
         "sound.js" => (JS, Cow::Borrowed(include_str!("../../web/sound.js"))),
@@ -323,7 +324,7 @@ mod tests {
             assert!(!get(path, Source::Hosted, false).unwrap().1.is_empty());
         }
         let sound = get("sound.js", Source::Hosted, false).unwrap().1;
-        for path in ["profiles.js", "dsp.js", "guide.js"] {
+        for path in ["profiles.js", "dsp.js", "guide.js", "icons.js"] {
             assert!(sound.contains(&format!("'./{path}'")));
             for source in [Source::Hosted, Source::Folder] {
                 let url = format!("{}{path}", source.document());

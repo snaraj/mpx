@@ -93,6 +93,41 @@ unsafe fn live_frame(view: Id, frame: Id) -> Option<(Source, bool)> {
     Some((source, both))
 }
 
+// The icons people can choose in Settings. Cobalt is the icon of the app itself
+// and follows the icon style of the Mac. The others are pictures in the bundle.
+const ICONS: [&str; 6] = ["cobalt", "night", "silver", "graphite", "amethyst", "ultraviolet"];
+
+fn known_icon(name: &str) -> Option<&'static str> {
+    ICONS.into_iter().find(|known| *known == name)
+}
+
+/// Without a picture the Dock returns to the icon of the app itself.
+unsafe fn show_icon(name: &str) {
+    let image = msg!(Id,class(c"NSImage"),c"imageNamed:",Id=>string(&format!("icon-{name}")));
+    msg!((),application(),c"setApplicationIconImage:",Id=>image);
+}
+
+/// The icon in use. One preference serves every window and both sources.
+unsafe fn chosen_icon() -> &'static str {
+    let saved = msg!(Id,msg!(Id,class(c"NSUserDefaults"),c"standardUserDefaults"),c"stringForKey:",Id=>string("icon"));
+    text(saved, 16)
+        .and_then(|name| known_icon(&name))
+        .unwrap_or(ICONS[0])
+}
+
+unsafe fn choose_icon(name: &str) {
+    let settings = msg!(Id, class(c"NSUserDefaults"), c"standardUserDefaults");
+    msg!((),settings,c"setObject:forKey:",Id=>string(name),Id=>string("icon"));
+    show_icon(name);
+}
+
+unsafe extern "C" fn launched(_: Id, _: Id, _: Id) {
+    let name = chosen_icon();
+    if name != ICONS[0] {
+        show_icon(name);
+    }
+}
+
 fn request_tag(raw: &str) -> Option<u32> {
     if raw.is_empty()
         || raw.len() > 10
@@ -128,6 +163,17 @@ unsafe extern "C" fn message(delegate: Id, _: Id, _: Id, message: Id, block: Id)
         "interface_error" => event("interface_error"),
         "playing" => event("playing"),
         "media_error" => event("media_error"),
+        _ if body == "icon" || body.starts_with("icon:") => {
+            if let Some(name) = body.strip_prefix("icon:") {
+                let Some(name) = known_icon(name) else {
+                    reply(block, None);
+                    return;
+                };
+                choose_icon(name);
+            }
+            reply(block, Some(chosen_icon()));
+            return;
+        }
         _ if body.starts_with("cancel:") => {
             let Some(tag) = request_tag(&body[7..]) else {
                 reply(block, None);
@@ -502,6 +548,12 @@ unsafe fn delegate() -> Result<Id> {
     method(cls, c"windowWillClose:", close as *const (), c"v@:@")?;
     method(
         cls,
+        c"applicationDidFinishLaunching:",
+        launched as *const (),
+        c"v@:@",
+    )?;
+    method(
+        cls,
         c"applicationWillTerminate:",
         terminating as *const (),
         c"v@:@",
@@ -655,6 +707,16 @@ mod tests {
             .contains("\"source\":\"hosted\""));
         for raw in ["1", "11001", "100\n", "1\u{0}01", "true", "éé"] {
             assert_eq!(sample(Source::Hosted, raw), None);
+        }
+    }
+
+    #[test]
+    fn only_the_six_icons_have_a_name() {
+        for name in ICONS {
+            assert_eq!(known_icon(name), Some(name));
+        }
+        for bad in ["", "Night", "night ", "night\n", "../night", "icon-night"] {
+            assert_eq!(known_icon(bad), None);
         }
     }
 

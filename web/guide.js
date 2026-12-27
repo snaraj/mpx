@@ -167,7 +167,19 @@ export const sectionsHelp={
   Presets:'Keep a favorite sound on this device, copy a profile or review settings from another player.',
   Compare:'Compare A and B at similar levels so the louder profile has less of an advantage.',
   History:'Choose whether to keep a private record of playback in this profile. Pause recording to view your results or export them.',
-  Devices:'Choose whether the system and connected devices can display track details and control playback.'
+  Devices:'Choose whether the system and connected devices can display track details and control playback.',
+  Icon:'Choose how the MPX icon looks. The wizard stays the same, only his colors change.'
+};
+
+// The second text is for the Mac app.
+export const iconHelp={
+  cobalt:['The standard icon, made for light and dark tabs.',
+          'The standard icon. On macOS 26 and later it follows the icon style in your Mac’s appearance settings.'],
+  night:['The standard colors on a night sky, in light and dark mode.'],
+  silver:['One color on mid gray, in light and dark mode.'],
+  graphite:['One color on dark gray, in light and dark mode.'],
+  amethyst:['One color on violet, in light and dark mode.'],
+  ultraviolet:['One color glowing on near-black, in light and dark mode.']
 };
 
 export const tuningHelp={

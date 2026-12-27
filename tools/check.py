@@ -27,7 +27,7 @@ PUBLIC = {
     "docs": ("icon.md", "listener.md", "guide.html", "updates.md", "project.md", "history.md", "scale.md", "media-controls.md", "listening-tools.md", "android.md", "release.md", "alpha.md", "recovery.md", "offline.md", "gapless.md", "continuity.md", "continuous.md", "device.md", "flux.md", "playback-validation.md", "gallery.md",
              "architecture.md", "organizing.md", "portable.md", "storage.md", "ci.md", "listening-research.md",
              "macos.md", "ownership.md", "transfer.md", "verification.md", "cluster.md", "container.md", "threat-model.md"),
-    "docs/icon": ("colors.tokens.json", "wizard.txt", "wizard-day.png", "wizard-night.png",
+    "docs/icon": ("colors.tokens.json", "wizard.txt", "six.png", "wizard-day.png", "wizard-night.png",
                   "wizard-day.gif", "wizard-night.gif", "palette.svg"),
     "src": ("session_cli.rs", "version.rs", "wizard.rs", "continuous.rs", "output.rs", "transport.rs", "intake_transfer.rs",
              "audio_tests.rs", "catalog.rs", "catalog_tests.rs", "codec.rs", "desktop.rs", "extra.rs", "flac.rs", "json.rs", "mac.rs", "main.rs", "organize.rs", "playlists.rs", "probe.rs", "room.rs", "runtime.rs", "scale_tests.rs", "storage.rs"),
@@ -47,7 +47,7 @@ PUBLIC = {
     "packaging/android": ("AndroidManifest.xml", "PlayerActivity.java", "build.py"),
     "packaging/android/res/drawable": ("record.xml",),
     "packaging/android/res/xml": ("extraction.xml",),
-    "packaging/macos": ("Info.plist", "folder.py", "Mark.icns", "Assets.car", "MPX.m", "native.sh", "desktop.cjs", "build.sh"),
+    "packaging/macos": ("Info.plist", "folder.py", "Mark.icns", "Assets.car", "icon-night.webp", "icon-silver.webp", "icon-graphite.webp", "icon-amethyst.webp", "icon-ultraviolet.webp", "MPX.m", "native.sh", "desktop.cjs", "build.sh"),
     "packaging": ("build.py", "verify.py", "smoke.sh"),
     "deploy/flux": ("library.yaml.in",),
     "deploy": ("namespace.yaml", "verify-storage.sh", "verify.sh", "library.json", "reconcile.py"),
@@ -55,7 +55,7 @@ PUBLIC = {
     "deploy/mpx-storage/templates": ("_helpers.tpl", "claims.yaml"),
     "deploy/mpx": ("values.schema.json", "Chart.yaml", "values.yaml"),
     "deploy/mpx/templates": ("_helpers.tpl", "deployment.yaml", "networkpolicy.yaml"),
-    "web": ("favicon.svg", "wizard.png", "insights.css", "history.js", "insights.js", "sound.js", "guide.js", "sound.css", "dsp.js", "profiles.js", "intake.js", "intake.css", "gapless.js", "app.js", "visual.js", "organize.js", "organize.css", "lists.js", "lists.css", "explore.js", "explore.css", "sources.js", "portable.js", "index.html", "local.js", "style.css"),
+    "web": ("favicon.svg", "wizard.png", "insights.css", "history.js", "insights.js", "sound.js", "guide.js", "icons.js", "sound.css", "dsp.js", "profiles.js", "intake.js", "intake.css", "gapless.js", "app.js", "visual.js", "organize.js", "organize.css", "lists.js", "lists.css", "explore.js", "explore.css", "sources.js", "portable.js", "index.html", "local.js", "style.css"),
 }
 
 

@@ -37,6 +37,10 @@ The Rust process hosts Cocoa and a system WebKit view. The UI, styles and script
 
 For diagnostics launch the installed executable directly with `MPX_DESKTOP_EVENTS=1` in the environment. Look for window, library and playback events. Do not post private logs. For a hosted problem, compare the [server log](cluster.md#server-logs) and check the existing authorized connection. To re-index an external folder, check its mount first, then repeat the original index command against its existing state directory. Never point an existing index at a replacement root.
 
+## Choose the icon
+
+Open **Settings → Icon** and pick one of [six](icon.md#six-icons). The Dock shows it at once and again at every start. One choice serves all windows and both libraries. While MPX is closed, the Dock and Finder show Cobalt, the icon of the app itself. Changing that one would break the app's signature.
+
 ## Browsing quickly
 
 Prepared catalogs send 96-pixel previews for quick recognition and up to 448-pixel grid images in bounded batches. When a derivative is missing, the player makes a local preview with a long edge of up to 512 pixels. Selecting an album still requests the full image. MPX gives visible covers priority over nearby rows and uses idle time to prepare more of the current grid. A warm cache can serve the grid without a new artwork request.

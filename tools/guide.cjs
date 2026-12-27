@@ -82,7 +82,7 @@ async function run(){
     await p.click('#settings');
     await p.waitForSelector('#soundSheet[open]');
     await shot('settings');
-    for(const tab of ['Filters','Stereo','Dynamics','Effects','Presets','Compare','Devices']){
+    for(const tab of ['Filters','Stereo','Dynamics','Effects','Presets','Compare','Devices','Icon']){
       await p.locator('#soundSheet').getByText(tab,{exact:true}).first().click();
       await shot(tab.toLowerCase());
     }
