@@ -7,7 +7,7 @@ use std::net::Ipv6Addr;
 use std::path::Path;
 use std::rc::Rc;
 
-const MAX_LYRICS: usize = 256 * 1024;
+pub(crate) const MAX_LYRICS: usize = 256 * 1024;
 // Exact distinct counts on an unordered stream need one key per release.
 const MAX_RELEASES: usize = 1 << 20;
 
@@ -155,10 +155,21 @@ fn timed(text: &str) -> bool {
     false
 }
 
+// Only a successful read can yield unusable text. A failed snapshot or
+// bounded read must stop the search before trying another name.
+pub fn sidecar(mut read: impl FnMut(&str) -> Result<Option<Vec<u8>>>) -> Result<Option<String>> {
+    for ext in ["lrc", "LRC"] {
+        if let Some(text) = read(ext)?.as_deref().and_then(decode_sidecar) {
+            return Ok(Some(text));
+        }
+    }
+    Ok(None)
+}
+
 pub fn lyrics(
     tags: &Value,
     prefer_timed: bool,
-    sidecar: impl FnOnce() -> Result<Option<Vec<u8>>>,
+    sidecar: impl FnOnce() -> Result<Option<String>>,
 ) -> Result<Value> {
     let reply =
         |text: &str, source: &str| object([("text", text.into()), ("source", source.into())]);
@@ -188,7 +199,7 @@ pub fn lyrics(
     // Only consult the sibling when requested or when no embedded text
     // exists. A missing or unreadable optional file cannot hide local tags.
     let side = match sidecar() {
-        Ok(bytes) => bytes.as_deref().and_then(decode_sidecar),
+        Ok(text) => text,
         Err(_) if plain.is_some() => None,
         Err(e) => return Err(e),
     };
@@ -985,7 +996,7 @@ mod tests {
                 .collect(),
         ] {
             assert_eq!(
-                lyrics(&tags, false, || Ok(Some(bytes))),
+                lyrics(&tags, false, || sidecar(|_| Ok(Some(bytes.clone())))),
                 Ok(object([("text", raw.into()), ("source", "sidecar".into())]))
             );
         }
@@ -1004,7 +1015,46 @@ mod tests {
             b"\n \t".to_vec(),
             vec![b'X'; MAX_LYRICS + 1],
         ] {
-            assert_eq!(lyrics(&tags, false, || Ok(Some(bytes))), Ok(none.clone()));
+            assert_eq!(
+                lyrics(&tags, false, || sidecar(|_| Ok(Some(bytes.clone())))),
+                Ok(none.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn sidecar_uses_the_first_decodable_nonblank_sibling() {
+        let upper = "[00:02]Cue";
+        for bytes in [
+            b" \r\t".as_slice(),
+            b"\xff",
+            b"\xff\xfe\x41",
+            b"\xfe\xff\xd8\x00",
+            b"a\0b",
+        ] {
+            let mut reads = Vec::new();
+            let result = sidecar(|ext| {
+                reads.push(ext.to_owned());
+                Ok(Some(if ext == "lrc" {
+                    bytes.to_vec()
+                } else {
+                    upper.as_bytes().to_vec()
+                }))
+            });
+            assert_eq!(reads, ["lrc", "LRC"]);
+            assert_eq!(result, Ok(Some(upper.to_owned())));
+        }
+        for first in [
+            Ok(Some(b"[00:99]plain".to_vec())),
+            Err("invalid"),
+            Err("changed"),
+            Err("unavailable"),
+        ] {
+            let result = sidecar(|ext| {
+                assert_eq!(ext, "lrc");
+                first.clone()
+            });
+            assert_eq!(result, first.map(|_| Some("[00:99]plain".to_owned())));
         }
     }
 

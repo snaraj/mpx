@@ -880,19 +880,23 @@ impl Index {
         extra::lyrics(entry.get("tags").ok_or(IO)?, prefer_timed, || {
             let media = self.media()?;
             media.snapshot(r.rel.as_ref(), &r.sig, |_| {
-                for ext in ["lrc", "LRC"] {
+                let mut previous = None;
+                extra::sidecar(|ext| {
                     let p = r.rel.with_extension(ext);
                     let f = match media.access(&p) {
                         Ok(f) => f,
-                        Err("missing") => continue,
+                        Err("missing") => return Ok(None),
                         Err(e) => return Err(e),
                     };
-                    let bytes = media.snapshot(&p, &stamp(&f)?, |f| small(f, 256 * 1024))?;
-                    if !bytes.is_empty() {
-                        return Ok(Some(bytes));
+                    // Case-folding volumes can resolve both suffixes to one file.
+                    let sig = stamp(&f)?;
+                    if previous.as_ref() == Some(&sig) {
+                        return Ok(None);
                     }
-                }
-                Ok(None)
+                    let bytes = media.snapshot(&p, &sig, |f| small(f, extra::MAX_LYRICS))?;
+                    previous = Some(sig);
+                    Ok(Some(bytes))
+                })
             })
         })
     }
