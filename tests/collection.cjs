@@ -370,6 +370,11 @@ async function run(){
         folder.call=originalCall;
       }
       if(contradictory){
+        // The page keeps its older revision until the next poll, and the
+        // server refuses a Play that arrives before it.
+        const {rev}=(await call({op:'state'})).result;
+        await p.waitForResponse(async r=>r.url().endsWith('/api')&&r.ok()&&
+          r.request().postDataJSON().op==='state'&&(await r.json()).result.rev===rev);
         await click('#playlists');await action('open');
         await p.waitForSelector('.ml-row:nth-child(2) strong');
       }
