@@ -12,6 +12,7 @@ const LOCAL: &str = include_str!("../../web/local.js");
 const SOURCES: &str = include_str!("../../web/sources.js");
 const JS: &str = "text/javascript; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
+const SVG: &str = "image/svg+xml; charset=utf-8";
 
 pub(super) fn get(
     path: &str,
@@ -54,6 +55,7 @@ pub(super) fn get(
         "explore.js" => (JS, Cow::Borrowed(include_str!("../../web/explore.js"))),
         "gapless.js" => (JS, Cow::Borrowed(include_str!("../../web/gapless.js"))),
         "organize.js" => (JS, Cow::Borrowed(include_str!("../../web/organize.js"))),
+        "favicon.svg" => (SVG, Cow::Borrowed(include_str!("../../web/favicon.svg"))),
         "bridge.js" => (JS, Cow::Borrowed(BRIDGE)),
         "app.js" => (JS, Cow::Owned(player()?)),
         "visual.js" => (JS, Cow::Borrowed(include_str!("../../web/visual.js"))),
@@ -315,6 +317,7 @@ mod tests {
             "organize.css",
             "app.js",
             "bridge.js",
+            "favicon.svg",
         ] {
             assert!(html.contains(&format!("\"/{path}\"")));
             assert!(!get(path, Source::Hosted, false).unwrap().1.is_empty());

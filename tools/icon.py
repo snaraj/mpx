@@ -23,6 +23,8 @@ COLORS = "docs/icon/colors.tokens.json"
 LETTERS = "docs/icon/wizard.txt"
 PAGE = "docs/icon.md"
 SWATCHES = "docs/icon/palette.svg"
+TAB = "web/favicon.svg"
+TERMINAL = "src/wizard.rs"
 VENDOR = "io.github.snaraj.mpx"
 PAINTED = ("docs/icon/wizard-day.png", "docs/icon/wizard-night.png",
            "docs/icon/wizard-day.gif", "docs/icon/wizard-night.gif")
@@ -217,6 +219,26 @@ def paint_gif(data, palette):
     return data[:13] + bytes.fromhex("".join(colors)) + b"!\xfe" + blocks + b"\0" + frames, used
 
 
+def tab_icon(rows, parts, look, palette):
+    """The smallest drawing as shapes with sharp edges, one for each letter."""
+    shapes = []
+    for letter in dict.fromkeys("".join(rows).replace(".", "")):
+        runs = "".join(f"M{run.start()} {y}h{len(run[0])}v1h-{len(run[0])}z"
+                       for y, row in enumerate(rows) for run in re.finditer(letter + "+", row))
+        shapes.append(f'<path fill="#{palette[look[parts[letter]]]}" d="{runs}"/>')
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {len(rows)} {len(rows)}" '
+            f'shape-rendering="crispEdges">{"".join(shapes)}</svg>\n')
+
+
+def terminal(rows, parts, look, palette, numbers):
+    """The drawing that `mpx --help` prints, and its colors."""
+    inks = [f"    (b'{letter}', 0x{palette[look[parts[letter]]]}, {numbers[parts[letter]]}),"
+            for letter in sorted(set("".join(rows)) - {"."})]
+    return "\n".join([f"const DRAWING: [&str; {len(rows)}] = [", *(f'    "{row}",' for row in rows), "];",
+                      "/// Each letter in full color, and the closest color older terminals have.",
+                      f"const INKS: [(u8, u32, u8); {len(inks)}] = [", *inks, "];"])
+
+
 def swatches(palette):
     """Every color as a square in one picture. A link can ask for one by name."""
     rows, squares = {}, []
@@ -283,7 +305,7 @@ def between(text, first, last, new):
 
 def build(root=ROOT):
     """Return every file this script looks after, the way it should be."""
-    text, palette, looks, _ = read_colors((root / COLORS).read_text(encoding="utf-8"))
+    text, palette, looks, numbers = read_colors((root / COLORS).read_text(encoding="utf-8"))
     parts, drawings = read_letters((root / LETTERS).read_text(encoding="utf-8"))
     for look, own in looks.items():
         if set(own) != set(parts.values()) | (set() if look == "anywhere" else set(SKY)):
@@ -298,9 +320,14 @@ def build(root=ROOT):
         used.update(colors)
     if set(palette) - used:
         raise ValueError(f"Nothing uses {', '.join(sorted(set(palette) - used))}. Remove it from {COLORS}")
+    anywhere = looks["anywhere"]
     files[SWATCHES] = swatches(palette).encode()
+    files[TAB] = tab_icon(drawings[min(drawings)], parts, anywhere, palette).encode()
     files[PAGE] = between((root / PAGE).read_text(encoding="utf-8"), "<!-- tools/icon.py writes this table -->\n",
                           "\n<!-- end of the table -->", table(text, palette, looks, parts, drawings)).encode()
+    files[TERMINAL] = between((root / TERMINAL).read_text(encoding="utf-8"), "// tools/icon.py writes this part.\n",
+                              "\n// End of that part.",
+                              terminal(drawings[24], parts, anywhere, palette, numbers)).encode()
     return files
 
 
@@ -320,6 +347,8 @@ def main():
         print("Wrote", name)
     if not stale:
         print(f"All {len(files)} icon files match")
+    elif any(name in PAINTED for name in stale):
+        print("Not changed: web/wizard.png and the Mac app's icon. They need a new build, see", PAGE)
 
 
 if __name__ == "__main__":

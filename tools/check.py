@@ -29,7 +29,7 @@ PUBLIC = {
              "macos.md", "ownership.md", "transfer.md", "verification.md", "cluster.md", "container.md", "threat-model.md"),
     "docs/icon": ("colors.tokens.json", "wizard.txt", "wizard-day.png", "wizard-night.png",
                   "wizard-day.gif", "wizard-night.gif", "palette.svg"),
-    "src": ("session_cli.rs", "version.rs", "continuous.rs", "output.rs", "transport.rs", "intake_transfer.rs",
+    "src": ("session_cli.rs", "version.rs", "wizard.rs", "continuous.rs", "output.rs", "transport.rs", "intake_transfer.rs",
              "audio_tests.rs", "catalog.rs", "catalog_tests.rs", "codec.rs", "desktop.rs", "extra.rs", "flac.rs", "json.rs", "mac.rs", "main.rs", "organize.rs", "playlists.rs", "probe.rs", "room.rs", "runtime.rs", "scale_tests.rs", "storage.rs"),
     "src/mac": ("intake.rs", "tags.rs", "publish.rs", "choose.rs", "assets.rs", "bridge.rs", "native.rs", "objc.rs", "tasks.rs"),
     "src/probe": ("aac.rs", "aiff.rs", "ape.rs", "asf.rs", "flac.rs", "mp3.rs", "mp4.rs", "ogg.rs", "tests.rs", "wave.rs"),
@@ -47,7 +47,7 @@ PUBLIC = {
     "packaging/android": ("AndroidManifest.xml", "PlayerActivity.java", "build.py"),
     "packaging/android/res/drawable": ("record.xml",),
     "packaging/android/res/xml": ("extraction.xml",),
-    "packaging/macos": ("Info.plist", "folder.py", "Mark.m", "MPX.m", "native.sh", "desktop.cjs", "build.sh"),
+    "packaging/macos": ("Info.plist", "folder.py", "Mark.icns", "Assets.car", "MPX.m", "native.sh", "desktop.cjs", "build.sh"),
     "packaging": ("build.py", "verify.py", "smoke.sh"),
     "deploy/flux": ("library.yaml.in",),
     "deploy": ("namespace.yaml", "verify-storage.sh", "verify.sh", "library.json", "reconcile.py"),
@@ -55,7 +55,7 @@ PUBLIC = {
     "deploy/mpx-storage/templates": ("_helpers.tpl", "claims.yaml"),
     "deploy/mpx": ("values.schema.json", "Chart.yaml", "values.yaml"),
     "deploy/mpx/templates": ("_helpers.tpl", "deployment.yaml", "networkpolicy.yaml"),
-    "web": ("insights.css", "history.js", "insights.js", "sound.js", "guide.js", "sound.css", "dsp.js", "profiles.js", "intake.js", "intake.css", "gapless.js", "app.js", "visual.js", "organize.js", "organize.css", "lists.js", "lists.css", "explore.js", "explore.css", "sources.js", "portable.js", "index.html", "local.js", "style.css"),
+    "web": ("favicon.svg", "wizard.png", "insights.css", "history.js", "insights.js", "sound.js", "guide.js", "sound.css", "dsp.js", "profiles.js", "intake.js", "intake.css", "gapless.js", "app.js", "visual.js", "organize.js", "organize.css", "lists.js", "lists.css", "explore.js", "explore.css", "sources.js", "portable.js", "index.html", "local.js", "style.css"),
 }
 
 

@@ -86,8 +86,11 @@ class Icon(unittest.TestCase):
         start = self.files[moving].index(b"!\xf9\x04")
         self.assertEqual(files[moving][start:], self.files[moving][start:], "No frame may change")
         color = new[self.looks["anywhere"]["hat"]].encode()
-        for name in (icon.SWATCHES, icon.PAGE, icon.COLORS):
+        for name in (icon.TAB, icon.TERMINAL, icon.SWATCHES, icon.PAGE, icon.COLORS):
             self.assertIn(color, files[name].lower(), name)
+        number = [int(re.search(rb"0x(\w+), (\d+)", each[icon.TERMINAL][each[icon.TERMINAL].index(b"(b'H'"):])[2])
+                  for each in (self.files, files)]
+        self.assertNotEqual(*number, "Terminals with 256 colors need a new number too")
 
     def test_a_drawing_from_any_editor(self):
         rows, _ = icon.read_png(self.files[self.day])

@@ -19,11 +19,10 @@ fi
 mkdir -p .local
 staging=$(mktemp -d "$PWD/.local/native-build.XXXXXXXX")
 app="$staging/MPX.app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$staging/Mark.iconset"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp packaging/macos/Info.plist "$app/Contents/"
 plutil -lint "$app/Contents/Info.plist" >/dev/null
-clang -fobjc-arc -framework Cocoa -mmacosx-version-min=13 -o "$staging/Mark" packaging/macos/Mark.m
-(cd "$staging" && ./Mark && iconutil -c icns Mark.iconset -o "$app/Contents/Resources/Mark.icns")
+cp packaging/macos/Mark.icns packaging/macos/Assets.car "$app/Contents/Resources/"
 rustc --edition=2021 -C opt-level=3 -C strip=symbols -C panic=abort src/main.rs -o "$app/Contents/MacOS/MPX"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict "$app"

@@ -277,6 +277,13 @@ class ImageTests(unittest.TestCase):
         self.assertFalse(self.compiled)
 
     def test_unapproved_builder_inputs_and_root_rejected(self):
+        # The two icon files are allowed by their exact names, and no other picture is.
+        for name in ("web/favicon.svg", "web/wizard.png"):
+            verifier.input_name(name)
+        for name in ("web/other.svg", "web/wizard-2.png", "web/js/wizard.png", "web/favicon.svg.png",
+                     "web/faviconxsvg", "src/wizard.png", "web/wizard.png\n"):
+            with self.assertRaises(ValueError):
+                verifier.input_name(name)
         for name in ("src/ext.so", "web/.local.js", "web/asset.png"):
             path = self.root / name
             path.write_bytes(b"excluded")
