@@ -1,9 +1,10 @@
 # Private listening history
 
 Open **Settings → History** in the library player. **Keep listening history**
-starts off. Turn it on to record playback in this browser or app profile.
-**Private session** pauses recording across this origin’s windows until you
-resume it, including after restart. Turning history off also stops recording.
+starts off for each collection. Turn it on to record listening in this
+browser or app profile. **Private session** pauses recording for this
+collection in every window at this address until you resume it, even
+after restart. Turning history off also stops recording.
 Neither switch deletes saved intervals or pauses the player.
 
 Choose **View insights** while recording is off or paused to read the totals
@@ -26,29 +27,48 @@ remain available through export.
 reveal the first page. Save or copy each page before choosing **Next page**.
 Each page contains up to 250 intervals, oldest start time first. The native
 Mac view offers selectable JSON for copying. **Clear history** asks for
-confirmation, erases this origin’s intervals and turns recording off.
+confirmation, erases this collection’s intervals and turns recording off.
 Previously exported files and clipboard contents remain outside MPX.
 
 ## Privacy and storage
 
-The history feature makes no network requests. It does not send history to
-the library, other players, system media controls or analytics. Normal
-playback, room controls and the separate [system controls](media-controls.md)
+The player asks for a collection label with its usual library requests,
+even when recording is off. When you save an offline copy, its details
+include this label so the player can tell which library it came from.
+Older copies stay unchanged. The label contains no listening times or
+recording preference. Keeping history adds no separate requests.
+MPX does not send your choice or history to the library, other players,
+system media controls or analytics. Normal playback, room controls and the separate [system controls](media-controls.md)
 preference work as before. Private session affects history only.
 
 During a preference change, recording and exports pause in other windows.
 A pending update cannot authorize a read or write. If the update is
 interrupted and a storage warning persists, check available space and turn
-off **Keep listening history** to retry access without recording. Opening a
-new location at the same player address does not create a private profile.
+off **Keep listening history** to retry access without recording.
 
-The preference lives in local storage and the intervals in a separate
-`mpx-history` IndexedDB database. Both use the player’s existing origin and
-browser profile boundary. The local folder and hosted library have separate
-origins. A replacement library served from the same origin in the same
-profile shares this history. Sound presets are not user accounts. Anyone
-with access to the profile or its local storage may be able to read the
-history. MPX adds no encryption, identity service or device fingerprint.
+Rescanning the same collection keeps its history. A library restored to
+new storage may appear as a new collection. If the collection changes
+while MPX is open, recording stops and any displayed records disappear.
+Recent playback still waiting to be saved can be lost during a switch.
+Reopen the player to check the new collection and choose whether to
+record. If the library cannot identify itself, you can still play music
+but recording stays off. The [legacy desktop launcher](portable.md)
+uses a SQLite index that cannot reliably identify the open collection
+during a restore. You can still play music and review earlier history
+there. Use the native player to record new listening history.
+
+Choose **Earlier history** to review records from versions that shared
+one history across libraries at this address. Close any older players
+and turn off earlier recording before exporting those records. MPX
+keeps them separate because it cannot tell which library each came from.
+Clearing earlier history leaves each collection’s own records intact.
+Choose **Back to this collection** to return.
+
+This separation helps prevent accidental changes. Anyone with access to
+the same browser profile or site storage may still be able to read these
+records. MPX stores preferences in local storage and intervals in IndexedDB
+on this device. The local folder and hosted library use separate addresses.
+Sound presets are not user accounts. MPX adds no encryption or sign-in.
 
 There is no automatic history expiration or record cap. MPX updates the
 current interval about every ten seconds and queues writes at boundaries,
@@ -85,7 +105,10 @@ of the recording.
 ## Measurement limits
 
 The library player observes standard media playback and the rolling FLAC
-scheduler, including offline copies. The scheduler counts consumed frames
+scheduler. Offline copies can contribute when they carry the current
+collection’s label. Copies saved before that label was available, copies
+from other libraries and sessions opened without an identified collection
+do not contribute. The scheduler counts consumed frames
 up to the output lease cutoff, including a successor already playing while
 the queue reply is pending. A scheduled future track alone earns no time.
 The media path checks advancing content against a monotonic clock and

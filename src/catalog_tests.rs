@@ -906,6 +906,170 @@ fn incomplete_duplicate_or_foreign_mappings_cannot_publish_partial_state() {
 }
 
 #[test]
+fn room_rechecks_the_catalog_selected_before_the_lock() {
+    for private in [false, true] {
+        let f = Fixture::new();
+        f.put("keep.flac", &flac(&["TITLE=Retained"], false));
+        f.put("item.flac", &flac(&["TITLE=Requested"], false));
+        let db = f.index(false, 2);
+        let find = |title| text(&items(&search(&db, title))[0], "id").to_owned();
+        let kept = find("retained");
+        let requested = find("requested");
+        let slot = if private { r#","session":1"# } else { "" };
+        let state = json::parse(&format!(r#"{{"op":"state"{slot}}}"#)).unwrap();
+        let control = |action: &str, track: &str, current: &V| {
+            let rev = if private { "session_rev" } else { "rev" };
+            let mut req = object([
+                ("op", "control".into()),
+                ("action", action.into()),
+                ("client", "test".into()),
+                ("track", track.into()),
+                (rev, current.get(rev).unwrap().clone()),
+            ]);
+            if let V::Object(fields) = &mut req {
+                if action == "pause" {
+                    fields.insert(
+                        "occurrence".into(),
+                        current.get("occurrence").unwrap().clone(),
+                    );
+                    fields.insert("position_ms".into(), 4200usize.into());
+                }
+                if private {
+                    fields.insert("session".into(), 1usize.into());
+                }
+            }
+            req
+        };
+        let initial = db.request(&state).unwrap();
+        let playing = db.request(&control("select", &kept, &initial)).unwrap();
+        let mut paused = db.request(&control("pause", &kept, &playing)).unwrap();
+        // Keep one paused player and one revision chain through all four
+        // scans. Private sessions live for the lifetime of the process.
+        for change in ["unchanged", "replace", "unrelated", "remove"] {
+            let queued = db.request(&control("enqueue", &kept, &paused)).unwrap();
+            assert_eq!(queued.get("position_ms"), Some(&4200usize.into()));
+            let room = || fs::read(f.state.join("room.json")).unwrap();
+            let before = room();
+            let command = control("enqueue", &requested, &queued);
+            // Finish a real rescan after admission and before entering the
+            // room. Replacing the bytes at the same path preserves the ID.
+            let result = db.request_before_publish(&command, || {
+                match change {
+                    "remove" => fs::remove_file(f.media.join("item.flac")).unwrap(),
+                    "replace" => f.put("item.flac", &flac(&["TITLE=Revised"], false)),
+                    "unrelated" => f.put("keep.flac", &flac(&["TITLE=Other revision"], false)),
+                    _ => (),
+                }
+                assert_eq!(f.scan(false), Ok(if change == "remove" { 1 } else { 2 }));
+            });
+            if change == "unchanged" {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(result, Err("changed"));
+                assert_eq!(room(), before);
+                assert_eq!(db.request(&state).unwrap(), queued);
+                if change == "remove" {
+                    assert_eq!(db.request(&command), Err("missing"));
+                    assert_eq!(room(), before);
+                    assert_eq!(db.request(&state).unwrap(), queued);
+                    continue;
+                }
+                if change == "replace" {
+                    assert_eq!(find("revised"), requested);
+                }
+                // Retrying on the refreshed catalog succeeds only once.
+                db.request(&command).unwrap();
+            }
+            assert_eq!(db.request(&command), Err("changed"));
+            let reopened = f.open().request(&state).unwrap();
+            assert_eq!(reopened.get("position_ms"), Some(&4200usize.into()));
+            assert_eq!(
+                reopened.get("queue"),
+                Some(&V::Array(vec![
+                    kept.as_str().into(),
+                    requested.as_str().into()
+                ]))
+            );
+            if private {
+                assert_eq!(room(), before);
+            }
+            paused = db.request(&control("clear", &kept, &reopened)).unwrap();
+            assert_eq!(paused.get("position_ms"), Some(&4200usize.into()));
+            assert_eq!(paused.get("playing"), Some(&false.into()));
+        }
+    }
+}
+
+#[test]
+fn room_publication_refuses_a_broken_lock_after_staging() {
+    let f = Fixture::new();
+    f.put("a.flac", &flac(&["TITLE=First"], false));
+    let db = f.index(false, 1);
+    let live = f.state.join("library.mpx");
+    let before = fs::read(&live).unwrap();
+    let lock = f.state.join("room.lock");
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+    f.put("b.flac", &flac(&["TITLE=Second"], false));
+    assert!(f.scan(false).is_err());
+    assert_eq!(fs::read(&live).unwrap(), before);
+    assert_eq!(db.count(), 1);
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(f.scan(false), Ok(2));
+    assert_eq!(db.count(), 2);
+}
+
+#[test]
+fn catalog_guard_spans_rename_but_not_candidate_preparation() {
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            assert_eq!(fs::read(&self.0).unwrap(), b"second");
+        }
+    }
+
+    let f = Fixture::new();
+    let path = f.state.join("library.mpx");
+    storage::store(&path, b"first").unwrap();
+    // Exercise the real rescan path. A room request can still acquire the
+    // lock while the scanner is building the next snapshot.
+    crate::runtime::publish_catalog(&f.state, &f.media, None, |file| {
+        let _room = crate::room::Initialization::lock(&f.state)?;
+        file.write_all(b"staged").map_err(|_| storage::IO)
+    })
+    .unwrap();
+    // An early drop would observe "staged" instead of the new contents.
+    storage::publish_checked(
+        &path,
+        |file| file.write_all(b"second").map_err(|_| storage::IO),
+        |_| {
+            assert_eq!(fs::read(&path).unwrap(), b"staged");
+            Ok(Guard(path.clone()))
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn rescan_does_not_lock_or_publish_into_a_replaced_directory() {
+    let f = Fixture::new();
+    let path = f.state.join("library.mpx");
+    storage::store(&path, b"original").unwrap();
+    let moved = f.root.join("moved");
+    let result = crate::runtime::publish_catalog(&f.state, &f.media, None, |file| {
+        file.write_all(b"candidate").map_err(|_| storage::IO)?;
+        fs::rename(&f.state, &moved).unwrap();
+        DirBuilder::new().mode(0o700).create(&f.state).unwrap();
+        storage::store(&path, b"replacement")
+    });
+    assert_eq!(result, Err("changed"));
+    assert_eq!(fs::read(moved.join("library.mpx")).unwrap(), b"original");
+    assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    assert!(!f.state.join("room.lock").exists());
+    assert!(moved.join("room.lock").is_file());
+    assert_eq!(fs::read_dir(moved).unwrap().count(), 2);
+}
+
+#[test]
 fn reload_never_queues_a_removed_recording() {
     let f = Fixture::new();
     f.put("stay.flac", &flac(&["TITLE=Retained"], false));
@@ -2409,4 +2573,90 @@ fn coverage_rejects_duplicate_paths_and_malformed_tags_despite_valid_checksums()
         assert_eq!(Engine::open(&f.state).unwrap().count(), 2);
         assert!(crate::extra::coverage(&f.state).is_err());
     }
+}
+
+#[test]
+fn collection_label_survives_rescan_without_exposing_the_bootstrap_record() {
+    let f = Fixture::new();
+    let g = Fixture::new();
+    for fixture in [&f, &g] {
+        fixture.put("track.flac", &flac(&["TITLE=One"], false));
+    }
+    let first = f.index(false, 1);
+    let second = g.index(false, 1);
+    let request = object([("op", "search".into()), ("collection", true.into())]);
+    let page = first.request(&request).unwrap();
+    let label = text(&page, "collection");
+    assert_eq!(label.len(), 64);
+    assert!(label.bytes().all(|b| b.is_ascii_hexdigit()));
+    let marker = f.state.join(".mpx-rust-initialized");
+    let original = fs::read_to_string(&marker).unwrap();
+    let nonce = original.lines().nth(1).unwrap();
+    assert!(!page.stringify().contains(nonce));
+    assert_ne!(
+        text(&second.request(&request).unwrap(), "collection"),
+        label
+    );
+    assert!(search(&first, "").get("collection").is_none());
+    let id = text(&items(&page)[0], "id");
+    assert!(track(&first, "detail", id)
+        .unwrap()
+        .get("collection")
+        .is_none());
+    let detail = object([
+        ("op", "detail".into()),
+        ("track", id.into()),
+        ("collection", true.into()),
+    ]);
+    assert_eq!(text(&first.request(&detail).unwrap(), "collection"), label);
+    f.put("second.flac", &flac(&["TITLE=Two"], false));
+    f.scan(false).unwrap();
+    let updated = first.request(&request).unwrap();
+    assert_eq!(items(&updated).len(), 2);
+    assert_ne!(
+        items(&page)[0].get("catalog_generation"),
+        items(&updated)[0].get("catalog_generation")
+    );
+    assert_eq!(text(&updated, "collection"), label);
+    assert_eq!(
+        text(&f.open().request(&request).unwrap(), "collection"),
+        label
+    );
+    let pin = sha256(&fs::read(f.state.join("library.mpx")).unwrap());
+    let published = Engine::open_published(&f.state, &pin).unwrap();
+    assert!(published
+        .request(&request)
+        .unwrap()
+        .get("collection")
+        .is_none());
+    let clone = Fixture::new();
+    for name in [".mpx-rust-initialized", "library.mpx"] {
+        fs::copy(f.state.join(name), clone.state.join(name)).unwrap();
+    }
+    let restored = clone.open().request(&request).unwrap();
+    assert_ne!(text(&restored, "collection"), label);
+    assert_eq!(items(&restored).len(), items(&updated).len());
+    let pending = f.state.join(".mpx-bootstrap");
+    fs::write(&pending, b"unconfirmed").unwrap();
+    assert!(first.request(&request).unwrap().get("collection").is_none());
+    fs::remove_file(&pending).unwrap();
+    assert_eq!(text(&first.request(&request).unwrap(), "collection"), label);
+    for invalid in [
+        "".to_owned(),
+        format!("{original}extra"),
+        format!("MPXBOOT1\n{nonce}\n{}\n-\n-\n", "0".repeat(64)),
+    ] {
+        fs::write(&marker, invalid).unwrap();
+        assert!(first.request(&request).unwrap().get("collection").is_none());
+        let unbound = f.open().request(&request).unwrap();
+        assert_eq!(items(&unbound).len(), 2);
+        assert!(unbound.get("collection").is_none());
+    }
+    fs::remove_file(marker).unwrap();
+    assert!(f
+        .open()
+        .request(&request)
+        .unwrap()
+        .get("collection")
+        .is_none());
 }

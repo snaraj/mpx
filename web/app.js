@@ -1,6 +1,6 @@
 import {listening} from './sound.js';
 import {createInsights,renderInsights} from './insights.js';
-import {listeningHistory} from './history.js';
+import {collectionHistory,collectionLabel} from './history.js';
 import {continuous,queuePlan} from './gapless.js';
 import {savedItems,savedVersions,localAudio,localCover,audioUrl,save,rename,offlineControls,playbackCache,openPlaylistCopy} from './local.js';
 import {sleeve,dropSleeve,resetSleeves,suspendSleeves,labels,restored,saveLabels,shelfHint,primeShelf} from './visual.js';
@@ -165,7 +165,7 @@ let joining=null,nativeOnly=false,lastSeconds=0;
 window.addEventListener('pagehide',()=>{copyRequest=null;stopOutput();temporary.clear();sound.pause();});
 // Selection and room position are never evidence of playback. The FLAC
 // scheduler supplies its own occurrence and applies its exact gain cutoff.
-const journal=listeningHistory(audio,path=>{
+const journal=collectionHistory(audio,path=>{
   if(!current||(!isLocal&&(!ownsSource()||!state.playing||preparing)))return;
   if(path==='media'&&(!nativeOnly||output.active||alignment||!audio.hasAttribute('src')||
       !sound.mediaReady()||(!isLocal&&(!outputLease||remaining(outputLease)<=0))))return;
@@ -363,6 +363,10 @@ async function call(op,data={},signal) {
       data.session_rev=state.session_rev;
     }
   }
+  // Ask for a collection label regardless of recording preference. No
+  // history, consent or listener identity is sent to the server.
+  const identify=op==='state'||op==='search'||op==='detail';
+  if(identify)data={...data,collection:true};
   const response=await fetch('/api',{method:'POST',body:JSON.stringify({op,...data}),signal});
   if(response.status===503) throw Error('Server unavailable');
   const message=await response.json();
@@ -384,6 +388,15 @@ async function call(op,data={},signal) {
     if(state.session_rev&&state.session_rev.split('.')[0]!==reply.session_rev.split('.')[0])
       requireRejoin('Server restarted. Rejoin in Playback.');
     if(rejoinReason)throw Error(rejoinReason);
+  }
+  if(identify){
+    const label=collectionLabel(message.result?.collection);
+    journal.observe(label);
+    if(!label&&message.result)delete message.result.collection;
+    if(op==='search')for(const row of message.result.items){
+      if(label)row.collection=label;
+      else delete row.collection;
+    }
   }
   return message.result;
 }
@@ -782,7 +795,9 @@ const changedPage=Symbol('changed collection');
 async function pages(query,valid,accept){
   let after=0,snapshot;
   while(valid()){
-    const first=location.protocol==='mpx:'&&!query&&!after;
+    // Both desktop bridges understand the optional first-page shelf. A
+    // server without prepared pictures keeps the per-cover fallback.
+    const first=!query&&!after;
     const page=await call('search',{query,after,limit:200,...(first?{shelf:shelfHint()}:{})});
     if(!valid())return;
     if(first)primeShelf(page,call);
@@ -1346,6 +1361,7 @@ async function apply(nextState,stamp,force=false,explicitPlay=false){
   rememberEnd();
   const previous=state;
   state=nextState;
+  if(state.rev!==previous.rev)collection.roomChanged();
   const newTurn=!sameTurn(previous,state);
   const seek=(state.seek_rev??0)>(previous.seek_rev??0);
   const restartAfterSeek=seek&&!!pendingEnd;

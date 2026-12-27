@@ -1,6 +1,6 @@
 //! Private state publication and directory-relative, no-follow media reads.
 use crate::Result;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -107,6 +107,16 @@ fn parent_fd(path: &Path) -> Result<(File, CString)> {
 }
 pub fn private_file(p: &Path) -> Result<File> {
     let (parent, name) = parent_fd(p)?;
+    private_file_at(&parent, &name)
+}
+/// Open one fixed state file relative to an already validated directory.
+pub(crate) fn private_leaf(parent: &File, leaf: &str) -> Result<File> {
+    if Path::new(leaf).file_name() != Some(leaf.as_ref()) {
+        return Err(IO);
+    }
+    private_file_at(parent, &CString::new(leaf).map_err(|_| IO)?)
+}
+fn private_file_at(parent: &File, name: &CStr) -> Result<File> {
     let fd = unsafe { openat(parent.as_raw_fd(), name.as_ptr(), FLAGS) };
     if fd < 0 {
         return Err(
@@ -124,6 +134,14 @@ pub fn private_file(p: &Path) -> Result<File> {
     }
     Ok(f)
 }
+/// Compare the active catalog through the same directory as the locked room.
+pub(crate) fn check_catalog(dir: &File, expected: &str) -> Result<()> {
+    let file = private_file_at(dir, c"library.mpx")?;
+    if signature(&file.metadata().map_err(|_| IO)?) != expected {
+        return Err(CHANGED);
+    }
+    Ok(())
+}
 pub fn nonce() -> Result<String> {
     let mut b = [0u8; 16];
     File::open("/dev/urandom")
@@ -132,12 +150,12 @@ pub fn nonce() -> Result<String> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 pub fn publish(dest: &Path, fill: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
-    publish_checked(dest, fill, || Ok(()))
+    publish_checked(dest, fill, |_| Ok(()))
 }
-pub(crate) fn publish_checked(
+pub(crate) fn publish_checked<Guard>(
     dest: &Path,
     fill: impl FnOnce(&mut File) -> Result<()>,
-    check: impl FnOnce() -> Result<()>,
+    check: impl FnOnce(&File) -> Result<Guard>,
 ) -> Result<()> {
     let (parent, name) = parent_fd(dest)?;
     let tmp = CString::new(format!(".mpx-{}", nonce()?)).map_err(|_| IO)?;
@@ -156,10 +174,11 @@ pub(crate) fn publish_checked(
     let r = (|| {
         fill(&mut f)?;
         f.sync_all().map_err(|_| IO)?;
-        check()?;
+        let guard = check(&parent)?;
         if unsafe { renameat(d, tmp.as_ptr(), d, name.as_ptr()) } != 0 {
             return Err(IO);
         }
+        drop(guard);
         parent.sync_all().map_err(|_| IO)
     })();
     if r.is_err() {

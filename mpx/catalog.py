@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import hashlib
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -298,7 +298,8 @@ def detail(db, copy, *, prepare=False):
             root = Path(db.execute("SELECT value FROM settings WHERE key='root'").fetchone()[0])
             with snapshot(root, root / row['path'], row['sig']) as stream:
                 digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-            with db:
+            # Preparing playback must not commit the caller’s pending changes.
+            with nullcontext() if db.in_transaction else db:
                 if not db.execute("UPDATE copies SET sha256=? WHERE id=? AND present=1 AND sig=?",
                                   (digest, copy, row['sig'])).rowcount:
                     raise RuntimeError('changed')

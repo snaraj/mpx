@@ -430,6 +430,70 @@ async function run(){
   await assert.rejects(legacyRead(0,4),abort);
   assert.deepEqual(await loc.pendingItems(),[]);
   console.log('Legacy original validation, immutable readers and clear passed');
+
+  // A withdrawn hint can leave an unsaved prefix in the temporary cache.
+  // A new admission must see a later publication without flushing readers.
+  for(const id of [14,15]){
+    const row=fixture(id,3*chunk+17),item=id===14?row:deferred(row);
+    const download=stall(row,chunk),save=loc.save(row,undefined,new AbortController().signal);
+    const owner=await download.entered;
+    const prefix=stall(row);
+    q.warm(item);
+    await prefix.entered;
+    prefix.release();
+    await tick();
+    q.warm(null);
+    assert.ok(!owner.aborted);
+    download.release();
+    await save;
+    const before=[tables.writes,requests.length,resolved.length];
+    disconnected=true;
+    const offline=await q.read(item);
+    assert.deepEqual(await offline(0,row.size),files.get(row.id).bytes);
+    assert.deepEqual([tables.writes,requests.length,resolved.length],before);
+    disconnected=false;
+    q.clear();
+  }
+
+  // A pending read belongs to its existing caller. Publishing a copy can
+  // serve a new reader without making it wait for that older media request.
+  const row=fixture(16),priorRead=await q.read(row);
+  const priorRange=stall(row),reading=priorRead(0,42);
+  const priorSignal=await priorRange.entered;
+  await loc.save(row);
+  disconnected=true;
+  const offline=await q.read(row);
+  assert.deepEqual(await offline(0,row.size),files.get(row.id).bytes);
+  assert.ok(!priorSignal.aborted);
+  priorRange.release();
+  assert.deepEqual(await reading,files.get(row.id).bytes.slice(0,42));
+  q.clear();
+  disconnected=false;
+
+  // Publication can also overtake a deferred identity lookup. A new
+  // admission with or without the pin must succeed before it completes.
+  for(const id of [17,18]){
+    const next=fixture(id);
+    let started,finish;
+    const ready=new Promise(resolve=>{started=resolve;});
+    const identity=new Promise(resolve=>{finish=resolve;});
+    const slow=loc.playbackCache((_,signal)=>{
+      started(signal);
+      return identity;
+    });
+    const earlier=slow.read(deferred(next));
+    const originalSignal=await ready;
+    await loc.save(next);
+    disconnected=true;
+    const fresh=await slow.read(id===17?next:deferred(next));
+    assert.deepEqual(await fresh(0,next.size),files.get(next.id).bytes);
+    assert.ok(!originalSignal.aborted);
+    finish(next);
+    assert.deepEqual(await (await earlier)(0,24),files.get(next.id).bytes.slice(0,24));
+    slow.clear();
+    disconnected=false;
+  }
+  console.log('New local copies during prefetch, identity lookup and active reads passed');
 }
 const timeout=setTimeout(()=>{console.error('Queue test timed out');process.exit(1);},10000);
 run().catch(e=>{console.error(e.name,e.message,e.stack.split('\n').find(s=>s.includes('queue-store.cjs')));process.exitCode=1;})

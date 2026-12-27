@@ -541,12 +541,13 @@ export function playbackCache(resolve){
     return job;
   }
 
-  async function prepare(job,signal){
+  async function prepare(job,signal,savedOnly=false){
     const {item,closed}=job;
     let copy;
     try{copy=await savedCopy(item);}
     catch(error){if(item.sourceId)throw error;} // Streaming works without IDB.
     check(signal);
+    if(!copy&&savedOnly)return;
     if(item.sourceId&&!copy)throw Error('Offline copy unavailable.');
     let row=item;
     if(!copy&&!item.sha256){
@@ -637,6 +638,14 @@ export function playbackCache(resolve){
     check(signal);
     item=source(item);
     let job=select(item);
+    if(!item.sourceId&&!job.local&&(job.ready||job.pending)){
+      // A save can publish while another reader is resolving or streaming.
+      // Probe just the local copy before joining that work. Preserve any
+      // known pin and leave the old reader and its verification untouched.
+      const fresh={item:item.sha256?item:job.item,closed:job.closed};
+      await share(fresh,signal,s=>prepare(fresh,s,true));
+      if(fresh.local)job=fresh;
+    }
     await open(job,item,signal);
     if(job.local){
       // A preload may have outlived a deletion or replacement in another
