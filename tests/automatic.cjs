@@ -657,21 +657,23 @@ async function retiredCredit(rolling){
   clock.close();
   ctx.nodes[0].fire();
   assert.equal(budget.queued,0,'late cancellation credit');
-  // A history observer can close the clock while the second source
-  // settles a pending completion. Neither source owns more credit.
-  const next={first:0,count:2*count};
-  async function* two(){yield* open();yield* open();}
-  const pair=rolling(ctx,{rate,channels:2,frames:next.count,entries:[next]},ctx.output,
-    ()=>assert.fail('retired during drain'),two,assert.fail,()=>{},
-    {budget,scheduled(){},drain(){pair.close();}});
-  pair.play();
-  await flush();
-  assert.equal(budget.queued,2*count);
-  for(const node of ctx.nodes.slice(1)){
-    ctx.currentTime=node.end-126/rate;
-    node.fire();
+  // A history observer may close the clock on its final drain or while
+  // settling a previous completion. Neither path can reclaim credit twice.
+  for(const blocks of [1,2]){
+    const frames=count*blocks,first=ctx.nodes.length;
+    async function* audio(){for(let i=0;i<blocks;i++)yield* open();}
+    const active=rolling(ctx,{rate,channels:2,frames,entries:[{first:0,count:frames}]},ctx.output,
+      ()=>assert.fail('retired during drain'),audio,assert.fail,()=>{},
+      {budget,scheduled(){},drain(){active.close();}});
+    active.play();
+    await flush();
+    assert.equal(budget.queued,frames);
+    for(const node of ctx.nodes.slice(first)){
+      ctx.currentTime=node.end-126/rate;
+      node.fire();
+    }
+    assert.equal(budget.queued,0,'reentrant cancellation credit');
   }
-  assert.equal(budget.queued,0,'reentrant cancellation credit');
   ctx.close();
 }
 
