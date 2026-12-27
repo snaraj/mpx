@@ -265,8 +265,12 @@ fn migration_restarts_at_every_publication_boundary() {
         assert_eq!(room.exists(), matches!(step, "room" | "catalog"));
         assert_eq!(catalog.exists(), step == "catalog");
         let state = json::parse(r#"{"op":"state"}"#).unwrap();
+        let stamp = catalog
+            .metadata()
+            .map(|m| storage::signature(&m))
+            .unwrap_or_default();
         assert_eq!(
-            crate::room::request(root, &state, |_| false),
+            crate::room::request(root, &state, &stamp, |_| false),
             Err("changed")
         );
         let staged = root.join(format!(".mpx-{id}-room.json"));

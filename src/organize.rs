@@ -1076,7 +1076,7 @@ impl Organizer {
                     .and_then(|_| f.write_all(body.as_bytes()))
                     .map_err(|_| IO)
             },
-            validate,
+            |_| validate(),
         )?;
         let state = Arc::new(state);
         *cache = Cache {

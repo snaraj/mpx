@@ -78,7 +78,8 @@ class Reader extends Bridge {
     const keys=(...names)=>Object.keys(req).every(k=>k==='op'||names.includes(k));
     const allowed=
       (req.op==='state'&&keys('client'))||
-      (req.op==='search'&&keys('query','after','limit')&&!req.query&&!req.after)||
+      (req.op==='search'&&keys('query','after','limit','shelf')&&!req.query&&!req.after&&
+        (req.shelf===undefined||req.shelf===''||req.shelf===this.fixture.generation))||
       (req.op==='detail'&&keys('track','prepare')&&req.track===target.id&&
         (req.prepare===undefined||req.prepare===false))||
       (req.op==='cover'&&keys('hash','preview')&&covers.has(req.hash))||
@@ -193,12 +194,14 @@ async function run(){
   const initial=fixture(args),t=initial.target;
   phase='source baseline';
   const before=await snapshot(args,initial);
+  const generation=before.page.items[0].catalog_generation;
+  check(digest(generation));
   phase='browser setup';
   const engine=require('playwright')[mobile?'webkit':'chromium'];
   const tmp=fs.mkdtempSync(path.join(process.cwd(),'copy-profiles-'));
   const a=path.join(tmp,'first'),b=path.join(tmp,'second');
   async function visit(profile,offline,exercise){
-    const reader=new Reader(args,initial,offline);
+    const reader=new Reader(args,{...initial,generation},offline);
     const options=mobile?{viewport:{width:390,height:844},hasTouch:true,isMobile:true}:{
       chromiumSandbox:true,
       args:['--mute-audio','--disable-background-networking','--disable-sync','--no-first-run',

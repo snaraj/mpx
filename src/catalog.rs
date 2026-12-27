@@ -1970,7 +1970,12 @@ impl Engine {
             "playlists" => {
                 crate::playlists::request(&self.dir, req, |id| index.ids.contains_key(id))
             }
-            "state" | "control" => room::request(&self.dir, req, |id| index.ids.contains_key(id)),
+            "state" | "control" => {
+                before_publish();
+                room::request(&self.dir, req, &index.stamp, |id| {
+                    index.ids.contains_key(id)
+                })
+            }
             "previews" => index.previews(&self.dir, req),
             "search" => index.search(&self.dir, req),
             "organize" => {

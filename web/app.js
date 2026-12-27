@@ -782,7 +782,9 @@ const changedPage=Symbol('changed collection');
 async function pages(query,valid,accept){
   let after=0,snapshot;
   while(valid()){
-    const first=location.protocol==='mpx:'&&!query&&!after;
+    // Both desktop bridges understand the optional first-page shelf. A
+    // server without prepared pictures keeps the per-cover fallback.
+    const first=!query&&!after;
     const page=await call('search',{query,after,limit:200,...(first?{shelf:shelfHint()}:{})});
     if(!valid())return;
     if(first)primeShelf(page,call);
@@ -1346,6 +1348,7 @@ async function apply(nextState,stamp,force=false,explicitPlay=false){
   rememberEnd();
   const previous=state;
   state=nextState;
+  if(state.rev!==previous.rev)collection.roomChanged();
   const newTurn=!sameTurn(previous,state);
   const seek=(state.seek_rev??0)>(previous.seek_rev??0);
   const restartAfterSeek=seek&&!!pendingEnd;

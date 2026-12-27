@@ -34,13 +34,15 @@ async function routeIsolation(){
         [asset,'POST',to,to],['/audio/'+'b'.repeat(32)+'/'+'c'.repeat(64)+'/10','GET',other,other],
         ['/?controller','POST',to,to,true],['/','GET',to,to,false]
       ]){
-        let denied=false;
-        await dispatch({request:()=>({url:()=>to+name,method:()=>method,
-          isNavigationRequest:()=>nav,resourceType:()=>nav?'document':'fetch',
-          frame:()=>({url:()=>from,parentFrame:()=>null}),headers:()=>({origin:header}),
-          postData:()=>JSON.stringify({op:'state'})}),
-          abort:()=>{denied=true;},fulfill:()=>{throw Error('denied request was fulfilled');}});
-        assert(denied);
+        for(const body of [{op:'state'},{op:'previews',hashes:['a'.repeat(64)]}]){
+          let denied=false;
+          await dispatch({request:()=>({url:()=>to+name,method:()=>method,
+            isNavigationRequest:()=>nav,resourceType:()=>nav?'document':'fetch',
+            frame:()=>({url:()=>from,parentFrame:()=>null}),headers:()=>({origin:header}),
+            postData:()=>JSON.stringify(body)}),
+            abort:()=>{denied=true;},fulfill:()=>{throw Error('denied request was fulfilled');}});
+          assert(denied);
+        }
       }
     }
     assert.equal(calls,0);
@@ -364,6 +366,47 @@ async function run(){
     await click('#queue');await action('clear');
     await p.getByText('Queue cleared.',{exact:true}).waitFor();
     await close();
+    // Keep Up next open across a second controller's edits. New items
+    // fill an empty panel, but an existing Remove must keep its revision.
+    const remoteEdit=async(action,rev)=>{
+      const reply=await hosted.call({op:'control',action,rev,track:target.queue[0],client:'peer'});
+      assert(reply.ok);
+      return reply.result;
+    };
+    await click('#queue');await p.waitForSelector('#panel .ml-empty');
+    const refresh=p.locator('#panel [data-action=refresh]');
+    await refresh.focus();
+    const first=await remoteEdit('enqueue',(await hosted.call({op:'state'})).result.rev);
+    await p.waitForFunction(()=>document.getElementById('queueCount').textContent==='1');
+    assert.equal(await p.locator('#panel .ml-row').count(),1);
+    assert(await refresh.evaluate(b=>b===document.activeElement));
+    const twice=await remoteEdit('enqueue',first.rev);
+    await p.waitForFunction(()=>document.getElementById('queueCount').textContent==='2');
+    assert.equal(await p.locator('#panel .ml-row').count(),1);
+    await p.getByText('Changed',{exact:true}).waitFor();
+    assert.equal(await p.locator('#panel .ml-label[role=status]').getAttribute('aria-label'),
+      'Playback changed. Refresh to review the queue.');
+    await action('remove');
+    await p.getByText('The queue changed. Review it before editing.',{exact:true}).waitFor();
+    assert.equal(await p.locator('#panel .ml-row').count(),2);
+    assert.deepEqual((await hosted.call({op:'state'})).result,twice);
+    // After removing the last row, a later arrival must not steal focus
+    // from Refresh and turn the next Enter into another Remove.
+    await action('remove');
+    await p.waitForFunction(()=>document.querySelectorAll('#panel .ml-row').length===1);
+    await action('remove');
+    await p.waitForSelector('#panel .ml-empty');
+    await refresh.focus();
+    const arrival=await remoteEdit('enqueue',(await hosted.call({op:'state'})).result.rev);
+    await p.waitForSelector('#panel .ml-row');
+    assert(await refresh.evaluate(b=>b===document.activeElement));
+    await p.keyboard.press('Enter');
+    await close();
+    assert.deepEqual((await hosted.call({op:'state'})).result,arrival);
+    await remoteEdit('clear',arrival.rev);
+    await p.waitForFunction(()=>!document.getElementById('queueCount').textContent);
+    assert.equal(await p.locator('#panel[open]').count(),0);
+    assert.deepEqual((await call({op:'state'})).result,prior);
     assert.deepEqual(errors,[]);
     const races=new Bridge(args.slice(q+1,last));
     const test=await browser.newContext({serviceWorkers:'block'});
