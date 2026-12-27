@@ -62,6 +62,69 @@ async function visual(browser) {
   const bridge = {}, errors = [];
   const ok = result => ({ok:true,result});
 
+  async function preparedGrid(){
+    // Exercise the real page and API dispatch, including a missing preview
+    // and an invalid one. The original is still needed for the selected album.
+    const fresh=await browser.newContext({serviceWorkers:'block',reducedMotion:'reduce'});
+    const page=await fresh.newPage();
+    page.setDefaultTimeout(10000);
+    const rows=albums(1), requests=[], small=[], full=[], batches=[];
+    try{
+      const grid=await page.evaluate(()=>{
+        const canvas=document.createElement('canvas');
+        canvas.width=canvas.height=448;
+        return canvas.toDataURL('image/jpeg').split(',')[1];
+      });
+      await attach(fresh,{
+        async call(req){
+          if(req.op==='state')return ok({rev:0,track:null,queue:[],owner:null,playing:false,occurrence:0});
+          if(req.op==='search'){
+            requests.push(req);
+            return ok(req.after?{items:rows.slice(2),next:null}:
+              {items:rows.slice(0,2),next:2,previews:true});
+          }
+          if(req.op==='previews'){
+            batches.push(...req.hashes);
+            const pictures={};
+            if(req.hashes.includes(hashes[0]))pictures[hashes[0]]=grid;
+            if(req.hashes.includes(hashes[1]))pictures[hashes[1]]='invalid';
+            return ok({count:req.hashes.length,pictures});
+          }
+          errors.push('Unexpected operation '+req.op);
+          return {ok:false,error:'invalid'};
+        },
+        async cover(hash,preview){
+          (preview?small:full).push(hash);
+          return {mime:'image/png',data:art.get(hash).data};
+        }
+      });
+      page.on('pageerror',err=>errors.push(err.message));
+      await page.goto(origin,{waitUntil:'domcontentloaded'});
+      await page.waitForFunction(()=>{
+        const tiles=document.querySelectorAll('#collection[aria-busy=false] .tile .art img');
+        return tiles.length===3&&[...tiles].every(img=>img.complete&&img.naturalWidth);
+      });
+      assert.deepEqual(requests.map(r=>[r.after,r.shelf]),[[0,''],[2,undefined]]);
+      assert.deepEqual([...batches].sort(),hashes.slice(0,3).sort());
+      assert.deepEqual([...small].sort(),hashes.slice(1,3).sort());
+      assert.ok(full.includes(hashes[0]));
+      assert.deepEqual(await page.locator('#collection .tile .art img')
+        .evaluateAll(images=>images.map(i=>i.naturalWidth)),[448,1,1]);
+      await page.waitForFunction(persisted,{name:database,count:rows.length});
+      // Reject malformed batches before any operation reaches the server.
+      const invalid=await page.evaluate(async key=>{
+        const bad=[{hashes:[]},{hashes:Array(25).fill(key)},{hashes:[key.toUpperCase()]},
+          {hashes:[[key]]},{hashes:[key],extra:true},{hashes:key}];
+        return Promise.all(bad.map(async data=>(await fetch('/api',{
+          method:'POST',body:JSON.stringify({op:'previews',...data})
+        })).status));
+      },hashes[0]);
+      assert.deepEqual(invalid,Array(6).fill(400));
+      assert.equal(batches.length,3);
+      assert.deepEqual(errors,[]);
+    }finally{await fresh.close();}
+  }
+
   async function visit(mode,rows) {
     const page = await ctx.newPage();
     page.setDefaultTimeout(10_000);
@@ -382,6 +445,7 @@ async function visual(browser) {
   }
   try {
     // attach installs the catch-all context route, with no server or network fallback.
+    await preparedGrid();
     await attach(ctx,bridge);
     await visit('cold',albums(1));
     await visit('warm',albums(1));
