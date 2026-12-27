@@ -166,6 +166,10 @@ impl Store {
             .custom_flags(FLAGS | DIRECTORY)
             .open(dir.components().as_path())
             .map_err(|_| IO)?;
+        Self::lock_open(dir)
+    }
+
+    fn lock_open(dir: File) -> Result<Self> {
         let m = dir.metadata().map_err(|_| IO)?;
         let private = m.mode() & 0o077 == 0;
         let volume = m.mode() & 0o7777 == 0o2770 && m.gid() == unsafe { getegid() };
@@ -602,12 +606,16 @@ impl Room {
     }
 }
 
-/// Serialize both sides of the bootstrap commit with ordinary room requests.
+/// Serialize catalog publication and bootstrap with ordinary room requests.
 pub(crate) struct Initialization(Store);
 
 impl Initialization {
     pub(crate) fn lock(dir: &Path) -> Result<Self> {
         Store::lock(dir).map(Self)
+    }
+
+    pub(crate) fn lock_parent(parent: &File) -> Result<Self> {
+        Store::lock_open(parent.try_clone().map_err(|_| IO)?).map(Self)
     }
 
     pub(crate) fn stage(&self, target: &str, state: Option<&Value>) -> Result<()> {
@@ -655,8 +663,13 @@ pub(crate) fn validate(dir: &Path) -> Result<()> {
     Store::load(&dir).map(drop)
 }
 
-pub fn request(dir: &Path, req: &Value, available: impl Fn(&str) -> bool) -> Result<Value> {
-    transact(dir, req, available, || {
+pub fn request(
+    dir: &Path,
+    req: &Value,
+    catalog: &str,
+    available: impl Fn(&str) -> bool,
+) -> Result<Value> {
+    transact(dir, req, catalog, available, || {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
@@ -754,6 +767,7 @@ pub(crate) fn session_slot(req: &Value, op: &str) -> Result<Option<u64>> {
 fn transact(
     dir: &Path,
     req: &Value,
+    catalog: &str,
     available: impl Fn(&str) -> bool,
     clock: impl FnOnce() -> Result<f64>,
 ) -> Result<Value> {
@@ -773,6 +787,9 @@ fn transact(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         _ => return Err("changed"),
     }
+    // A scan may have committed while this request waited. Reject the old
+    // selection before changing either queue, including leases and revisions.
+    crate::storage::check_catalog(&store.dir, catalog)?;
     let saved = Store::load(&store.dir)?;
     if let Some(slot) = slot {
         let library = crate::storage::identity(&store.dir.metadata().map_err(|_| IO)?);
@@ -841,7 +858,7 @@ mod tests {
     }
 
     impl Fixture {
-        fn new() -> Self {
+        fn empty() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let path = std::env::temp_dir().join(format!(
                 "mpx-room-{}-{}-{}",
@@ -853,11 +870,30 @@ mod tests {
                     .as_nanos()
             ));
             fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-            Self(path)
+            Self(path.canonicalize().unwrap())
+        }
+
+        fn new() -> Self {
+            let dir = Self::empty();
+            crate::storage::store(&dir.0.join("library.mpx"), b"fixture").unwrap();
+            dir
+        }
+
+        fn stamp(&self) -> String {
+            crate::storage::signature(&self.0.join("library.mpx").metadata().unwrap())
+        }
+
+        fn assert_files(&self) {
+            let mut names: Vec<_> = fs::read_dir(&self.0)
+                .unwrap()
+                .map(|item| item.unwrap().file_name())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["library.mpx", "room.json", "room.lock"]);
         }
 
         fn run(&self, now: f64, req: Value) -> Result<Value> {
-            transact(&self.0, &req, |s| s != "absent", || Ok(now))
+            transact(&self.0, &req, &self.stamp(), |s| s != "absent", || Ok(now))
         }
 
         fn state(&self, now: f64, client: &str) -> Value {
@@ -1079,13 +1115,13 @@ mod tests {
         assert_eq!(dir.run(18., poll(2)).unwrap(), live);
         assert_eq!(dir.state(18., "legacy"), default);
         assert_eq!(fs::read(dir.0.join("room.json")).unwrap(), disk);
-        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+        dir.assert_files();
     }
 
     #[test]
     fn scoped_wire_validation_and_library_boundaries() {
-        let dir = Fixture::new();
-        let media = Fixture::new();
+        let dir = Fixture::empty();
+        let media = Fixture::empty();
         let state = dir.0.canonicalize().unwrap();
         crate::scan(&state, &media.0.canonicalize().unwrap(), false).unwrap();
         let engine = crate::Engine::open(&state).unwrap();
@@ -1188,6 +1224,7 @@ mod tests {
         let started = transact(
             &dir.0,
             &seq,
+            &dir.stamp(),
             |_| {
                 checks.set(checks.get() + 1);
                 true
@@ -1275,7 +1312,7 @@ mod tests {
         assert_eq!(end.get("track"), Some(&"a".into()));
         assert_eq!(end.get("occurrence"), Some(&1usize.into()));
         assert_eq!(end.get("playing"), Some(&false.into()));
-        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+        dir.assert_files();
     }
 
     #[test]
@@ -1575,7 +1612,7 @@ mod tests {
     fn guards_private_state_and_refuses_corruption() {
         let dir = Fixture::new();
         let req = object([("op", "state".into())]);
-        let poll = |path: &Path| request(path, &req, |_| false);
+        let poll = |path: &Path| request(path, &req, &dir.stamp(), |_| false);
         assert_eq!(poll(&dir.0).unwrap(), Room::default().value(false));
         let alias = dir.0.join("alias");
         symlink(&dir.0, &alias).unwrap();
@@ -1632,7 +1669,7 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         barrier.wait();
-                        request(&dir.0, &req, |_| true)
+                        request(&dir.0, &req, &dir.stamp(), |_| true)
                     })
                 })
                 .collect();
