@@ -20,6 +20,13 @@ python3 -IB tools/distribute.py "$MPX_HEAD" --number "$ALPHA_NUMBER" --verify "$
 (cd "$CANDIDATE" && shasum -a 256 -c SHA256SUMS)
 ```
 
+For a reproducibility check, repeat the build in a second clean checkout
+using the same revision, preview number, architecture, SDK and tool versions.
+Compare both checksum lists and verify each build against the first digest.
+The Mac ZIP uses a fixed date of 1 January 1980 for every entry. Use
+`release.json` to identify the build. The archive date has no bearing on
+the signature or the age of the release.
+
 ## Optional Linux image and illustrated guide
 
 The default build keeps six files. For an authorized eight-file release, run the same delivery checks and use this packaging command **instead of** creating the six-file candidate. Set `EXTRAS` to a dedicated real directory with exactly two regular, unlinked files. Include the leading `v` in the tag, for example `v0.3.0-alpha.5`.

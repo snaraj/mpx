@@ -11,6 +11,7 @@ import platform
 import plistlib
 import re
 import runpy
+import shutil
 import stat
 import subprocess
 import sys
@@ -320,6 +321,19 @@ def sums(folder, names):
     return "".join(f"{sha((folder / f).read_bytes())}  {f}\n" for f in sorted(names)).encode()
 
 
+def write_mac(app, target):
+    with zipfile.ZipFile(target, "x") as archive:
+        for name in sorted(MAC_FILES):
+            # ZIP stores local time without a zone. Use its earliest legal
+            # date so neither the build clock nor the host zone affects it.
+            item = zipfile.ZipInfo("MPX.app/" + name, (1980, 1, 1, 0, 0, 0))
+            item.compress_type = zipfile.ZIP_DEFLATED
+            with (app / name).open("rb") as source:
+                item.external_attr = os.fstat(source.fileno()).st_mode << 16
+                with archive.open(item, "w") as output:
+                    shutil.copyfileobj(source, output)
+
+
 def build(root, dest, meta, charts, extras=None):
     require(not any(os.environ.get(key) for key in CONFIG),
             "Unset local configuration before building distributable artifacts")
@@ -342,9 +356,7 @@ def build(root, dest, meta, charts, extras=None):
         require(app.resolve().is_relative_to(root / ".local") and app.name == "MPX.app",
                 "Unexpected native build directory")
         verify_app(app, meta)
-        with zipfile.ZipFile(stage / mac_name(meta), "x", zipfile.ZIP_DEFLATED) as z:
-            for name in sorted(MAC_FILES):
-                z.write(app / name, "MPX.app/" + name)
+        write_mac(app, stage / mac_name(meta))
         (stage / portable_name(meta)).write_bytes(html(root))
         for path in charts.values():
             subprocess.run(["helm", "package", path, "--destination", stage],
