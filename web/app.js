@@ -1346,6 +1346,7 @@ async function apply(nextState,stamp,force=false,explicitPlay=false){
   rememberEnd();
   const previous=state;
   state=nextState;
+  if(state.rev!==previous.rev)collection.roomChanged();
   const newTurn=!sameTurn(previous,state);
   const seek=(state.seek_rev??0)>(previous.seek_rev??0);
   const restartAfterSeek=seek&&!!pendingEnd;
