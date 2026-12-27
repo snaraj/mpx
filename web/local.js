@@ -959,7 +959,7 @@ export function offlineControls({button,el,panel,notify,selected,offline,detail,
       message=job.signal.aborted?'Download cancelled. Save again to resume.':
         e.name==='QuotaExceededError'?'Device storage is full. Free space and retry.':
         e.message||'Could not save this copy.';
-      if(done)message=done+' tracks offline. '+message;
+      if(done)message=done+' track'+(done===1?'':'s')+' offline. '+message;
       if(playlist)message='Playlist not saved. '+message;
     }finally{
       try{await refresh();}catch{message='Reopen Offline to check device storage.';}

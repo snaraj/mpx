@@ -192,10 +192,14 @@ async function playlist([a,b]){
     }
   }
   const notice=text=>wait(()=>get('notice').textContent.includes(text),text);
-  let checks=0,changed=false,interrupt=!(await loc.savedItems()).length;
+  async function failure(reason){
+    await notice('Playlist not saved');
+    ok(get('notice').textContent==='Playlist not saved. '+reason,'offline failure message');
+  }
+  let checks=0,changed=false,interrupt=(await loc.savedItems()).length?'':a.id;
   let list={name:'Test',id:'offline-test',rev:2,tracks:[a.id,b.id,a.id]};
   window.fetch=async(url,opts)=>{
-    if(interrupt&&url.startsWith('/audio/'+b.id+'/'))return new Response(null,{status:503});
+    if(interrupt&&url.startsWith('/audio/'+interrupt+'/'))return new Response(null,{status:503});
     if(url==='/api'){
       const req=JSON.parse(opts.body);
       if(req.op==='playlists'){
@@ -218,10 +222,16 @@ async function playlist([a,b]){
       action().click();
     }
     if(interrupt){
+      const unavailable='Source unavailable. Try again when connected.';
       await save('Save playlist offline');
-      await notice('Playlist not saved');
+      await failure(unavailable);
+      ok(!(await loc.savedPlaylists()).length&&!(await loc.savedItems()).length,'empty publication');
+      get('notice').textContent='';
+      interrupt=b.id;
+      await save('Save playlist offline');
+      await failure('1 track offline. '+unavailable);
       ok(!(await loc.savedPlaylists()).length&&(await loc.savedItems()).length===1,'partial publication');
-      interrupt=false;
+      interrupt='';
       checks=0;
     }
     await save('Save playlist offline');
@@ -235,7 +245,7 @@ async function playlist([a,b]){
     list={...list,name:'Updated',rev:3,tracks:[b.id,b.id,a.id]};
     changed=true;
     await save('Update offline playlist');
-    await notice('Playlist not saved');
+    await failure('2 tracks offline. Playlist changed. Reopen Playlists before saving again.');
     ok((await loc.savedPlaylists())[0].token===firstList.token,'conflict replaced playlist');
     changed=false;
     await save('Update offline playlist');
