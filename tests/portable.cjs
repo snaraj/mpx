@@ -470,8 +470,21 @@ async function browserChecks(demo){
     await p.selectOption('#soundPreset','phones');
     assert.equal(await p.isChecked('#soundPower'),true);
     await p.click('#soundReset');
+    const tab=()=>p.getAttribute('link[rel=icon]','href'),own=await tab();
+    await p.locator('#soundTabs button').filter({hasText:/^Icon$/}).click();
+    await p.getByRole('radio',{name:'Graphite'}).check();
+    assert.match(await tab(),/^blob:/);
+    await p.getByRole('radio',{name:'Cobalt'}).check();
+    assert.equal(await tab(),own);
     await p.click('#soundClose');
     assert.ok(await p.isHidden('#soundSheet'));
+    // Android opens the same page under this address. Its launcher cannot follow a choice.
+    const phone=await ctx.browser().newPage(),address='https://mpx.invalid/portable/';
+    await phone.route(address,route=>route.fulfill({contentType:'text/html; charset=utf-8',path:path.join(root,'.local','MPX Portable.html')}));
+    await phone.goto(address);
+    await phone.click('#settings');
+    assert.equal(await phone.locator('#soundTabs button').last().textContent(),'Devices');
+    await phone.close();
     await shot('open');
     await choose('#openFolder',demo);
     await p.waitForSelector('.tile');

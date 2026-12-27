@@ -67,6 +67,7 @@ See [iZotope’s gain matching example](https://izotope.com/community/blog/maste
 for why level differences can affect listening judgments.
 
 Use **Devices** for [optional system playback controls](media-controls.md).
+Use **Icon** to [choose how the MPX icon looks](icon.md#six-icons).
 
 ## 36 ways to use the controls
 

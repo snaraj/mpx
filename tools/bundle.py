@@ -203,8 +203,10 @@ def render():
              module("dsp.js", "{rack,response,compareLevels}") +
              ";\nconst {frequencies,flat,profiles,validate}=" +
              module("profiles.js", "{frequencies,flat,profiles,validate}") +
-             ";\nconst {explain,settingsHelp,sectionsHelp,tuningHelp,bandHelp}=" +
-             module("guide.js", "{explain,settingsHelp,sectionsHelp,tuningHelp,bandHelp}") +
+             ";\nconst {explain,settingsHelp,sectionsHelp,tuningHelp,bandHelp,iconHelp}=" +
+             module("guide.js", "{explain,settingsHelp,sectionsHelp,tuningHelp,bandHelp,iconHelp}") +
+             ";\nconst {icons,picture,choose,available}=" +
+             module("icons.js", "{icons,picture,choose,available}") +
              ";\nreturn " + module("sound.js", "listening") + ";\n})();\n")
     player = sound + (UI / "portable.js").read_text(encoding="utf-8")
     js = ("(() => {\n'use strict';\nconst continuous=(() => {\n" + engine +

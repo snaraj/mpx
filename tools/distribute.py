@@ -23,7 +23,10 @@ import zlib
 ROOT = Path(__file__).resolve().parents[1]
 BUNDLE = "local.mpx.collection"
 MAC_FILES = {"Contents/Info.plist", "Contents/Resources/Mark.icns", "Contents/Resources/Assets.car",
-             "Contents/MacOS/MPX", "Contents/_CodeSignature/CodeResources"}
+             "Contents/MacOS/MPX", "Contents/_CodeSignature/CodeResources",
+             "Contents/Resources/icon-night.webp", "Contents/Resources/icon-silver.webp",
+             "Contents/Resources/icon-graphite.webp", "Contents/Resources/icon-amethyst.webp",
+             "Contents/Resources/icon-ultraviolet.webp"}
 CONFIG = ("MPX_NATIVE_INDEX", "MPX_NATIVE_TRANSPORT", "MPX_NATIVE_NOTES", "MPX_NATIVE_IMPORT")
 GUIDE_LIMIT = 96 << 20
 IMAGE_LIMIT = 40 << 20

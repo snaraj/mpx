@@ -55,6 +55,14 @@
 @media(max-width:620px){.snd-track { --travel:96px }}
 #soundSheet .snd-hint { color:#625f55; font-size:13px; line-height:1.5; margin:9px 0 0 }
 #soundSheet textarea { width:100%; min-height:96px; resize:vertical; margin:12px 0; background:#fffefa; font:13px/1.45 var(--mono) }
+.snd-icons { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:14px; border:0; margin:0; padding:0; min-width:0 }
+.snd-icons legend { font-weight:700; padding:0; margin-bottom:12px }
+.snd-icons label { cursor:pointer; display:grid; justify-items:center; gap:9px }
+.snd-icons svg { width:108px; height:108px; border-radius:24px; overflow:hidden; stroke:none }
+.snd-icons label:has(:checked) svg { outline:3px solid var(--ink); outline-offset:3px }
+.snd-icons span { display:flex; align-items:center; gap:6px; min-height:24px }
+#soundSheet .snd-icons input { width:16px; height:16px; min-height:16px; padding:0; flex:none }
+@media(max-width:800px){.snd-icons { grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px 8px }}
 .snd-foot { position:sticky; bottom:0; border-top:1px solid var(--line); background:var(--paper); padding-block:12px; justify-content:space-between; font-size:13px }
 .snd-info { color:var(--muted) }
 #soundSheet #soundListen { min-width:78px; min-height:40px }
@@ -85,6 +93,7 @@
   #soundSheet [hidden] { display:none }
   #soundBody { padding-block:10px }
   .snd-row { gap:5px }
+  .snd-icons svg { width:72px; height:72px; border-radius:16px }
   .snd-slider { grid-template-columns:68px 1fr 60px 19px; gap:6px; font-size:13px }
   .snd-eq { grid-template-columns:repeat(5,minmax(0,1fr)); row-gap:16px }
   .snd-band { font-size:11px }

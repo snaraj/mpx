@@ -6,7 +6,7 @@ const {setTimeout:delay}=require('node:timers/promises');
 const {attach,origin}=require('../tools/client.cjs');
 const {fixtures,fixtureBridge}=require('./gapless.cjs');
 
-const tabs=['Equalizer','Filters','Stereo','Dynamics','Effects','Presets','Compare','Devices','History'];
+const tabs=['Equalizer','Filters','Stereo','Dynamics','Effects','Presets','Compare','Devices','History','Icon'];
 const name='A&<svg onload="__x=1">';
 
 function guardOutput(){
@@ -590,6 +590,79 @@ async function run(browser){
 
 // Exercise the ordinary player rather than a second hand-built graph.
 // Keep the silent harness clock at zero during the edit so no fade remains.
+// The tab shows the choice, other windows follow it, and it survives a restart.
+async function iconChoice(browser){
+  const context=await browser.newContext({serviceWorkers:'block',viewport:{width:900,height:800}});
+  try{
+    await attach(context,fixtureBridge(fixtures()));
+    await context.addInitScript(guardOutput);
+    const page=await context.newPage(),other=await context.newPage();
+    const show=async p=>{
+      await p.waitForSelector('#tracks .track');
+      await p.click('#settings');
+      await p.locator('#soundTabs button').filter({hasText:/^Icon$/}).click();
+    };
+    const used=async(p,name,own)=>{
+      await p.locator('.snd-icons input[value='+name+']:checked').waitFor();
+      const href=await p.getAttribute('link[rel=icon]','href');
+      if(own)assert.equal(href,'/favicon.svg');
+      else assert.match(href,/^blob:/);
+      return href;
+    };
+    // Decode what the tab gets. The corners are clear and the rest is his picture.
+    const pixels=(p,url)=>p.evaluate(async url=>{
+      const image=new Image(),canvas=document.createElement('canvas');
+      image.src=url;await image.decode();
+      canvas.width=canvas.height=16;
+      const c=canvas.getContext('2d');
+      c.drawImage(image,0,0,16,16);
+      const all=c.getImageData(0,0,16,16).data,at=(x,y)=>[...all.slice(4*(16*y+x),4*(16*y+x)+4)].join();
+      return {corner:at(0,0),hat:at(7,5),colors:new Set(Array.from({length:256},(_,i)=>at(i%16,i>>4))).size};
+    },url);
+    for(const p of [page,other]){await p.goto(origin);await show(p);await used(p,'cobalt',true);}
+    const group=page.getByRole('group',{name:'App icon'});
+    assert.deepEqual(await group.getByRole('radio').evaluateAll(all=>all.map(input=>input.labels[0].textContent)),
+      ['Cobalt','Night','Silver','Graphite','Amethyst','Ultraviolet']);
+    const drawings=await group.locator('svg').evaluateAll(all=>all.map(svg=>{
+      const box=svg.getBoundingClientRect();
+      return [svg.getAttribute('aria-hidden'),box.width===box.height&&box.width>=72,
+        [...svg.children].every(path=>getComputedStyle(path).stroke==='none'),svg.innerHTML];
+    }));
+    assert.ok(drawings.every(([hidden,square,flat])=>hidden==='true'&&square&&flat),'Icon picture');
+    assert.equal(new Set(drawings.map(drawing=>drawing[3])).size,6);
+    await group.getByRole('radio',{name:'Cobalt'}).focus();
+    await page.keyboard.press('ArrowRight');
+    const night=await pixels(page,await used(page,'night'));
+    await used(other,'night');
+    await group.getByText('Ultraviolet').click();
+    const violet=await pixels(page,await used(page,'ultraviolet'));
+    for(const icon of [night,violet])assert.ok(icon.corner==='0,0,0,0'&&icon.colors>12,'Tab icon');
+    assert.deepEqual([night.hat,violet.hat],['79,123,255,255','115,82,234,255']);
+    await page.reload();
+    assert.match(await page.getAttribute('link[rel=icon]','href'),/^blob:/,'The choice did not survive a restart');
+    await show(page);
+    await used(page,'ultraviolet');
+    for(const width of [320,390,640,801]){
+      await page.setViewportSize({width,height:700});
+      await layout(page,'icons at '+width);
+    }
+    await group.getByRole('radio',{name:'Cobalt'}).check();
+    await used(page,'cobalt',true);
+    await used(other,'cobalt',true);
+    await page.evaluate(()=>localStorage.setItem('mpx.icon.v1','constructor'));
+    await page.reload();
+    await show(page);
+    await used(page,'cobalt',true);
+    await page.addInitScript(()=>Object.defineProperty(window,'localStorage',{get(){throw new DOMException('','SecurityError');}}));
+    await page.reload();
+    await show(page);
+    await group.getByRole('radio',{name:'Silver'}).check();
+    await used(page,'silver');
+    await page.getByRole('status').filter({hasText:'Your choice lasts until this window closes.'}).waitFor();
+    assert.equal(await page.evaluate(()=>window.__blockedDirective||''),'');
+  }finally{await context.close();}
+}
+
 async function processedJoin(browser){
   const {withPlayer,command,playing,prepareJoin}=require('./gapless.cjs');
   const files=fixtures(),bridge=fixtureBridge(files);
@@ -934,4 +1007,4 @@ async function compareProfiles(browser){
   }finally{await context.close();}
 }
 
-module.exports={run:async browser=>{await compareProfiles(browser);await run(browser);await collectionScope(browser);await touchGuide(browser);await processedJoin(browser);await mediaContinuity(browser,false);await mediaContinuity(browser,true);}};
+module.exports={run:async browser=>{await compareProfiles(browser);await run(browser);await collectionScope(browser);await touchGuide(browser);await iconChoice(browser);await processedJoin(browser);await mediaContinuity(browser,false);await mediaContinuity(browser,true);}};

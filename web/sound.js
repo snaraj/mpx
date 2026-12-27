@@ -1,6 +1,7 @@
-import {explain,settingsHelp,sectionsHelp,tuningHelp,bandHelp} from './guide.js';
+import {explain,settingsHelp,sectionsHelp,tuningHelp,bandHelp,iconHelp} from './guide.js';
 import {rack,response,compareLevels} from './dsp.js';
 import {flat,frequencies,profiles,validate} from './profiles.js';
+import {icons,picture,choose,available} from './icons.js';
 
 const node=(tag,text,cls)=>{
   const n=document.createElement(tag);
@@ -679,6 +680,37 @@ export function listening(audio,report=()=>{},journal=null,insights=null){
       hint('Let this player share track details and controls with the operating system, including compatible headsets and car displays. Others may see what you play.'),
       hint('Use the system audio output selector to connect a speaker or car. Available actions depend on the device and browser. Set up before driving.'));
   }
+  function icon(){
+    deviceObserver=new AbortController();
+    const {signal}=deviceObserver,native=location.protocol==='mpx:';
+    const group=node('fieldset',null,'snd-icons'),message=hint('');
+    message.setAttribute('role','status');
+    group.append(node('legend','App icon'));
+    const choices=Object.entries(icons).map(([name,label])=>{
+      const box=node('label'),input=node('input'),caption=node('span');
+      const [anywhere,mac=anywhere]=iconHelp[name];
+      input.type='radio';input.name='icon';input.value=name;
+      input.onchange=()=>sync(name);
+      caption.append(input,label);
+      box.append(picture(name),caption);
+      group.append(explain(box,label,native?mac:anywhere));
+      return input;
+    });
+    async function sync(name){
+      let used,kept=true,text=native?'The Dock shows your choice while MPX is open.':
+        'Firefox and Chrome show your choice on the MPX tab. Safari keeps its own symbol.';
+      try{[used,kept]=await choose(name);}
+      catch{text='Cannot change the icon. Close Settings and try again.';}
+      if(signal.aborted)return;
+      for(const input of choices)input.checked=input.value===used;
+      message.textContent=kept?text:'Storage unavailable. Your choice lasts until this window closes.';
+    }
+    const update=()=>sync();
+    window.addEventListener('storage',update,{signal});
+    window.addEventListener('focus',update,{signal});
+    sync();
+    body.append(group,message);
+  }
   function historySettings(earlier=false){
     const log=earlier?journal.earlier():journal;
     const target=earlier?'earlier libraries at this address':'this collection';
@@ -843,6 +875,7 @@ export function listening(audio,report=()=>{},journal=null,insights=null){
   }
   const sections={Equalizer:eq,Filters:filters,Stereo:stereo,Dynamics:dynamics,Effects:effects,Presets:presets,Compare:compare,Devices:devices};
   if(journal)sections.History=historySettings;
+  if(available)sections.Icon=icon;
   function render(){
     deviceObserver?.abort();
     ++reading;suggestion=null;

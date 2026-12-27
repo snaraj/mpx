@@ -9,6 +9,18 @@ He is the icon of MPX, [MPX Client](https://github.com/snaraj/mpx-client) and th
 [website](https://snaraj.github.io/mpx-music/). Quavers rise from his pipe,
 grow and drift apart the way smoke does.
 
+## Six icons
+
+<img src="icon/six.png" width="738" alt="The same wizard six times: Cobalt in blue on an icy sky, Night in blue on near-black, Silver in grays, Graphite in dark grays, Amethyst in violet, and Ultraviolet glowing violet on near-black.">
+
+From left to right: Cobalt, Night, Silver, Graphite, Amethyst and Ultraviolet. Choose one in
+MPX under **Settings → Icon**. The Dock shows it while the Mac app is open. Firefox and
+Chrome show it on the MPX tab, Safari does not. MPX Client has its own choice for the iPhone's
+Home Screen.
+
+They share one drawing, pixel for pixel. Cobalt is the standard icon. It follows light and dark
+with the colors for day and night below. The others keep their colors everywhere.
+
 ## Colors
 
 <!-- tools/icon.py writes this table -->
@@ -29,7 +41,28 @@ grow and drift apart the way smoke does.
 | Quavers and smoke | <kbd><img src="icon/palette.svg#ink-4" alt="ink.4" align="absmiddle">&nbsp;#16224A</kbd> | <kbd><img src="icon/palette.svg#hair-8" alt="hair.8" align="absmiddle">&nbsp;#FFFFFF</kbd> |
 
 <details>
-<summary>All 73 colors from dark to light, and their contrast</summary>
+<summary>The four icons in one color</summary>
+
+| Part | Silver | Graphite | Amethyst | Ultraviolet |
+|---|---|---|---|---|
+| Sky, top | <kbd><img src="icon/palette.svg#silver-7" alt="silver.7" align="absmiddle">&nbsp;#8A8B92</kbd> | <kbd><img src="icon/palette.svg#graphite-5" alt="graphite.5" align="absmiddle">&nbsp;#3D3D41</kbd> | <kbd><img src="icon/palette.svg#amethyst-7" alt="amethyst.7" align="absmiddle">&nbsp;#8C7BE2</kbd> | <kbd><img src="icon/palette.svg#ultraviolet-5" alt="ultraviolet.5" align="absmiddle">&nbsp;#2C2440</kbd> |
+| Sky | <kbd><img src="icon/palette.svg#silver-5" alt="silver.5" align="absmiddle">&nbsp;#6E6F76</kbd> | <kbd><img src="icon/palette.svg#graphite-3" alt="graphite.3" align="absmiddle">&nbsp;#2B2B2E</kbd> | <kbd><img src="icon/palette.svg#amethyst-5" alt="amethyst.5" align="absmiddle">&nbsp;#6C59C8</kbd> | <kbd><img src="icon/palette.svg#ultraviolet-3" alt="ultraviolet.3" align="absmiddle">&nbsp;#1E192B</kbd> |
+| Sky, bottom | <kbd><img src="icon/palette.svg#silver-3" alt="silver.3" align="absmiddle">&nbsp;#51525A</kbd> | <kbd><img src="icon/palette.svg#graphite-1" alt="graphite.1" align="absmiddle">&nbsp;#1A1A1C</kbd> | <kbd><img src="icon/palette.svg#amethyst-3" alt="amethyst.3" align="absmiddle">&nbsp;#4B399E</kbd> | <kbd><img src="icon/palette.svg#ultraviolet-1" alt="ultraviolet.1" align="absmiddle">&nbsp;#120F19</kbd> |
+| Hat | <kbd><img src="icon/palette.svg#silver-9" alt="silver.9" align="absmiddle">&nbsp;#BCBDC4</kbd> | <kbd><img src="icon/palette.svg#graphite-10" alt="graphite.10" align="absmiddle">&nbsp;#8B8C92</kbd> | <kbd><img src="icon/palette.svg#amethyst-9" alt="amethyst.9" align="absmiddle">&nbsp;#AE9CF6</kbd> | <kbd><img src="icon/palette.svg#ultraviolet-10" alt="ultraviolet.10" align="absmiddle">&nbsp;#7352EA</kbd> |
+| Hat, lit | <kbd><img src="icon/palette.svg#silver-12" alt="silver.12" align="absmiddle">&nbsp;#E6E7EB</kbd> | <kbd><img src="icon/palette.svg#graphite-12" alt="graphite.12" align="absmiddle">&nbsp;#B9BAC0</kbd> | <kbd><img src="icon/palette.svg#amethyst-11" alt="amethyst.11" align="absmiddle">&nbsp;#DAD1FE</kbd> | <kbd><img src="icon/palette.svg#ultraviolet-13" alt="ultraviolet.13" align="absmiddle">&nbsp;#9A7BFF</kbd> |
+| Hat, in shade | <kbd><img src="icon/palette.svg#silver-4" alt="silver.4" align="absmiddle">&nbsp;#5F6067</kbd> | <kbd><img src="icon/palette.svg#graphite-8" alt="graphite.8" align="absmiddle">&nbsp;#606167</kbd> | <kbd><img src="icon/palette.svg#amethyst-3" alt="amethyst.3" align="absmiddle">&nbsp;#4B399E</kbd> | <kbd><img src="icon/palette.svg#ultraviolet-8" alt="ultraviolet.8" align="absmiddle">&nbsp;#5843B6</kbd> |
+| Hat band | <kbd><img src="icon/palette.svg#silver-13" alt="silver.13" align="absmiddle">&nbsp;#F6F6F9</kbd> | <kbd><img src="icon/palette.svg#graphite-14" alt="graphite.14" align="absmiddle">&nbsp;#E6E6EA</kbd> | <kbd><img src="icon/palette.svg#amethyst-12" alt="amethyst.12" align="absmiddle">&nbsp;#F6F2FF</kbd> | <kbd><img src="icon/palette.svg#ultraviolet-16" alt="ultraviolet.16" align="absmiddle">&nbsp;#CBBBFF</kbd> |
+| Hair and beard | <kbd><img src="icon/palette.svg#silver-13" alt="silver.13" align="absmiddle">&nbsp;#F6F6F9</kbd> | <kbd><img src="icon/palette.svg#graphite-15" alt="graphite.15" align="absmiddle">&nbsp;#F2F2F4</kbd> | <kbd><img src="icon/palette.svg#amethyst-12" alt="amethyst.12" align="absmiddle">&nbsp;#F6F2FF</kbd> | <kbd><img src="icon/palette.svg#ultraviolet-16" alt="ultraviolet.16" align="absmiddle">&nbsp;#CBBBFF</kbd> |
+| Moustache | <kbd><img src="icon/palette.svg#hair-8" alt="hair.8" align="absmiddle">&nbsp;#FFFFFF</kbd> | <kbd><img src="icon/palette.svg#hair-8" alt="hair.8" align="absmiddle">&nbsp;#FFFFFF</kbd> | <kbd><img src="icon/palette.svg#hair-8" alt="hair.8" align="absmiddle">&nbsp;#FFFFFF</kbd> | <kbd><img src="icon/palette.svg#ultraviolet-17" alt="ultraviolet.17" align="absmiddle">&nbsp;#ECE5FF</kbd> |
+| Nose | <kbd><img src="icon/palette.svg#silver-8" alt="silver.8" align="absmiddle">&nbsp;#9B9CA3</kbd> | <kbd><img src="icon/palette.svg#graphite-11" alt="graphite.11" align="absmiddle">&nbsp;#A0A1A7</kbd> | <kbd><img src="icon/palette.svg#amethyst-8" alt="amethyst.8" align="absmiddle">&nbsp;#9C8AE8</kbd> | <kbd><img src="icon/palette.svg#ultraviolet-12" alt="ultraviolet.12" align="absmiddle">&nbsp;#8A70EC</kbd> |
+| Pipe | <kbd><img src="icon/palette.svg#silver-9" alt="silver.9" align="absmiddle">&nbsp;#BCBDC4</kbd> | <kbd><img src="icon/palette.svg#graphite-9" alt="graphite.9" align="absmiddle">&nbsp;#75767C</kbd> | <kbd><img src="icon/palette.svg#amethyst-9" alt="amethyst.9" align="absmiddle">&nbsp;#AE9CF6</kbd> | <kbd><img src="icon/palette.svg#ultraviolet-9" alt="ultraviolet.9" align="absmiddle">&nbsp;#6F58CF</kbd> |
+| Ember | <kbd><img src="icon/palette.svg#hair-8" alt="hair.8" align="absmiddle">&nbsp;#FFFFFF</kbd> | <kbd><img src="icon/palette.svg#hair-8" alt="hair.8" align="absmiddle">&nbsp;#FFFFFF</kbd> | <kbd><img src="icon/palette.svg#hair-8" alt="hair.8" align="absmiddle">&nbsp;#FFFFFF</kbd> | <kbd><img src="icon/palette.svg#ultraviolet-17" alt="ultraviolet.17" align="absmiddle">&nbsp;#ECE5FF</kbd> |
+| Quavers and smoke | <kbd><img src="icon/palette.svg#hair-8" alt="hair.8" align="absmiddle">&nbsp;#FFFFFF</kbd> | <kbd><img src="icon/palette.svg#hair-8" alt="hair.8" align="absmiddle">&nbsp;#FFFFFF</kbd> | <kbd><img src="icon/palette.svg#hair-8" alt="hair.8" align="absmiddle">&nbsp;#FFFFFF</kbd> | <kbd><img src="icon/palette.svg#ultraviolet-16" alt="ultraviolet.16" align="absmiddle">&nbsp;#CBBBFF</kbd> |
+
+</details>
+
+<details>
+<summary>All 130 colors from dark to light, and their contrast</summary>
 
 | Used for | Colors |
 |---|---|
@@ -41,18 +74,22 @@ grow and drift apart the way smoke does.
 | Ember and its light | <kbd><img src="icon/palette.svg#ember-1" alt="ember.1" align="absmiddle">&nbsp;#B13A1E</kbd> <kbd><img src="icon/palette.svg#ember-2" alt="ember.2" align="absmiddle">&nbsp;#FF6A2A</kbd> <kbd><img src="icon/palette.svg#ember-3" alt="ember.3" align="absmiddle">&nbsp;#FF8A3C</kbd> <kbd><img src="icon/palette.svg#ember-4" alt="ember.4" align="absmiddle">&nbsp;#FF9A3C</kbd> <kbd><img src="icon/palette.svg#ember-5" alt="ember.5" align="absmiddle">&nbsp;#FFD76A</kbd> <kbd><img src="icon/palette.svg#ember-6" alt="ember.6" align="absmiddle">&nbsp;#FFF3C4</kbd> <kbd><img src="icon/palette.svg#ember-glow-near" alt="ember.glow-near" align="absmiddle">&nbsp;#FFB27A</kbd> <kbd><img src="icon/palette.svg#ember-glow-far" alt="ember.glow-far" align="absmiddle">&nbsp;#FFD8AB</kbd> |
 | Sky by day | <kbd><img src="icon/palette.svg#sky-day-1" alt="sky-day.1" align="absmiddle">&nbsp;#6C84BD</kbd> <kbd><img src="icon/palette.svg#sky-day-2" alt="sky-day.2" align="absmiddle">&nbsp;#7F96CB</kbd> <kbd><img src="icon/palette.svg#sky-day-3" alt="sky-day.3" align="absmiddle">&nbsp;#9FB2DD</kbd> <kbd><img src="icon/palette.svg#sky-day-4" alt="sky-day.4" align="absmiddle">&nbsp;#D5E1FA</kbd> <kbd><img src="icon/palette.svg#sky-day-5" alt="sky-day.5" align="absmiddle">&nbsp;#EEF4FF</kbd> |
 | Sky by night | <kbd><img src="icon/palette.svg#sky-night-1" alt="sky-night.1" align="absmiddle">&nbsp;#060811</kbd> <kbd><img src="icon/palette.svg#sky-night-2" alt="sky-night.2" align="absmiddle">&nbsp;#080B17</kbd> <kbd><img src="icon/palette.svg#sky-night-3" alt="sky-night.3" align="absmiddle">&nbsp;#0A0E1C</kbd> <kbd><img src="icon/palette.svg#sky-night-4" alt="sky-night.4" align="absmiddle">&nbsp;#0D1122</kbd> <kbd><img src="icon/palette.svg#sky-night-5" alt="sky-night.5" align="absmiddle">&nbsp;#12172B</kbd> |
+| Silver | <kbd><img src="icon/palette.svg#silver-1" alt="silver.1" align="absmiddle">&nbsp;#404147</kbd> <kbd><img src="icon/palette.svg#silver-2" alt="silver.2" align="absmiddle">&nbsp;#4A4B52</kbd> <kbd><img src="icon/palette.svg#silver-3" alt="silver.3" align="absmiddle">&nbsp;#51525A</kbd> <kbd><img src="icon/palette.svg#silver-4" alt="silver.4" align="absmiddle">&nbsp;#5F6067</kbd> <kbd><img src="icon/palette.svg#silver-5" alt="silver.5" align="absmiddle">&nbsp;#6E6F76</kbd> <kbd><img src="icon/palette.svg#silver-6" alt="silver.6" align="absmiddle">&nbsp;#7D7E85</kbd> <kbd><img src="icon/palette.svg#silver-7" alt="silver.7" align="absmiddle">&nbsp;#8A8B92</kbd> <kbd><img src="icon/palette.svg#silver-8" alt="silver.8" align="absmiddle">&nbsp;#9B9CA3</kbd> <kbd><img src="icon/palette.svg#silver-9" alt="silver.9" align="absmiddle">&nbsp;#BCBDC4</kbd> <kbd><img src="icon/palette.svg#silver-10" alt="silver.10" align="absmiddle">&nbsp;#C6C7CD</kbd> <kbd><img src="icon/palette.svg#silver-11" alt="silver.11" align="absmiddle">&nbsp;#D4D5DA</kbd> <kbd><img src="icon/palette.svg#silver-12" alt="silver.12" align="absmiddle">&nbsp;#E6E7EB</kbd> <kbd><img src="icon/palette.svg#silver-13" alt="silver.13" align="absmiddle">&nbsp;#F6F6F9</kbd> |
+| Graphite | <kbd><img src="icon/palette.svg#graphite-1" alt="graphite.1" align="absmiddle">&nbsp;#1A1A1C</kbd> <kbd><img src="icon/palette.svg#graphite-2" alt="graphite.2" align="absmiddle">&nbsp;#222225</kbd> <kbd><img src="icon/palette.svg#graphite-3" alt="graphite.3" align="absmiddle">&nbsp;#2B2B2E</kbd> <kbd><img src="icon/palette.svg#graphite-4" alt="graphite.4" align="absmiddle">&nbsp;#343438</kbd> <kbd><img src="icon/palette.svg#graphite-5" alt="graphite.5" align="absmiddle">&nbsp;#3D3D41</kbd> <kbd><img src="icon/palette.svg#graphite-6" alt="graphite.6" align="absmiddle">&nbsp;#47484D</kbd> <kbd><img src="icon/palette.svg#graphite-7" alt="graphite.7" align="absmiddle">&nbsp;#525359</kbd> <kbd><img src="icon/palette.svg#graphite-8" alt="graphite.8" align="absmiddle">&nbsp;#606167</kbd> <kbd><img src="icon/palette.svg#graphite-9" alt="graphite.9" align="absmiddle">&nbsp;#75767C</kbd> <kbd><img src="icon/palette.svg#graphite-10" alt="graphite.10" align="absmiddle">&nbsp;#8B8C92</kbd> <kbd><img src="icon/palette.svg#graphite-11" alt="graphite.11" align="absmiddle">&nbsp;#A0A1A7</kbd> <kbd><img src="icon/palette.svg#graphite-12" alt="graphite.12" align="absmiddle">&nbsp;#B9BAC0</kbd> <kbd><img src="icon/palette.svg#graphite-13" alt="graphite.13" align="absmiddle">&nbsp;#D0D1D6</kbd> <kbd><img src="icon/palette.svg#graphite-14" alt="graphite.14" align="absmiddle">&nbsp;#E6E6EA</kbd> <kbd><img src="icon/palette.svg#graphite-15" alt="graphite.15" align="absmiddle">&nbsp;#F2F2F4</kbd> |
+| Amethyst | <kbd><img src="icon/palette.svg#amethyst-1" alt="amethyst.1" align="absmiddle">&nbsp;#35277C</kbd> <kbd><img src="icon/palette.svg#amethyst-2" alt="amethyst.2" align="absmiddle">&nbsp;#3F2F8A</kbd> <kbd><img src="icon/palette.svg#amethyst-3" alt="amethyst.3" align="absmiddle">&nbsp;#4B399E</kbd> <kbd><img src="icon/palette.svg#amethyst-4" alt="amethyst.4" align="absmiddle">&nbsp;#5B48B4</kbd> <kbd><img src="icon/palette.svg#amethyst-5" alt="amethyst.5" align="absmiddle">&nbsp;#6C59C8</kbd> <kbd><img src="icon/palette.svg#amethyst-6" alt="amethyst.6" align="absmiddle">&nbsp;#7C6AD7</kbd> <kbd><img src="icon/palette.svg#amethyst-7" alt="amethyst.7" align="absmiddle">&nbsp;#8C7BE2</kbd> <kbd><img src="icon/palette.svg#amethyst-8" alt="amethyst.8" align="absmiddle">&nbsp;#9C8AE8</kbd> <kbd><img src="icon/palette.svg#amethyst-9" alt="amethyst.9" align="absmiddle">&nbsp;#AE9CF6</kbd> <kbd><img src="icon/palette.svg#amethyst-10" alt="amethyst.10" align="absmiddle">&nbsp;#CBBFF8</kbd> <kbd><img src="icon/palette.svg#amethyst-11" alt="amethyst.11" align="absmiddle">&nbsp;#DAD1FE</kbd> <kbd><img src="icon/palette.svg#amethyst-12" alt="amethyst.12" align="absmiddle">&nbsp;#F6F2FF</kbd> |
+| Ultraviolet | <kbd><img src="icon/palette.svg#ultraviolet-1" alt="ultraviolet.1" align="absmiddle">&nbsp;#120F19</kbd> <kbd><img src="icon/palette.svg#ultraviolet-2" alt="ultraviolet.2" align="absmiddle">&nbsp;#181422</kbd> <kbd><img src="icon/palette.svg#ultraviolet-3" alt="ultraviolet.3" align="absmiddle">&nbsp;#1E192B</kbd> <kbd><img src="icon/palette.svg#ultraviolet-4" alt="ultraviolet.4" align="absmiddle">&nbsp;#251E35</kbd> <kbd><img src="icon/palette.svg#ultraviolet-5" alt="ultraviolet.5" align="absmiddle">&nbsp;#2C2440</kbd> <kbd><img src="icon/palette.svg#ultraviolet-6" alt="ultraviolet.6" align="absmiddle">&nbsp;#3A2880</kbd> <kbd><img src="icon/palette.svg#ultraviolet-7" alt="ultraviolet.7" align="absmiddle">&nbsp;#4D3A99</kbd> <kbd><img src="icon/palette.svg#ultraviolet-8" alt="ultraviolet.8" align="absmiddle">&nbsp;#5843B6</kbd> <kbd><img src="icon/palette.svg#ultraviolet-9" alt="ultraviolet.9" align="absmiddle">&nbsp;#6F58CF</kbd> <kbd><img src="icon/palette.svg#ultraviolet-10" alt="ultraviolet.10" align="absmiddle">&nbsp;#7352EA</kbd> <kbd><img src="icon/palette.svg#ultraviolet-11" alt="ultraviolet.11" align="absmiddle">&nbsp;#7A63D0</kbd> <kbd><img src="icon/palette.svg#ultraviolet-12" alt="ultraviolet.12" align="absmiddle">&nbsp;#8A70EC</kbd> <kbd><img src="icon/palette.svg#ultraviolet-13" alt="ultraviolet.13" align="absmiddle">&nbsp;#9A7BFF</kbd> <kbd><img src="icon/palette.svg#ultraviolet-14" alt="ultraviolet.14" align="absmiddle">&nbsp;#9F89EF</kbd> <kbd><img src="icon/palette.svg#ultraviolet-15" alt="ultraviolet.15" align="absmiddle">&nbsp;#B5A1FA</kbd> <kbd><img src="icon/palette.svg#ultraviolet-16" alt="ultraviolet.16" align="absmiddle">&nbsp;#CBBBFF</kbd> <kbd><img src="icon/palette.svg#ultraviolet-17" alt="ultraviolet.17" align="absmiddle">&nbsp;#ECE5FF</kbd> |
 
 Contrast with the sky right behind each part, or with its own outline where that is stronger.
 WCAG 2.2 asks for 3 in graphics that people must recognize, and exempts logos.
 
-| Part | Day | Night |
-|---|---|---|
-| Hat | 2.5 | 5.1 |
-| Hat band | 7.3 | 15.7 |
-| Hair and beard | 4.6 | 17.3 |
-| Moustache | 5.3 | 19.6 |
-| Pipe | 4.5 | 3.6 |
-| Quavers and smoke | 11.7 | 18.7 |
+| Part | Day | Night | Silver | Graphite | Amethyst | Ultraviolet |
+|---|---|---|---|---|---|---|
+| Hat | 2.5 | 5.1 | 2.7 | 4.2 | 2.3 | 3.4 |
+| Hat band | 7.3 | 15.7 | 4.6 | 11.3 | 4.9 | 9.8 |
+| Hair and beard | 4.6 | 17.3 | 9.4 | 14.2 | 9.6 | 10.4 |
+| Moustache | 5.3 | 19.6 | 10.2 | 15.9 | 10.6 | 14.8 |
+| Pipe | 4.5 | 3.6 | 2.7 | 3.1 | 2.3 | 3.2 |
+| Quavers and smoke | 11.7 | 18.7 | 4.0 | 12.4 | 4.3 | 9.2 |
 
 </details>
 <!-- end of the table -->
@@ -66,16 +103,19 @@ These files have exactly the colors above:
 - [wizard-day.gif](icon/wizard-day.gif) and [wizard-night.gif](icon/wizard-night.gif): this page and
   the README files
 - [web/favicon.svg](../web/favicon.svg): browser tabs
+- [web/icons.js](../web/icons.js): the six pictures in Settings, and browser tabs after a choice
+- [six.png](icon/six.png): this page
 - [src/wizard.rs](../src/wizard.rs): `mpx --help` in color terminals. Older ones get colors picked by
   eye from their 256
-- [MPX.icon](https://github.com/snaraj/mpx-client/tree/main/apple/MPX.icon) in MPX Client: the flat
-  layers of the iPhone and Mac icon
+- [The `.icon` folders](https://github.com/snaraj/mpx-client/tree/main/apple) in MPX Client: the flat
+  layers of the iPhone's icons and the Mac's standard icon
 - [The website's pictures](https://github.com/snaraj/mpx-music): the page and link previews
 
 Light or compression changes the colors in these:
 
 - [web/wizard.png](../web/wizard.png): `mpx --help` in kitty and Ghostty, a 3D rendering
-- [Assets.car and Mark.icns](../packaging/macos): the Mac app, with Apple's glass effect
+- [Assets.car, Mark.icns and icon-*.webp](../packaging/macos): the Mac app and its Dock icons, with
+  Apple's glass effect
 - `wizard-link.mp4` on the website: the video in a texted link
 
 ## Change him
@@ -86,13 +126,13 @@ Light or compression changes the colors in these:
    - **A small drawing.** Change the letters in [wizard.txt](icon/wizard.txt). One letter is one pixel.
    - **The detailed drawing.** Paint in `wizard-day.png` and `wizard-night.png` with colors
      from the table, at their true size.
-2. Run `python3 tools/icon.py` after each kind of edit. It needs only Python. It writes the table
-   above, the tab icon and the wizard in the terminal, and gives the detailed and moving pictures
-   the new colors.
+2. Run `python3 tools/icon.py` after each kind of edit. It needs only Python. It writes the tables
+   above, the pictures in Settings, the tab icons and the wizard in the terminal, and gives the
+   detailed and moving pictures the new colors.
 3. Run `python3 -m unittest tests.test_icon`. It takes a second and fails while a file is out of
    date. `make check` includes it.
 
-The 3D rendering, the Mac app's icon and new movement need Blender and Xcode. Until they are
+The 3D rendering, the Mac app's icons and new movement need Blender and Xcode. Until they are
 built again, kitty, Ghostty and the Mac app show the old colors. Their scripts are in a private
 workshop, so ask for a new build in the pull request. MPX Client and the website keep their own
 copies, which change in their own pull requests.

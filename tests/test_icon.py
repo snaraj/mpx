@@ -111,6 +111,45 @@ class Icon(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, message):
                 icon.read_letters(text.replace(f"\n{row}\n", f"\n{new}\n"))
 
+    def test_every_place_offers_the_same_six_icons(self):
+        choices = list(icon.CHOICES)
+        page = re.search(r"export const icons=\{(.*?)\};", (icon.ROOT / icon.MENU).read_text(), re.S)[1]
+        self.assertEqual(re.findall(r"(\w+):'", page), choices)
+        native = re.search(r"const ICONS: .*? = \[(.*?)\];", (icon.ROOT / "src/mac/native.rs").read_text())[1]
+        self.assertEqual(re.findall(r'"(\w+)"', native), choices)
+        pictures = {f"icon-{choice}.webp" for choice in choices[1:]}
+        bundle = (icon.ROOT / "tools/distribute.py").read_text()
+        self.assertEqual(set(re.findall(r'"Contents/Resources/(icon-[^"]+)"', bundle)), pictures)
+        folder = icon.ROOT / "packaging/macos"
+        self.assertEqual({path.name for path in folder.glob("icon-*")}, pictures)
+        for name in pictures:
+            data = (folder / name).read_bytes()
+            self.assertEqual((data[:4], data[8:16], data[20]), (b"RIFF", b"WEBPVP8L", 0x2f), name)
+            size = int.from_bytes(data[21:25], "little")
+            self.assertEqual((1 + (size & 0x3fff), 1 + (size >> 14 & 0x3fff)), (256, 256), name)
+
+    def test_parts_stay_apart_in_every_icon(self):
+        # A plain tint of the icon lost the face in the beard and the hat in the sky.
+        parts, drawings = icon.read_letters((icon.ROOT / icon.LETTERS).read_text())
+        groups = {part: part.split("-")[0] for part in parts.values()}
+        pairs = {("hat", "sky"): 2, ("quaver", "sky"): 3, ("pipe", "sky"): 2, ("beard", "hat"): 2.5,
+                 ("moustache", "nose"): 2, ("band", "hat"): 1.4}
+        for choice, look in icon.CHOICES.items():
+            colors = {letter: self.palette[self.looks[look][part]]
+                      for letter, part in (dict(zip("54321", icon.SKY)) | parts).items()}
+            for size in (16, 32):
+                rows, found = icon.tile(drawings[size], size), {}
+                for y, row in enumerate(rows):
+                    for x, letter in enumerate(row):
+                        for other in (row[x + 1:x + 2], rows[y + 1][x] if y + 1 < size else ""):
+                            pair = tuple(sorted({groups.get(parts.get(one), "sky") for one in (letter, other)}))
+                            if other and pair in pairs:
+                                found.setdefault(pair, []).append(icon.contrast(colors[letter], colors[other]))
+                for pair, least in pairs.items():
+                    if pair in found:
+                        with self.subTest(icon=choice, size=size, parts=pair):
+                            self.assertGreaterEqual(icon.median(found[pair]), least)
+
     def test_every_square_exists(self):
         squares = set(re.findall(r'<view id="([\w-]+)"', self.files[icon.SWATCHES].decode()))
         self.assertEqual(set(re.findall(r"palette\.svg#([\w-]+)", self.files[icon.PAGE].decode())), squares)

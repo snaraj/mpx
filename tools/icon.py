@@ -24,11 +24,17 @@ LETTERS = "docs/icon/wizard.txt"
 PAGE = "docs/icon.md"
 SWATCHES = "docs/icon/palette.svg"
 TAB = "web/favicon.svg"
+MENU = "web/icons.js"
+SIX = "docs/icon/six.png"
 TERMINAL = "src/wizard.rs"
 VENDOR = "io.github.snaraj.mpx"
 PAINTED = ("docs/icon/wizard-day.png", "docs/icon/wizard-night.png",
            "docs/icon/wizard-day.gif", "docs/icon/wizard-night.gif")
 SKY = ("sky-top", "sky-upper", "sky", "sky-lower", "sky-bottom")
+# The icons people choose from in Settings, and the look each one takes.
+CHOICES = {"cobalt": "day", "night": "night", "silver": "silver", "graphite": "graphite",
+           "amethyst": "amethyst", "ultraviolet": "ultraviolet"}
+DITHER = ((0, 8, 2, 10), (12, 4, 14, 6), (3, 11, 1, 9), (15, 7, 13, 5))
 TABLE = (("Sky, top", "sky-top"), ("Sky", "sky"), ("Sky, bottom", "sky-bottom"),
          ("Hat", "hat"), ("Hat, lit", "hat-lit"), ("Hat, in shade", "hat-shade"),
          ("Hat band", "band"), ("Hair and beard", "beard"), ("Moustache", "moustache"),
@@ -91,7 +97,7 @@ def read_colors(text):
         last[group] = brightness(color)
     looks = {look: {part: token["$value"].removeprefix("{palette.").removesuffix("}")
                     for part, token in tree[look].items() if part[0] != "$"}
-             for look in ("day", "night", "anywhere")}
+             for look in (*CHOICES.values(), "anywhere")}
     for look, parts in looks.items():
         for part, name in parts.items():
             if name not in palette:
@@ -172,6 +178,16 @@ def read_png(data):
     return rows, chunks.get(b"tEXt", b"").decode("latin-1")
 
 
+def write_png(width, rows, colors, clear=b"", note=b""):
+    """A picture with a list of colors. Each row is a filter byte and the number of each pixel's color."""
+    size = struct.pack(">IIBBBBB", width, len(rows), 8, 3, 0, 0, 0)
+    chunks = ((b"IHDR", size), (b"tEXt", note), (b"PLTE", bytes.fromhex("".join(colors))), (b"tRNS", clear),
+              (b"IDAT", zlib.compress(b"".join(rows), 9)), (b"IEND", b""))
+    return b"\x89PNG\r\n\x1a\n" + b"".join(struct.pack(">I", len(body)) + kind + body
+                                           + struct.pack(">I", zlib.crc32(kind + body))
+                                           for kind, body in chunks if body or kind == b"IEND")
+
+
 def paint_png(data, palette):
     """Return the detailed drawing in today's colors and the names it uses."""
     rows, note = read_png(data)
@@ -185,14 +201,8 @@ def paint_png(data, palette):
     if note == f"Colors\0{fresh}":
         return data, used
 
-    def chunk(kind, body):
-        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
-
-    size = struct.pack(">IIBBBBB", len(rows[0]), len(rows), 8, 3, 0, 0, 0)
-    colors = bytes.fromhex("".join(palette[name] for name in used))
-    pixels = b"".join(b"\0" + bytes(map(used.index, row)) for row in rows)
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", size) + chunk(b"tEXt", b"Colors\0" + fresh.encode())
-            + chunk(b"PLTE", colors) + chunk(b"IDAT", zlib.compress(pixels, 9)) + chunk(b"IEND", b"")), used
+    return write_png(len(rows[0]), [b"\0" + bytes(map(used.index, row)) for row in rows],
+                     [palette[name] for name in used], note=b"Colors\0" + fresh.encode()), used
 
 
 def paint_gif(data, palette):
@@ -239,6 +249,51 @@ def terminal(rows, parts, look, palette, numbers):
                       f"const INKS: [(u8, u32, u8); {len(inks)}] = [", *inks, "];"])
 
 
+def sky(x, y, size):
+    """The tone of the sky at a pixel, from 5 at the top right to 1 at the bottom left.
+    Bigger pictures get a thin dithered edge between two tones."""
+    way = (.82 * y + .3 * (size - 1 - x)) / (1.12 * (size - 1)) * 4.6 - .1
+    tone = int(max(0, way))
+    edge = .75 if size < 32 else .625 + (DITHER[y % 4][x % 4] + .5) / 64
+    return "54321"[min(4, tone + (way - tone > edge))]
+
+
+def tile(rows, size):
+    """A drawing in the middle of its sky, the way app icons have it."""
+    edge = (size - len(rows)) // 2
+    wide = ["." * size] * edge + ["." * edge + row + "." * edge for row in rows] + ["." * size] * edge
+    return ["".join(sky(x, y, size) if letter == "." else letter for x, letter in enumerate(row))
+            for y, row in enumerate(wide)]
+
+
+def menu(parts, drawings, looks, palette):
+    """What Settings needs to draw the six icons."""
+    inks = dict(zip("54321", SKY)) | parts
+    small = tile(drawings[16], 16)
+    small = [".." + small[0][2:-2] + "..", "." + small[1][1:-1] + ".", *small[2:-2],
+             "." + small[-2][1:-1] + ".", ".." + small[-1][2:-2] + ".."]
+    colors = [f"{choice}:'{' '.join(palette[looks[look][part]] for part in inks.values())}'"
+              for choice, look in CHOICES.items()]
+    return "\n".join([f"const letters='{''.join(inks)}';", "const colors={", ",\n".join(colors), "};", "const tile=`",
+                      *tile(drawings[32], 36), "`;", "const tab=`", *small, "`;"])
+
+
+def six(parts, drawings, looks, palette):
+    """The six icons side by side, for the page about him."""
+    inks = dict(zip("54321", SKY)) | parts
+    used = ["", *dict.fromkeys(looks[look][part] for look in CHOICES.values() for part in inks.values())]
+    rows = []
+    for y, row in enumerate(tile(drawings[32], 36)):
+        near = min(y, 35 - y)
+        cut = (5, 3, 2, 1, 1)[near] if near < 5 else 0
+        line = []
+        for look in CHOICES.values():
+            line += [0] * 6 if line else []
+            line += [0] * cut + [used.index(looks[look][inks[letter]]) for letter in row[cut:36 - cut]] + [0] * cut
+        rows += [b"\0" + bytes(number for number in line for _ in range(6))] * 6
+    return write_png(len(rows[0]) - 1, rows, [palette.get(name, "000000") for name in used], b"\0")
+
+
 def swatches(palette):
     """Every color as a square in one picture. A link can ask for one by name."""
     rows, squares = {}, []
@@ -276,7 +331,12 @@ def table(text, palette, looks, parts, drawings):
     letters, size = {part: letter for letter, part in parts.items()}, max(drawings)
     out = ["| Part | Day | Night |", "|---|---|---|"]
     out += [f"| {label} | {show(looks['day'][part])} | {show(looks['night'][part])} |" for label, part in TABLE]
-    out += ["", "<details>", f"<summary>All {len(palette)} colors from dark to light, and their contrast</summary>",
+    single = list(CHOICES)[2:]
+    out += ["", "<details>", "<summary>The four icons in one color</summary>", "",
+            " | ".join(["| Part", *(name.capitalize() for name in single)]) + " |", "|---" * 5 + "|"]
+    out += [" | ".join([f"| {label}", *(show(looks[CHOICES[name]][part]) for name in single)]) + " |"
+            for label, part in TABLE]
+    out += ["", "</details>", "", "<details>", f"<summary>All {len(palette)} colors from dark to light, and their contrast</summary>",
             "", "| Used for | Colors |", "|---|---|"]
     for group, colors in json.loads(text)["palette"].items():
         if group[0] != "$":
@@ -284,15 +344,15 @@ def table(text, palette, looks, parts, drawings):
             out.append(f"| {colors['$description']} | {shades} |")
     out += ["", "Contrast with the sky right behind each part, or with its own outline where that is stronger.",
             "WCAG 2.2 asks for 3 in graphics that people must recognize, and exempts logos.",
-            "", "| Part | Day | Night |", "|---|---|---|"]
+            "", " | ".join(["| Part | Day | Night", *(name.capitalize() for name in single)]) + " |", "|---" * 7 + "|"]
     for label, part in TABLE:
         if part in STAND_OUT:
             spots = [(x, y) for y, row in enumerate(drawings[size]) for x, letter in enumerate(row)
                      if letter == letters[part]]
             ratios = [max(median(contrast(palette[look[part]], palette[look[behind(x, y, size)]]) for x, y in spots),
                           contrast(palette[look[part]], palette[look[STAND_OUT[part] or part]]))
-                      for look in (looks["day"], looks["night"])]
-            out.append(f"| {label} | {ratios[0]:.1f} | {ratios[1]:.1f} |")
+                      for look in map(looks.get, CHOICES.values())]
+            out.append(" | ".join([f"| {label}", *(f"{ratio:.1f}" for ratio in ratios)]) + " |")
     return "\n".join([*out, "", "</details>"])
 
 
@@ -323,6 +383,9 @@ def build(root=ROOT):
     anywhere = looks["anywhere"]
     files[SWATCHES] = swatches(palette).encode()
     files[TAB] = tab_icon(drawings[min(drawings)], parts, anywhere, palette).encode()
+    files[SIX] = six(parts, drawings, looks, palette)
+    files[MENU] = between((root / MENU).read_text(encoding="utf-8"), "// tools/icon.py writes this part.\n",
+                          "\n// End of that part.", menu(parts, drawings, looks, palette)).encode()
     files[PAGE] = between((root / PAGE).read_text(encoding="utf-8"), "<!-- tools/icon.py writes this table -->\n",
                           "\n<!-- end of the table -->", table(text, palette, looks, parts, drawings)).encode()
     files[TERMINAL] = between((root / TERMINAL).read_text(encoding="utf-8"), "// tools/icon.py writes this part.\n",
@@ -348,7 +411,7 @@ def main():
     if not stale:
         print(f"All {len(files)} icon files match")
     elif any(name in PAINTED for name in stale):
-        print("Not changed: web/wizard.png and the Mac app's icon. They need a new build, see", PAGE)
+        print("Not changed: web/wizard.png and the Mac app's icons. They need a new build, see", PAGE)
 
 
 if __name__ == "__main__":
