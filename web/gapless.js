@@ -475,7 +475,11 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
       // never convert an already completed, muted span into play time.
       const skip=reopen?Math.min(r.tail,active.completed??0):0;
       r.seen=Math.max(from,to,skip);
-      if(to>from)emit(from/rate,(to-from)/rate,r.when+(from-r.origin)/rate,r.when);
+      if(to>from){
+        const span=from<active.completed?
+          {when:r.when,endedAt:active.endedAt,completed:(Math.min(to,active.completed)-from)/rate}:r.when;
+        emit(from/rate,(to-from)/rate,r.when+(from-r.origin)/rate,span);
+      }
     }
     if(active.previous)sample(active.previous);
     sample(active);
@@ -515,6 +519,7 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
     // successful return and the last source's natural completion.
     if(run!==r||r.nodes.size)return;
     link?.drain?.();
+    if(run!==r)return;
     if(r.failure){
       closed=true;
       pause();
@@ -523,8 +528,8 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
       // A browser can deliver completion before the context clock crosses
       // this source. Keep only its numeric span for the next observed drain.
       if(link?.drain&&(r.seen??r.origin)<r.tail){
-        const {origin,when,tail,seen,previous,completed}=r;
-        residual={origin,when,tail,seen,previous,completed};
+        const {origin,when,tail,seen,previous,completed,endedAt}=r;
+        residual={origin,when,tail,seen,previous,completed,endedAt};
       }
       run=null;
       closed=true;
@@ -541,11 +546,22 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
     const through=r.tail+count;
     node.onended=()=>{
       if(run!==r||!r.nodes.delete(node))return;
-      r.completed=Math.max(r.completed??0,through);
       try{node.disconnect();}catch{}
       r.queued-=count;
       budget.queued-=count;
       budget.wake?.();
+      // Settle the budget before a drain can stop this run. A source can
+      // finish before currentTime catches up. Keep the earliest completion
+      // bound until its prefix has been fully observed.
+      const prior=r.completed??0;
+      if(link?.drain&&through>prior){
+        const at=performance.now();
+        const pending=part=>part&&Math.min(part.tail,prior)>(part.seen??part.origin);
+        if(pending(r)||pending(r.previous))link.drain();
+        if(run!==r)return;
+        if(!pending(r)&&!pending(r.previous))r.endedAt=at;
+      }
+      r.completed=Math.max(r.completed??0,through);
       finish(r);
     };
 

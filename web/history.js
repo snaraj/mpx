@@ -256,9 +256,16 @@ export function listeningHistory(audio,source,report=()=>{},drain=()=>{},collect
   function played(item,occurrence,span,from,duration,age){
     try{
       if(!allowed())return;
+      // A fresh grant cannot own a previously completed source, even
+      // if both events share one clock tick. Keep any later active frames.
+      let completed=0;
+      if(typeof span==='object'&&span!==null){
+        if(!(span.endedAt>since))completed=span.completed;
+        span=span.when;
+      }
       const info=source('gapless');
       if(!info)return cut();
-      const skip=Math.max(0,age-(performance.now()-since)/1000);
+      const skip=Math.max(completed,age-(performance.now()-since)/1000);
       if(skip>=duration)return;
       interval(info,item,occurrence,span,'gapless',from+skip,from+duration,
         (duration-skip)*1000,Date.now()-(age-duration)*1000,1);

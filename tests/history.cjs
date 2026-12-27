@@ -223,6 +223,65 @@ async function gapless(){
   assert.doesNotMatch((await log.exportPage()).text,/excluded|sensitive/);
 }
 
+// The completion event can arrive ahead of the visible render clock.
+// A later opt-in, even in the same clock tick, cannot own that source.
+async function completedSource(){
+  const code=read('gapless.js');
+  const {rolling}=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'));
+  const rate=48000,count=12000;
+  for(const more of [false,true])for(const mode of ['same','fresh','resume','clear','other','missed']){
+    const db=origin(),occurrence={},nodes=[];
+    const ctx={
+      currentTime:0,
+      createBuffer(){return {getChannelData:()=>new Float32Array(count)};},
+      createBufferSource(){
+        return {connect(){},disconnect(){},start(at){nodes.push({at,fire:this.onended});},stop(){}};
+      }
+    };
+    const frames=more?count*2:count;
+    const layout={rate,channels:1,frames,entries:[{first:0,count:frames}]};
+    async function* open(){
+      for(let n=0;n<frames;n+=count)yield {frames:count,planes:[new Float32Array(count)]};
+    }
+    const link={budget:{queued:0},scheduled(){},drain};
+    const clock=rolling(ctx,layout,{},()=>{},open,assert.fail,()=>{},link);
+    const listener=player(drain),{log,win}=listener;
+    function drain(){
+      clock.rendered(ctx.currentTime,(from,duration,at,span)=>{
+        log.played(item,occurrence,span,from,duration,ctx.currentTime-at);
+      });
+    }
+    if(mode!=='fresh')assert(await log.change('on'));
+    if(mode==='resume')assert(await log.change('paused'));
+    clock.play();
+    await tick();
+    assert.equal(nodes.length,more?2:1);
+    function to(frame){
+      const at=nodes[0].at+frame/rate;
+      advance((at-ctx.currentTime)*1000);
+      ctx.currentTime=at;
+    }
+    to(count-126);
+    nodes[0].fire();
+    const remote=mode==='other'||mode==='missed';
+    const control=remote?player().log:log;
+    if(remote||mode==='clear')assert(await control.change('clear'));
+    if(mode!=='same')assert(await control.change('on'));
+    if(mode==='other')win.dispatchEvent(Object.assign(new Event('storage'),{key:'mpx.history.v1'}));
+    drain();
+    to(count-63);
+    drain();
+    to(count+2400);
+    drain();
+    clock.close();
+    log.stop('ended');
+    advance(1100);await settle();
+    const expected=mode==='same'?[[0,more?300:250,more?300:250]]:more?[[250,300,50]]:[];
+    assert.deepEqual(db.rows().map(r=>[r.from_ms,r.to_ms,r.listened_ms]),expected,mode);
+    assert.deepEqual(listener.errors,[]);
+  }
+}
+
 async function lastProgress(){
   for(const mode of ['paused','off']){
     const db=origin(),play={};
@@ -510,6 +569,7 @@ async function run(){
   await standard();
   await controls();
   await gapless();
+  await completedSource();
   await modes();
   await lastProgress();
   await crossWindow();

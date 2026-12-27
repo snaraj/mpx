@@ -657,6 +657,21 @@ async function retiredCredit(rolling){
   clock.close();
   ctx.nodes[0].fire();
   assert.equal(budget.queued,0,'late cancellation credit');
+  // A history observer can close the clock while the second source
+  // settles a pending completion. Neither source owns more credit.
+  const next={first:0,count:2*count};
+  async function* two(){yield* open();yield* open();}
+  const pair=rolling(ctx,{rate,channels:2,frames:next.count,entries:[next]},ctx.output,
+    ()=>assert.fail('retired during drain'),two,assert.fail,()=>{},
+    {budget,scheduled(){},drain(){pair.close();}});
+  pair.play();
+  await flush();
+  assert.equal(budget.queued,2*count);
+  for(const node of ctx.nodes.slice(1)){
+    ctx.currentTime=node.end-126/rate;
+    node.fire();
+  }
+  assert.equal(budget.queued,0,'reentrant cancellation credit');
   ctx.close();
 }
 
