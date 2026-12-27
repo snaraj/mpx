@@ -126,6 +126,7 @@ class NativeBuilds(unittest.TestCase):
         self.assertEqual(cwd, self.work)
         if args[0] == "/fixture/rustc":
             self.assertTrue(kwargs["check"])
+            self.assertEqual(kwargs["timeout"], 600)
             self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
             output = args[-1]
             name = output.name
@@ -141,6 +142,19 @@ class NativeBuilds(unittest.TestCase):
                 self.barrier.wait(timeout=5)
             if name == "mpx-player" and self.failure:
                 if self.failure == "missing":
+                    return
+                if self.failure == "empty":
+                    output.touch()
+                    return
+                if self.failure == "linked":
+                    backing = output.with_suffix(".fixture")
+                    backing.write_bytes(b"fixture")
+                    output.symlink_to(backing)
+                    return
+                if self.failure == "hardlink":
+                    backing = output.with_suffix(".fixture")
+                    backing.write_bytes(b"fixture")
+                    output.hardlink_to(backing)
                     return
                 raise self.failure
             output.write_bytes(name.encode())
@@ -165,6 +179,7 @@ class NativeBuilds(unittest.TestCase):
             self.assertEqual(player, self.work / "mpx-player")
             self.assertEqual(player.read_bytes(), b"mpx-player")
             self.assertNotIn("EXTRA", self.lookup.call_args.kwargs["env"])
+            self.assertEqual(self.lookup.call_args.kwargs["timeout"], 30)
             self.assertEqual(len({folder for _, _, folder in self.compiles}), 3)
             self.assertCountEqual([(name, flags) for name, flags, _ in self.compiles], [
                 ("native-tests", [*optimized, "--test"]),
@@ -184,6 +199,64 @@ class NativeBuilds(unittest.TestCase):
             check.native(self.work, self.env, test=True)
         self.assertCountEqual(self.completed, self.names[:2])
         self.assertEqual([args[-1] for args in self.executed], ["--quiet", "synthetic_100k", "full_catalog_100k"])
+
+    def test_gate_runs_import_audio_and_scale_before_python(self):
+        # Drive the actual gate with a synthetic import and command recorder.
+        demo = self.work / ".local/demo/album"
+        demo.mkdir(parents=True)
+        (demo / "one.flac").write_bytes(b"fixture")
+        calls = []
+        verified = []
+
+        class Recorded(subprocess.CompletedProcess):
+            def check_returncode(self):
+                verified.append(self.args[-1])
+                super().check_returncode()
+
+        def command(args, **kwargs):
+            if args[0] == "/fixture/rustc":
+                return self.run_command(args, **kwargs)
+            self.assertTrue(kwargs.get("check") or kwargs.get("stdout") == subprocess.PIPE)
+            if args[0] == self.work / "native-tests":
+                self.assertCountEqual(self.completed, self.names)
+                if args[-1] in ("synthetic_100k", "full_catalog_100k"):
+                    self.assertTrue(kwargs["check"])
+            if args[0] == self.work / "native-import-tests":
+                self.assertTrue(kwargs["check"])
+                self.assertTrue((self.work / "mpx-fixture-launcher").is_file())
+                dest = self.work / "incoming/MPX Imports"
+                dest.mkdir()
+                (dest / "one.flac").write_bytes(b"reviewed fixture")
+            calls.append((args[-1], kwargs.get("timeout")))
+            return Recorded(args, 0, stdout="1 passed;\n")
+
+        self.lookup.side_effect = [str(self.work), "MPX 0.0.1\n"]
+        with (patch.object(check, "snapshot", return_value=[]),
+              patch.object(check.runpy, "run_path", side_effect=[
+                  {"sources": lambda: None}, {"check": lambda: "0.0.1"}]),
+              patch.object(check.subprocess, "run", command)):
+            check.run_gate(self.work, self.env, "auto")
+        self.assertEqual(calls, [
+            (".", None), ("--quiet", None),
+            ("mac::assets::tests::embedded_player_javascript_parses", None),
+            ("mac::intake::tests::reviewed_copy_round_trip", None),
+            ("audio_tests::verify_audio", 120), ("synthetic_100k", None),
+            ("full_catalog_100k", None),
+            ("mac::intake::tests::hosted_copy_through_fixture_launcher", 30),
+            ("packaging/smoke.sh", None), ("-v", None)])
+        self.assertEqual(verified, [name for name, _ in calls[2:5]])
+
+    def test_lookup_timeout_and_invalid_outputs_stop_before_testing(self):
+        self.lookup.side_effect = subprocess.TimeoutExpired("rustc", 30)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            check.native(self.work, self.env, test=True)
+        self.assertFalse(self.compiles)
+        self.lookup.side_effect = None
+        for self.failure in ("empty", "linked", "hardlink"):
+            with self.assertRaisesRegex(OSError, "invalid compiler output"):
+                check.native(self.work, self.env, test=True)
+            self.assertFalse(self.executed)
+            self.assertFalse(list(self.work.iterdir()))
 
     def test_parallel_error_is_terminal_and_reaps_peers(self):
         for error in (subprocess.CalledProcessError(7, ["rustc"]), OSError(),

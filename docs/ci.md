@@ -52,7 +52,10 @@ requested setting, logical CPU count, memory estimate and actual worker count.
 It budgets two logical CPUs and 2 GiB per compiler after reserving 1 GiB, with
 at least one worker and at most one per target. These estimates limit concurrent
 compiler processes. Rust can use internal threads and memory usage can change
-during a build.
+during a build. The compiler lookup has a 30-second timeout. Each compiler
+invocation has a ten-minute timeout from its own start. A timeout fails the
+batch. The gate waits for other running compilers before removing scratch
+files and never runs tests against a partial batch.
 
 macOS requires normal memory pressure. `vm_stat` reports free and speculative
 pages separately, so the gate adds those two counts before converting to MiB.

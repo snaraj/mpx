@@ -192,7 +192,7 @@ def compile_batch(work, compiler, env, targets, workers, *, publish):
             try:
                 subprocess.run([compiler, "--edition=2021", *targets[name], "src/main.rs",
                                 "-o", directory / name], cwd=work, env=build_env,
-                               stdin=subprocess.DEVNULL, check=True)
+                               stdin=subprocess.DEVNULL, check=True, timeout=600)
                 info = (directory / name).lstat()
                 if not stat.S_ISREG(info.st_mode) or not info.st_size or info.st_nlink != 1:
                     raise OSError("invalid compiler output")
@@ -222,7 +222,8 @@ def native(work, env, *, test=False, jobs="auto", timing=None):
     lookup = {key: os.environ[key] for key in ("HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN")
               if key in os.environ}
     root = subprocess.check_output([compiler, "--print", "sysroot"], text=True, stdin=subprocess.DEVNULL,
-                                   env=dict(lookup, PATH=env["PATH"], RUSTUP_AUTO_INSTALL="0")).strip()
+                                   env=dict(lookup, PATH=env["PATH"], RUSTUP_AUTO_INSTALL="0"),
+                                   timeout=30).strip()
     if (Path(root) / "bin/rustc").is_file():
         compiler = Path(root) / "bin/rustc"
     build_env = dict(PATH=env["PATH"], RUSTUP_AUTO_INSTALL="0", TZ="UTC",
