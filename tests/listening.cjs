@@ -144,6 +144,11 @@ async function collectionScope(browser){
       await read(0);
     }
     await open(a);
+    assert.deepEqual(await page.evaluate(async label=>{
+      const {collectionLabel}=await import('/history.js');
+      return [label,null,'0'.repeat(64),label.toUpperCase(),label+'0',label.slice(1),[label],true,1]
+        .map(value=>collectionLabel(value)??null);
+    },a),[a,null,null,null,null,null,null,null,null]);
     // A read admitted before a source swap cannot return the earlier page.
     assert.deepEqual(await page.evaluate(async scope=>{
       const {collectionHistory}=await import('/history.js');

@@ -75,7 +75,8 @@ class Reader extends Bridge {
   }
   async call(req){
     const {target,covers,room}=this.fixture;
-    const keys=(...names)=>Object.keys(req).every(k=>k==='op'||names.includes(k));
+    const identify=['state','search','detail'].includes(req.op)&&req.collection===true;
+    const keys=(...names)=>Object.keys(req).every(k=>k==='op'||(k==='collection'&&identify)||names.includes(k));
     const allowed=
       (req.op==='state'&&keys('client'))||
       (req.op==='search'&&keys('query','after','limit')&&!req.query&&!req.after)||
@@ -87,7 +88,7 @@ class Reader extends Bridge {
         Number.isSafeInteger(req.count)&&req.count>0&&req.count<=524288&&req.offset+req.count<=target.size);
     if(!allowed){this.refused=true;throw Error('unexpected operation');}
     if(this.offline)throw Error('disconnected');
-    if(req.op==='state')return {ok:true,result:room};
+    if(req.op==='state')return {ok:true,result:identify?{...room,collection:this.fixture.collection}:room};
     const reply=await super.call(req);
     if(req.op==='read'&&reply.ok)this.readBytes+=req.count;
     return reply;
@@ -104,10 +105,11 @@ async function snapshot(args,fixture){
     return reply.result;
   }
   try{
-    const page=await get({op:'search'});
+    const page=await get({op:'search',collection:true});
     const t=fixture.target;
     check(page.next===null&&page.items.length===8&&page.items[0].id===t.id);
-    const detail=await get({op:'detail',track:t.id});
+    const detail=await get({op:'detail',track:t.id,collection:true});
+    check(digest(page.collection)&&!/^0+$/.test(page.collection)&&detail.collection===page.collection);
     check(detail.id===t.id&&detail.sha256===t.sha256&&detail.size===t.size&&
       detail.title===t.title&&detail.tags&&detail.cover===t.cover);
     const chunks=[];
@@ -160,7 +162,8 @@ async function localCopy({id,sha256,cover,title}){
     if(header>>>31)break;
   }
   if(pos>=data.byteLength||titles.length!==1||titles[0]!==item.title)return null;
-  return {title:item.title,tags:item.tags.title,hash:await hash(data),frames:await hash(data.slice(pos))};
+  return {title:item.title,tags:item.tags.title,collection:item.collection,
+    hash:await hash(data),frames:await hash(data.slice(pos))};
 }
 
 async function empty(page){
@@ -193,12 +196,26 @@ async function run(){
   const initial=fixture(args),t=initial.target;
   phase='source baseline';
   const before=await snapshot(args,initial);
+  // No collection ID, playback preference or extra property may be sent.
+  // Even an accidentally admitted negative case must stay disconnected.
+  phase='request validation';
+  for(const req of [
+    {op:'state',collection:1},{op:'state',collection:true,history:false},
+    {op:'search',collection:before.page.collection},{op:'search',collection:false},
+    {op:'detail',track:t.id,collection:{}},{op:'detail',track:t.id,collection:true,prepare:true},
+    {op:'cover',hash:t.cover,collection:true},
+    {op:'read',track:t.id,sha256:t.sha256,offset:0,count:1,collection:true}
+  ]){
+    const reader=new Reader(args,initial,true);
+    await reader.call(req).catch(()=>{});
+    check(reader.refused&&!reader.child);
+  }
   phase='browser setup';
   const engine=require('playwright')[mobile?'webkit':'chromium'];
   const tmp=fs.mkdtempSync(path.join(process.cwd(),'copy-profiles-'));
   const a=path.join(tmp,'first'),b=path.join(tmp,'second');
   async function visit(profile,offline,exercise){
-    const reader=new Reader(args,initial,offline);
+    const reader=new Reader(args,{...initial,collection:before.page.collection},offline);
     const options=mobile?{viewport:{width:390,height:844},hasTouch:true,isMobile:true}:{
       chromiumSandbox:true,
       args:['--mute-audio','--disable-background-networking','--disable-sync','--no-first-run',
@@ -237,7 +254,7 @@ async function run(){
       await page.waitForSelector('#download:enabled[aria-label^="Song saved"]');
       check(reader.readBytes===t.size);
       original=await page.evaluate(localCopy,t);
-      check(original?.hash===t.sha256&&original.title===t.title);
+      check(original?.hash===t.sha256&&original.title===t.title&&original.collection===before.page.collection);
     });
     phase='persistent edit';
     await visit(a,false,async(page,reader)=>{
@@ -249,7 +266,7 @@ async function run(){
       await page.getByRole('button',{name:'Save title',exact:true}).click();
       await page.locator('#tracks .track b').filter({hasText:edited}).waitFor();
       renamed=await page.evaluate(localCopy,t);
-      check(renamed?.title===edited&&equal(renamed.tags,[edited])&&
+      check(renamed?.title===edited&&equal(renamed.tags,[edited])&&renamed.collection===original.collection&&
         renamed.hash!==original.hash&&renamed.frames===original.frames);
       phase='disconnect';
       reader.close();

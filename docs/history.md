@@ -33,7 +33,10 @@ Previously exported files and clipboard contents remain outside MPX.
 ## Privacy and storage
 
 The player asks for a collection label with its usual library requests,
-even when recording is off. Keeping history adds no separate requests.
+even when recording is off. When you save an offline copy, its details
+include this label so the player can tell which library it came from.
+Older copies stay unchanged. The label contains no listening times or
+recording preference. Keeping history adds no separate requests.
 MPX does not send your choice or history to the library, other players,
 system media controls or analytics. Normal playback, room controls and the separate [system controls](media-controls.md)
 preference work as before. Private session affects history only.

@@ -444,6 +444,10 @@ export function listeningHistory(audio,source,report=()=>{},drain=()=>{},collect
   };
 }
 
+export function collectionLabel(label){
+  if(typeof label==='string'&&/^[0-9a-f]{64}$/.test(label)&&!/^0+$/.test(label))return label;
+}
+
 // Bind once per page. A connection to a different source must never
 // redirect an existing confirmation, export, playback callback or write.
 // Each recorder closes over immutable storage names, including pending work.
@@ -451,7 +455,7 @@ export function collectionHistory(audio,source,report,drain){
   let scope,active,previous,watcher,changed=false;
   function observe(label){
     if(changed)return;
-    const valid=typeof label==='string'&&/^[0-9a-f]{64}$/.test(label)&&!/^0+$/.test(label);
+    const valid=collectionLabel(label);
     if(active&&valid&&scope===label)return;
     if(active){
       changed=true;

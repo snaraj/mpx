@@ -1,6 +1,6 @@
 import {listening} from './sound.js';
 import {createInsights,renderInsights} from './insights.js';
-import {collectionHistory} from './history.js';
+import {collectionHistory,collectionLabel} from './history.js';
 import {continuous,queuePlan} from './gapless.js';
 import {savedItems,savedVersions,localAudio,localCover,audioUrl,save,rename,offlineControls,playbackCache,openPlaylistCopy} from './local.js';
 import {sleeve,dropSleeve,resetSleeves,suspendSleeves,labels,restored,saveLabels,shelfHint,primeShelf} from './visual.js';
@@ -390,9 +390,13 @@ async function call(op,data={},signal) {
     if(rejoinReason)throw Error(rejoinReason);
   }
   if(identify){
-    const label=message.result?.collection;
+    const label=collectionLabel(message.result?.collection);
     journal.observe(label);
-    if(op==='search'&&label)for(const row of message.result.items)row.collection=label;
+    if(!label&&message.result)delete message.result.collection;
+    if(op==='search')for(const row of message.result.items){
+      if(label)row.collection=label;
+      else delete row.collection;
+    }
   }
   return message.result;
 }
