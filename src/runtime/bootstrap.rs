@@ -237,7 +237,19 @@ pub(crate) fn publish_catalog(
 ) -> Result<()> {
     if !exists(dir, PENDING)? {
         check(state.is_none() && exists(dir, CATALOG)?)?;
-        return storage::publish(&dir.join(CATALOG), fill);
+        // Scanning and syncing the candidate leave playback controls free.
+        // Serialize only its rename against admission and the room commit.
+        return storage::publish_checked(&dir.join(CATALOG), fill, |parent| {
+            // Lock the directory renameat will use, even if its name changed
+            // during the scan. Never acquire a lock in a replacement library.
+            let lock = Initialization::lock_parent(parent)?;
+            let current = storage::state_fd(dir)?;
+            check(
+                identity(&parent.metadata().map_err(|_| IO)?)
+                    == identity(&current.metadata().map_err(|_| IO)?),
+            )?;
+            Ok(lock)
+        });
     }
     let mut txn = Transaction::read(dir)?;
     check(txn.outputs.is_none() && state.is_some() == exists(dir, MANIFEST)?)?;

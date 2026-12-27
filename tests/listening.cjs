@@ -641,28 +641,41 @@ async function compareProfiles(browser){
       if(match.B!==0)throw Error('Level match B trim '+match.B+' dB, expected unchanged (0 dB)');
       const ctx=new OfflineAudioContext(2,frames,rate);
       const graph=rack(ctx,ctx.destination,{...A,enabled:true,matchDb:match.A});
-      const input=ctx.createBufferSource();
-      input.buffer=ctx.createBuffer(2,frames,rate);
-      channels.forEach((plane,i)=>input.buffer.getChannelData(i).set(plane));
-      input.connect(graph.input);
-      input.start();
-      const rendered=await ctx.startRendering();
-      graph.close();
+      // Exercise the independent stereo graph with the same source lifetime
+      // as the four-channel comparison. Keep the original buffer and clock.
+      function startStereo(){
+        const input=ctx.createBufferSource();
+        input.buffer=ctx.createBuffer(2,frames,rate);
+        channels.forEach((plane,i)=>input.buffer.getChannelData(i).set(plane));
+        input.connect(graph.input);
+        input.start();
+      }
+      let rendered;
+      try{
+        startStereo();
+        rendered=await ctx.startRendering();
+      }finally{graph.close();}
       // Scan in frame order. Report only error magnitude and zero-based location.
       const output=channels.map((_,c)=>rendered.getChannelData(c));
       const gain=10**(-6/20),limit=1e-6;
-      let peak=0,firstChannel=-1,firstIndex=-1;
+      const peaks=[0,0],first=[-1,-1];
+      let firstChannel=-1,firstIndex=-1;
       for(let i=0;i<frames;i++){
         for(let c=0;c<2;c++){
           const error=Math.abs(output[c][i]-channels[c][i]*gain);
           if(!Number.isFinite(error))
             throw Error('Level match nonfinite sample error at channel '+c+', index '+i);
-          if(error>=limit&&firstIndex===-1){firstChannel=c;firstIndex=i;}
-          peak=Math.max(peak,error);
+          if(error>=limit){
+            if(first[c]===-1)first[c]=i;
+            if(firstIndex===-1){firstChannel=c;firstIndex=i;}
+          }
+          peaks[c]=Math.max(peaks[c],error);
         }
       }
+      const peak=Math.max(...peaks);
       if(peak>=limit)throw Error('Level match peak absolute sample error '+peak+' must be < '+limit+
-        ', first mismatch at channel '+firstChannel+', index '+firstIndex);
+        ', first mismatch at channel '+firstChannel+', index '+firstIndex+
+        ', peaks L/R '+peaks.join('/')+', first indices L/R '+first.join('/'));
       const swap=await compareLevels(channels,rate,A,{...B,mode:'swap'});
       if(!(Math.abs(swap.A+6)<1e-5&&swap.B===0))
         throw Error('Unexpected stereo swap comparison');
@@ -672,23 +685,33 @@ async function compareProfiles(browser){
         if(!refused)throw Error('Invalid gain-only trim accepted');
       }
       // Gain-only comparisons need no offline clock. For an active mixer,
-      // introduce a mismatch solely in the second dry channel. The measured
-      // pair must be refused even though the wet channels are untouched.
+      // corrupt each dry channel separately. Refuse a shifted quantum and a
+      // final-frame error even when the wet channels are untouched.
       const original=OfflineAudioContext.prototype.startRendering;
       let renders=0;
       try{
         OfflineAudioContext.prototype.startRendering=async function(){
           renders++;
           const out=await original.call(this);
-          out.getChannelData(3)[frames-1]=2;
+          for(let c=0;c<2;c++){
+            const plane=out.getChannelData(c+2);
+            if(plane.some((x,i)=>x!==channels[c][i]))throw Error('Unreliable dry control on channel '+c);
+          }
+          if(renders===1){
+            const left=out.getChannelData(2);
+            left.copyWithin(3072+128,3072);
+            left.fill(0,3072,3072+128);
+          }else out.getChannelData(3)[frames-1]=2;
           return out;
         };
         const reverse=await compareLevels(channels,rate,{...B,preamp:-12,matchDb:-3},B);
         if(renders||reverse.A!==0||Math.abs(reverse.B+9)>=1e-5)
           throw Error('Constant profile gain and trim did not compose');
-        const invalid=await compareLevels(channels,rate,A,{...B,balance:100})
-          .then(()=>false,e=>e.message.includes('skipped samples'));
-        if(!invalid||renders!==1)throw Error('Unverified input accepted for comparison');
+        for(let i=0;i<2;i++){
+          const invalid=await compareLevels(channels,rate,A,{...B,balance:100})
+            .then(()=>false,e=>e.message.includes('skipped samples'));
+          if(!invalid||renders!==i+1)throw Error('Unverified comparison input on channel '+i);
+        }
       }finally{OfflineAudioContext.prototype.startRendering=original;}
       const silent=channels.map(()=>new Float32Array(frames));
       const refused=await compareLevels(silent,rate,A,B).then(()=>false,()=>true);

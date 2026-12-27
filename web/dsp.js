@@ -490,6 +490,19 @@ function levelOffset(profile,rate){
   return db;
 }
 
+// Keep the source wrapper out of the suspended async function. In WebKit,
+// retaining it through startRendering can coincide with silent quanta even
+// without a rack. The offline graph owns the started, non-looping source
+// for the duration of this one buffer. Still check every dry sample below.
+function startExcerpt(ctx,channels,reference,target){
+  const input=ctx.createBufferSource(),samples=ctx.createBuffer(2,channels[0].length,ctx.sampleRate);
+  for(let i=0;i<2;i++)samples.getChannelData(i).set(channels[i]);
+  input.buffer=samples;
+  input.connect(reference);
+  input.connect(target);
+  input.start();
+}
+
 // Compare the same short input twice. No playback destination, catalog
 // identifiers, files or network I/O.
 export async function compareLevels(channels,rate,a,b,valid=()=>true){
@@ -507,9 +520,6 @@ export async function compareLevels(channels,rate,a,b,valid=()=>true){
     // If the input shifted, never offer a correction from that passage.
     const ctx=new OfflineAudioContext(4,frames,rate);
     if(ctx.sampleRate!==rate)throw Error('Unsupported analysis rate.');
-    const input=ctx.createBufferSource(),samples=ctx.createBuffer(2,frames,rate);
-    for(let i=0;i<2;i++)samples.getChannelData(i).set(channels[i]);
-    input.buffer=samples;
     const wet=ctx.createChannelSplitter(2),reference=ctx.createChannelSplitter(2);
     const output=ctx.createChannelMerger(4);
     const graph=rack(ctx,wet,profile);
@@ -519,9 +529,7 @@ export async function compareLevels(channels,rate,a,b,valid=()=>true){
         reference.connect(output,i,i+2);
       }
       output.connect(ctx.destination);
-      input.connect(reference);
-      input.connect(graph.input);
-      input.start();
+      startExcerpt(ctx,channels,reference,graph.input);
       const out=await ctx.startRendering();
       if(!valid())throw Error('Measurement cancelled.');
       for(let i=0;i<2;i++){
@@ -531,7 +539,7 @@ export async function compareLevels(channels,rate,a,b,valid=()=>true){
       }
       return weightedLevel([out.getChannelData(0),out.getChannelData(1)],rate);
     }finally{
-      input.disconnect();graph.close();
+      graph.close();
       wet.disconnect();reference.disconnect();output.disconnect();
     }
   }
