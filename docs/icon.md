@@ -59,18 +59,24 @@ WCAG 2.2 asks for 3 in graphics that people must recognize, and exempts logos.
 
 ## Where he appears
 
-Exact means that every pixel has one of the colors above.
+These files have exactly the colors above:
 
-| File | Where | Colors |
-|---|---|---|
-| [wizard-day.png](icon/wizard-day.png)<br>[wizard-night.png](icon/wizard-night.png) | The detailed drawing at its true size, 128 × 128 | Exact |
-| [wizard-day.gif](icon/wizard-day.gif)<br>[wizard-night.gif](icon/wizard-night.gif) | This page and the README files | Exact |
-| [web/favicon.svg](../web/favicon.svg) | Browser tabs | Exact |
-| [src/wizard.rs](../src/wizard.rs) | `mpx --help` in color terminals | Exact, or picked from the 256 that older ones have |
-| [web/wizard.png](../web/wizard.png) | `mpx --help` in kitty and Ghostty | Changed by light. It is a 3D rendering |
-| [Assets.car, Mark.icns](../packaging/macos) | The Mac app | Changed by Apple's glass effect |
-| [MPX.icon](https://github.com/snaraj/mpx-client/tree/main/apple/MPX.icon) in MPX Client | The iPhone app | Exact layers, then Apple's glass effect |
-| [wizard.*](https://github.com/snaraj/mpx-music) and the link pictures of the website | The page and link previews | Exact, except the compressed video |
+- [wizard-day.png](icon/wizard-day.png) and [wizard-night.png](icon/wizard-night.png): the detailed
+  drawing at its true size, 128 × 128
+- [wizard-day.gif](icon/wizard-day.gif) and [wizard-night.gif](icon/wizard-night.gif): this page and
+  the README files
+- [web/favicon.svg](../web/favicon.svg): browser tabs
+- [src/wizard.rs](../src/wizard.rs): `mpx --help` in color terminals. Older ones get colors picked by
+  eye from their 256
+- [MPX.icon](https://github.com/snaraj/mpx-client/tree/main/apple/MPX.icon) in MPX Client: the flat
+  layers of the iPhone and Mac icon
+- [The website's pictures](https://github.com/snaraj/mpx-music): the page and link previews
+
+Light or compression changes the colors in these:
+
+- [web/wizard.png](../web/wizard.png): `mpx --help` in kitty and Ghostty, a 3D rendering
+- [Assets.car and Mark.icns](../packaging/macos): the Mac app, with Apple's glass effect
+- `wizard-link.mp4` on the website: the video in a texted link
 
 ## Change him
 
