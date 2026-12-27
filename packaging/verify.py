@@ -51,7 +51,8 @@ def read_archive(path, limit, *, allow_empty=False):
 def input_name(name):
     require(len(name) <= 240 and re.fullmatch(
         r"(?:src/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.rs"
-        r"|web/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.(?:html|css|js))", name))
+        r"|web/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.(?:html|css|js)"
+        r"|web/(?:favicon\.svg|wizard\.png))", name))
 
 
 def release(files):

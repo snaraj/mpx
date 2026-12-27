@@ -27,6 +27,7 @@ mod session_cli;
 mod storage;
 mod transport;
 mod version;
+mod wizard;
 use catalog::{scan, Engine};
 #[cfg(target_os = "macos")]
 use desktop::{desktop_request, desktop_rescan};
@@ -96,6 +97,7 @@ fn execute() -> Result<()> {
             Ok(())
         }
         "-h" | "--help" => {
+            print!("{}", wizard::greeting());
             println!("MPX {VERSION}\n  decode-flac      stdin FLAC to stdout integer PCM\n  join-flac FILE...    matching FLAC files to continuous stdout PCM\n  index MEDIA DIRECTORY [--defer-hash]\n  coverage INDEX_DIR   aggregate catalog counts only\n  serve DIRECTORY\n  open [DIRECTORY]     macOS\n  start | check | health | scan | proxy     Linux container");
             println!(
                 "  session N state | session N ACTION [VALUE] --client ID    emit one JSON request"

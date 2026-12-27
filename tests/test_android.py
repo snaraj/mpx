@@ -74,7 +74,12 @@ class AndroidTests(unittest.TestCase):
             self.assertIn(rule, page)
         self.assertIn('<span hidden><button id="openFolder" disabled>', page)
         self.assertIn('<input type="file" id="files" multiple hidden>', page)
-        self.assertNotRegex(page, r'''(?i)\b(?:src|href)=["'](?!#)''')
+        # The tab icon is written into the page itself. Nothing may be fetched.
+        icon = base64.b64encode((ROOT / "web/favicon.svg").read_bytes()).decode()
+        rest = page.replace(f'<link rel="icon" href="data:image/svg+xml;base64,{icon}">', "")
+        self.assertLess(len(rest), len(page))
+        self.assertNotRegex(rest, r'''(?i)\b(?:src|href)=["'](?!#)''')
+        self.assertNotIn("data:", rest.replace("img-src blob: data:;", ""))
 
     def test_only_bundled_asset_allowed(self):
         # Exercise the APK ZIP gate in isolation, without compiling or loading a DEX.

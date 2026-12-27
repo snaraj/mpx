@@ -7,6 +7,7 @@
 <key>CFBundleIdentifier</key><string>local.mpx.musicplayer</string>
 <key>CFBundleExecutable</key><string>MPX</string>
 <key>CFBundleIconFile</key><string>Mark.icns</string>
+<key>CFBundleIconName</key><string>MPX</string>
 <key>CFBundleShortVersionString</key><string>0.4.0</string>
 <key>CFBundleVersion</key><string>13</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
