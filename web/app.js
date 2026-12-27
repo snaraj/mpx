@@ -327,9 +327,11 @@ async function settleJoin(job){
     temporary.warm(null);
   }
 }
-function notify(msg) {
-  clearTimeout(timer); $('notice').hidden=false; $('notice').textContent=msg;
-  timer=setTimeout(()=>$('notice').hidden=true,4000);
+function notify(msg,byTracks=false) {
+  const notice=$('notice'),anchor=byTracks?$('tracks'):audio;
+  if(notice.nextElementSibling!==anchor)anchor.before(notice);
+  clearTimeout(timer);notice.hidden=false;notice.textContent=msg;
+  timer=setTimeout(()=>notice.hidden=true,4000);
 }
 function connected(value) {
   if(!value)cancelQueueTap('Connection lost. Try adding the song again after reconnecting.');
@@ -1795,7 +1797,7 @@ function edit(t) {
         items=saved=saved.map(row=>matches(row)?visible??updated:row);
         render(true,null,copy);
       }
-      notify('Updated on this device');
+      notify('Updated on this device',view==='saved'&&!!selected);
     }catch(e){msg.textContent=e.message;}
   });
   body.append(name,submit,msg);name.focus();

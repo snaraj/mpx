@@ -352,6 +352,19 @@ async function disconnected(page,[a,b]){
   assert.equal(await page.locator('#album').textContent(),'Updated');
   assert.equal(await page.locator('#edition').textContent(),'Offline playlist · 1 of 3');
   assert(await page.locator('#download:focus').count());
+  const viewport=page.viewportSize();
+  for(const width of [320,390]){
+    await page.setViewportSize({width,height:844});
+    assert(await page.evaluate(index=>{
+      const rect=selector=>document.querySelector(selector).getBoundingClientRect();
+      const note=rect('#notice'),button=document.querySelectorAll('#tracks button')[index];
+      const box=button.getBoundingClientRect();
+      return note.width>0&&note.height>0&&note.top>=rect('#description .actions').bottom&&
+        note.bottom<=rect('#tracks').top&&
+        button.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2));
+    },width===320?2:1),'Edit confirmation covers controls or tracks at '+width);
+  }
+  await page.setViewportSize(viewport);
   assert.deepEqual(await page.locator('#tracks .track b').allTextContents(),[renamed,renamed,a.title]);
   await page.click('#queue');
   assert.deepEqual(await page.locator('.ml-row strong').allTextContents(),[renamed,a.title]);
@@ -379,6 +392,7 @@ async function disconnected(page,[a,b]){
       const before=get('edition').textContent,count=outputs.length;
       get('notice').textContent='';
       await get(id).onclick();
+      if(get('notice').parentElement!==document.body)throw Error('Playlist failure kept the inline success position');
       if(!get('notice').textContent.includes('Reopen Offline playlists')||
          get('edition').textContent!==before||get('toggle').ariaLabel!=='Play'||
          outputs.length!==count||outputs.some(ctx=>ctx.frames))throw Error('Stale playlist accepted by '+id);
