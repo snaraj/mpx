@@ -55,6 +55,7 @@ let state={rev:-1,queue:[]},recoverLibrary=false,isLocal=false,busy=false,timer,
 // Commands use the newest observed revision. Only a completed transition can
 // suppress another poll of that revision (detail may be temporarily unavailable).
 let appliedRev=-1,loadedOccurrence,pendingPause=null,pendingEnd=null,preparing=null;
+let confirmingPause=null;
 const preparations=new Map();
 const sameTurn=(a,b)=>a.owner===b.owner&&a.occurrence===b.occurrence&&a.track===b.track;
 const ownsTurn=()=>!rejoinReason&&!isLocal&&state.owner===id&&state.playing&&!pendingPause;
@@ -162,7 +163,7 @@ const collection=lists({saveList:transfers.batch,call,panel,button,el,notify,com
 // acknowledgement is in flight. No third track is admitted before that ack.
 const temporary=playbackCache(queueDetail);
 let joining=null,nativeOnly=false,lastSeconds=0;
-window.addEventListener('pagehide',()=>{copyRequest=null;stopOutput();temporary.clear();sound.pause();});
+window.addEventListener('pagehide',()=>{cancelQueueTap();copyRequest=null;stopOutput();temporary.clear();sound.pause();});
 // Selection and room position are never evidence of playback. The FLAC
 // scheduler supplies its own occurrence and applies its exact gain cutoff.
 const journal=collectionHistory(audio,path=>{
@@ -216,6 +217,7 @@ const output=continuous({
 const platform=mediaControls();
 function stopped(){return output.active?output.paused:audio.paused;}
 function stopOutput(reason='unknown'){
+  nativeAttempt=null;
   platform.reset();
   joining=null;
   output.stop();
@@ -223,6 +225,7 @@ function stopOutput(reason='unknown'){
   temporary.warm(null);
 }
 function pauseOutput(){
+  nativeAttempt=null;
   if(output.transitioning)stopOutput();
   else if(output.active)output.pause();
   journal.stop('paused');
@@ -326,6 +329,7 @@ function notify(msg) {
   timer=setTimeout(()=>$('notice').hidden=true,4000);
 }
 function connected(value) {
+  if(!value)cancelQueueTap('Connection lost. Try adding the song again after reconnecting.');
   if(!value&&!isLocal)temporary.warm(null);
   if(!value&&!isLocal&&!ownsTurn())platform.reset();
   if (value&&!online) $('notice').hidden=true;
@@ -437,7 +441,7 @@ function trackRow(track,list=false,copy=null) {
     const menu=button('…',()=>collection.menu(track));
     menu.className='row-menu';attr(menu,'label','More options for '+track.title);menu.title='More options';
     row.append(menu);
-    const add=button('+',async()=>{if(await command('enqueue',{track:track.id}))notify('Added to queue');});
+    const add=button('+',()=>queueTrack(track,add));
     add.className='';attr(add,'label','Queue '+track.title);add.title='Add to queue';
     row.append(add);
   }
@@ -981,7 +985,8 @@ async function preparePlayback(t){
     // Latch the failure until the server acknowledges pause. Play retries
     // explicitly, rather than rehashing on each poll or queue edit.
     pendingPause=state;
-    notify(e.message+' Press Play to retry.');
+    notify(e.code==='changed'?'Recording changed. Refresh the library and select it again.':
+      e.message+' Press Play to retry.');
     updateControls();
   }
   if(preparing===job)void sync();
@@ -1000,6 +1005,7 @@ async function nativeSource(t,local,tick){
   return true;
 }
 async function load(t,local) {
+  failedAttempt=null;
   stopOutput('skipped');
   playingCopy=copyRequest=null;
   const tick=++loading;
@@ -1272,8 +1278,36 @@ function seekTo(seconds){
   clearTimeout(scrubTimer);
   scrubTimer=setTimeout(commitSeek,140);
 }
+// A rejected play promise can outlive the media element's source or even
+// a second occurrence of the same recording. Only stop the current attempt.
+const failedRecording='Playback stopped. Check the recording, refresh the library and select it again.';
+let nativeAttempt=null,failedAttempt=null;
+const failedTurn=()=>failedAttempt?.tick===loading&&sameTurn(failedAttempt.turn,state)&&ownsSource();
+function liveNative(job){
+  return !!job&&job===nativeAttempt&&nativeOnly&&!output.active&&job.tick===loading&&
+    job.src===audio.src&&job.item===current&&job.local===isLocal&&
+    (isLocal||(!pendingEnd&&ownsTurn()&&loadedTurn()&&sameTurn(job.turn,state)));
+}
+function stopFailedNative(job){
+  if(!liveNative(job))return;
+  nativeAttempt=null;
+  if(isLocal)return notify('Unable to play. Check the source or codec.');
+  // NotSupportedError can reject play() without populating audio.error.
+  // Do not retry that same loaded occurrence on a local or remote Play.
+  failedAttempt={tick:job.tick,turn:job.turn};
+  journal.stop('interrupted');
+  temporary.clear();
+  sound.pause();
+  pendingPause=state;
+  settle();
+  updateControls();
+  notify(failedRecording);
+}
+// The Mac player first attempts a verified copy for custom-scheme failures.
+const nativeFailure=stopFailedNative;
 async function nativePlay(seconds,session){
   const tick=loading;
+  let job;
   try{
     if(!audio.hasAttribute('src')){
       if(!await nativeSource(current,isLocal,tick))return;
@@ -1288,14 +1322,24 @@ async function nativePlay(seconds,session){
     outputSettings();
     if(!platform.consent(session))return;
     sound.media();
+    job=nativeAttempt={tick,item:current,src:audio.src,local:isLocal,turn:state};
     await audio.play();
-  }catch(e){if(e.name!=='AbortError')notify('Press Play here to enable audio, or check codec support.');}
+  }catch(e){
+    if(e.name==='AbortError'||tick!==loading||(job&&!liveNative(job)))return;
+    if(job&&(audio.error||e.name==='NotSupportedError'))return nativeFailure(job);
+    notify('Press Play here to enable audio, or check codec support.');
+  }
 }
 async function play(session){
   if(!current||!platform.consent(session))return;
   if(!isLocal){
     checkOutput();
     if(!outputLease||!ownsTurn()||!loadedTurn()||pendingEnd)return;
+    if(failedTurn()){
+      pendingPause=state;
+      settle();
+      return notify(failedRecording);
+    }
   }
   if(!nativeOnly){
     outputSettings();
@@ -1363,6 +1407,7 @@ async function apply(nextState,stamp,force=false,explicitPlay=false){
   state=nextState;
   if(state.rev!==previous.rev)collection.roomChanged();
   const newTurn=!sameTurn(previous,state);
+  if(newTurn)failedAttempt=null;
   const seek=(state.seek_rev??0)>(previous.seek_rev??0);
   const restartAfterSeek=seek&&!!pendingEnd;
   if(!isLocal&&(newTurn||seek||!state.playing))cancelScrub();
@@ -1435,11 +1480,45 @@ async function apply(nextState,stamp,force=false,explicitPlay=false){
   appliedRev=state.rev;
   updateControls();
 }
-async function command(action,params={}) {
+// Pause silences the output before its reply arrives. Keep one explicit
+// selection only until that reply. Release the row even if the request stalls.
+function cancelQueueTap(message){
+  const pause=confirmingPause;
+  confirmingPause=null;
+  if(!pause?.add)return;
+  clearTimeout(pause.timer);
+  pause.add=null;
+  if(message)notify(message);
+}
+async function queueTrack(track,button){
+  if(changing){
+    const pause=confirmingPause;
+    if(pause?.add)return notify('One song is waiting for Pause. Wait to add another.');
+    if(!pause||!online||isLocal||remaining(pause.stamp)<=0){
+      notify('Playback is changing. Try adding this song again.');
+      return;
+    }
+    pause.add={track,button,serial,selected};
+    pause.timer=setTimeout(()=>{
+      if(pause===confirmingPause)cancelQueueTap('Pause was not confirmed. Try adding the song again.');
+    },remaining(pause.stamp));
+    notify('Waiting for Pause to add the song…');
+    return;
+  }
+  if(await command('enqueue',{track:track.id}))notify('Added to queue');
+}
+// Only an explicit pause can hold a tap. Automatic recovery and switching
+// to a local copy must never carry a queue edit across that transition.
+function pauseFromControl(){
+  return command('pause',{},{acceptAdd:true});
+}
+async function command(action,params={},{acceptAdd=false}={}) {
   if(changing)return false;
   const advancing=pendingEnd&&['select','next'].includes(action)?pendingEnd:null;
   changing=true;
   const stamp=requestTime();
+  const pause=action==='pause'?{turn:state,stamp}:null;
+  confirmingPause=acceptAdd&&state.playing&&!isLocal?pause:null;
   let result;
   try{
     if((action==='pause'||action==='leave')&&state.playing){
@@ -1447,6 +1526,11 @@ async function command(action,params={}) {
       if(ms!==null&&ms>checkpoint())params={...params,...cursorFields(),position_ms:ms};
     }
     result=await call('control',{action,client:id,rev:state.rev,...params});
+    // Applying a contradictory success would immediately settle another
+    // pending Pause. Leave recovery to a fresh poll instead.
+    if(pause&&(result?.playing!==false||result.rev!==pause.turn.rev+1||
+              !sameTurn(pause.turn,result)||remaining(stamp)<=0))
+      throw Error('Pause was not confirmed.');
   }catch(e){
     // A conflict or a lost reply is ambiguous. Only a later state poll may
     // retry an end, using the latest queue and the same owner/occurrence.
@@ -1459,13 +1543,27 @@ async function command(action,params={}) {
       pauseOutput();
       updateControls();
       notify('Next recording unavailable. Refresh the collection or choose another song.');
-    }else if(!pendingEnd)notify(e.message);
+    }else if(pause?.add)notify('Pause was not confirmed. Try adding the song again.');
+    else if(!pendingEnd)notify(e.message);
     return false;
   }
-  finally{changing=false;}
+  finally{
+    changing=false;
+    if(pause){
+      clearTimeout(pause.timer);
+      confirmingPause=null;
+    }
+  }
   void apply(result,stamp,action==='select'||action==='take'||action==='sequence',action==='play')
     .catch(e=>notify(e.message));
   settle();
+  if(pause?.add){
+    const add=pause.add;
+    if(online&&!isLocal&&!rejoinReason&&!changing&&remaining(stamp)>0&&state===result&&
+       serial===add.serial&&selected===add.selected&&add.button.isConnected)
+      void queueTrack(add.track,add.button);
+    else notify('Playback changed. Try adding the song again.');
+  }
   return true;
 }
 // Only explicit commands wait for IndexedDB. A newer command (even Pause,
@@ -1540,6 +1638,7 @@ async function toggle(session=null){
   }
   if(remote()&&!online)return notify('Reconnect to control the other player.');
   if(!current&&(isLocal||!state.track))return playSelected();
+  if(failedTurn())return notify(failedRecording);
   if(isLocal){
     if(stopped()&&playingCopy)return checkedCopy(playingCopy.list,
       ()=>stopped()&&platform.accepts(session),()=>play(session),true);
@@ -1552,9 +1651,9 @@ async function toggle(session=null){
     cancelPreparation();
     pauseOutput();
     updateControls();
-    if(online)await command('pause');
+    if(online)await pauseFromControl();
   }else if(!online)notify('Reconnect to resume streaming.');
-  else if(!pendingPause)await command(remote()&&state.playing?'pause':'play');
+  else if(!pendingPause)await (remote()&&state.playing?pauseFromControl():command('play'));
 }
 function albumSequence(){
   const tracks=albumTracks(current,isLocal);
@@ -1936,7 +2035,7 @@ audio.onended=()=>{
   rememberEnd();
   settle();
 };
-audio.onerror=()=>{if(state.owner===id||isLocal)notify('Unable to play. Check the source or codec.');};
+audio.onerror=()=>{if(audio.error)nativeFailure(nativeAttempt);};
 for(const name of ['library','saved'])$(name).onclick=()=>{
   recoverLibrary=false;
   // Choosing Collection again is an explicit refresh. Always read every page.

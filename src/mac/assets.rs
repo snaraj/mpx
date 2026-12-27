@@ -196,27 +196,26 @@ fn storage() -> String {
 // pause, handoff or replacement cannot start a delayed play.
 const FALLBACK: &str = r#"
 let fallback;
-audio.onerror=async()=>{
-  const failed=()=>notify('Unable to play. Check the source or codec.');
-  if(isLocal || audio.src.startsWith('blob:'))return failed();
-  if(!ownsTurn() || !loadedTurn() || !current?.sha256 || fallback)return;
-  const turn=state, tick=loading, item=current, job=fallback=new AbortController();
-  const live=()=>loading===tick&&current===item&&ownsTurn()&&sameTurn(turn,state)&&!job.signal.aborted;
+async function nativeFailure(attempt){
+  if(!liveNative(attempt))return;
+  if(isLocal||audio.src.startsWith('blob:'))return stopFailedNative(attempt);
+  if(!current?.sha256||fallback)return;
+  const job=fallback=new AbortController();
   updateControls();
   try {
-    const blob=await verifiedAudio(item,()=>{},job.signal);
-    if(!live())return;
+    const blob=await verifiedAudio(attempt.item,()=>{},job.signal);
+    if(!liveNative(attempt)||job.signal.aborted)return;
     audio.src=URL.createObjectURL(blob);
     void play();
-  } catch {if(live())failed();}
+  } catch {if(!job.signal.aborted)stopFailedNative(attempt);}
   finally {if(fallback===job){fallback=null;updateControls();}}
-};
+}
 "#;
 
 fn player() -> Result<String> {
     let handler = APP
         .lines()
-        .find(|line| line.starts_with("audio.onerror="))
+        .find(|line| *line == "const nativeFailure=stopFailedNative;")
         .ok_or("invalid")?;
     Ok(APP
         .replace(
@@ -237,7 +236,6 @@ fn player() -> Result<String> {
         // A pause assignment can be a single unbraced branch. Preserve
         // that statement boundary so the following else still binds.
         .replace("pendingPause=state;", "{fallback?.abort();fallback=null;pendingPause=state;}")
-        .replace("if(e.name!=='AbortError')notify(", "if(e.name!=='AbortError'&&!(e.name==='NotSupportedError'&&audio.src.startsWith('mpx:')))notify(")
         .replace(handler, FALLBACK))
 }
 
