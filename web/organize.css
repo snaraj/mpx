@@ -21,6 +21,16 @@
   font:500 clamp(36px,4vw,46px)/1.04 'Iowan Old Style','Palatino Linotype',Georgia,serif;
   letter-spacing:-.045em;
 }
+/* Keep Close beside the scrolling counts, sized by the button itself. */
+#panel[open]:has(.org-coverage) {
+  display:flex;
+  flex-direction:row-reverse;
+  align-items:start;
+  gap:8px;
+}
+#panel:has(.org-coverage)>form[method=dialog] {flex:none}
+#panel:has(.org-coverage)>#body {flex:1;min-width:0}
+#panel:has(.org-coverage) #panel-title {margin-inline-end:0}
 .organize {
   --book:'Iowan Old Style','Palatino Linotype',Georgia,serif;
   --wash:#eceae1;
