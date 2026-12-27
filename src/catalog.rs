@@ -909,13 +909,20 @@ impl Index {
         Ok(facets)
     }
 
+    fn overlap_facets(rows: usize, available: impl FnOnce() -> Option<usize>) -> bool {
+        // Transferring parsed rows between threads slowed the first filter
+        // on Linux ARM64. Enable it only on the measured faster target.
+        cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && rows >= 4096
+            && available().is_some_and(|n| n >= 3)
+    }
+
     fn organizer(&self) -> Result<&crate::organize::Organizer> {
         self.facets
             .get_or_init(|| {
-                // Keep small libraries and constrained or unknown CPU budgets
-                // serial. Leave capacity for the player on larger machines.
-                let overlap = self.rows.len() >= 4096
-                    && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 3);
+                let overlap = Self::overlap_facets(self.rows.len(), || {
+                    std::thread::available_parallelism().ok().map(|n| n.get())
+                });
                 self.build_facets(overlap)
             })
             .as_ref()
@@ -2118,6 +2125,18 @@ impl Engine {
             _ => Err(BAD),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn facet_batches_require_a_measured_platform_and_spare_capacity() {
+    assert!(!Index::overlap_facets(4095, || unreachable!()));
+    for cpus in [None, Some(1), Some(2)] {
+        assert!(!Index::overlap_facets(4096, || cpus));
+    }
+    let supported = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+    assert_eq!(Index::overlap_facets(4096, || Some(3)), supported);
+    assert_eq!(Index::overlap_facets(100_000, || Some(16)), supported);
 }
 
 #[cfg(test)]

@@ -61,14 +61,14 @@ decoding, file transfers, artwork, client rendering and playback.
 
 ## First filter
 
-The first filter builds the metadata index on demand. For at least 4,096
-recordings and three or more reported logical CPUs, one additional thread
+The first filter builds the metadata index on demand. On Apple silicon Macs
+with at least 4,096 recordings and three or more reported logical CPUs, a worker
 reads and parses checked frames while the requester indexes the preceding
 batch in catalog order. A batch holds up to 64 rows and 64 KiB of serialized
 payload. The decoded objects take additional memory. The two threads exchange
 batches directly without a queue. A larger frame switches the remaining rows
-to serial processing. Smaller catalogs, limited or unknown CPU availability
-and failed thread creation use the serial path throughout.
+to serial processing. Other platforms, smaller catalogs, limited or unknown
+CPU availability and failed worker creation use the serial path throughout.
 
 Compare `first_facet` and `facet_after_reload` across fresh paired processes.
 Include CPU seconds, peak memory, catalog open, replacement search and warm
