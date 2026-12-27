@@ -641,6 +641,180 @@ async function legacyPartition(queuePlan,blocks){
   await assert.rejects(decode(2),/Invalid/);
   await assert.rejects(decode(4,false,true),/Invalid/);
 }
+// stop() also replays an already posted event in this rig. A cancelled
+// source must not release a second share of the common playback window.
+async function retiredCredit(rolling){
+  const rate=48000,count=12000,ctx=new Context({sampleRate:rate});
+  const budget={queued:0},entry={first:0,count};
+  async function* open(){
+    yield {frames:count,planes:[new Float32Array(count),new Float32Array(count)]};
+  }
+  const clock=rolling(ctx,{rate,channels:2,frames:count,entries:[entry]},ctx.createGain(),
+    ()=>assert.fail('cancelled end'),open,assert.fail,()=>{},{budget,scheduled(){}});
+  clock.play();
+  await flush();
+  assert.equal(budget.queued,count);
+  clock.close();
+  ctx.nodes[0].fire();
+  assert.equal(budget.queued,0,'late cancellation credit');
+  // A history observer may close the clock on its final drain or while
+  // settling a previous completion. Neither path can reclaim credit twice.
+  for(const blocks of [1,2]){
+    const frames=count*blocks,first=ctx.nodes.length;
+    async function* audio(){for(let i=0;i<blocks;i++)yield* open();}
+    const active=rolling(ctx,{rate,channels:2,frames,entries:[{first:0,count:frames}]},ctx.output,
+      ()=>assert.fail('retired during drain'),audio,assert.fail,()=>{},
+      {budget,scheduled(){},drain(){active.close();}});
+    active.play();
+    await flush();
+    assert.equal(budget.queued,frames);
+    for(const node of ctx.nodes.slice(first)){
+      ctx.currentTime=node.end-126/rate;
+      node.fire();
+    }
+    assert.equal(budget.queued,0,'reentrant cancellation credit');
+  }
+  ctx.close();
+}
+
+// onended can arrive before currentTime crosses the last sample. A single
+// stale clock read must neither lose the tail nor authorize future credit.
+async function earlyHistory(continuous){
+  for(const rate of [44100,48000,96000,192000]){
+    const n=rate/4,a=row('repeat',n,rate),first=Math.ceil(.025*rate),tail=first+n;
+    const frames=r=>r.played.reduce((sum,p)=>sum+Math.round(p.duration*rate),0);
+    for(const lag of [0,1,17,127]){
+      for(const change of ['end','next','pause','mute','expire','interrupt','stop']){
+        const r=rig(continuous),e=r.engine;
+        if(change==='next'){
+          r.next=a;
+          r.join=item=>{r.next=null;assert(e.adopt(item));};
+        }
+        assert(e.start(a));
+        await flush();
+        const ctx=contexts.at(-1),old=ctx.nodes[0];
+        ctx.currentTime=(tail-lag)/rate;
+        old.fire();
+        assert.equal(frames(r),n-lag,'receipt is not elapsed time');
+        if(lag)assert.equal(r.ends,0,'premature terminal end');
+        if(change==='pause')e.pause();
+        if(change==='mute')e.volume(0);
+        if(change==='expire')e.lease(0);
+        if(change==='stop')e.stop();
+        if(change==='interrupt'&&e.active){
+          ctx.currentTime=tail/rate;
+          ctx.state='interrupted';
+          ctx.onstatechange();
+        }
+        await ctx.to((tail+23)/rate);
+        if(change==='pause'&&e.active)e.resume();
+        if(change==='mute')e.volume(1);
+        if(change==='expire')e.lease(1);
+        await flush();
+        old.fire();
+        e.drain();
+        e.drain();
+        if(change==='next'){
+          assert.equal(frames(r),n+23,'duplicate handoff');
+          assert.deepEqual(r.moves,[a]);
+          assert.notEqual(r.played[0].play,r.played.at(-1).play);
+          assert.equal(r.played.at(-1).from,0);
+        }else if(change==='end'){
+          assert.equal(frames(r),n,'terminal tail');
+          assert.equal(r.ends,1);
+        }else assert.equal(frames(r),n-lag,change);
+        e.stop();
+      }
+    }
+    // A render quantum crosses the handoff between the last drain and the
+    // promotion decision. Deliver the prior callback a second time too.
+    const r=rig(continuous),e=r.engine;
+    r.next=a;
+    r.join=item=>{r.next=null;assert(e.adopt(item));};
+    assert(e.start(a));
+    await flush();
+    const ctx=contexts.at(-1);
+    let reads=0;
+    Object.defineProperty(ctx,'currentTime',{configurable:true,
+      get:()=>(++reads<=2?tail-17:tail+1)/rate});
+    ctx.nodes[0].fire();
+    Object.defineProperty(ctx,'currentTime',{value:(tail+1)/rate,writable:true});
+    await ctx.to(ctx.currentTime);
+    ctx.nodes[0].fire();
+    e.drain();
+    assert.equal(frames(r),n+1,'consistent clock on advance');
+    e.stop();
+
+    // The final block can complete before its predecessor. Reopening a
+    // gate cannot turn frames already completed while muted into a play.
+    for(const mute of [true,false])for(const reversed of [false,true]){
+      const q=rig(continuous),p=q.engine;
+      if(mute)p.volume(0);else p.lease(0);
+      assert(p.start(row('muted',rate/2+33,rate)));
+      await flush();
+      const out=contexts.at(-1),last=first+rate/2+33;
+      out.currentTime=(last-90)/rate;
+      out.nodes[1].fire();
+      if(reversed)out.nodes[0].fire();
+      if(mute)p.volume(1);else p.lease(1);
+      await out.to((last+1)/rate);
+      assert.equal(frames(q),0,mute?'muted completion':'expired completion');
+      p.stop();
+    }
+    // A lease can reopen after advance and withdrawal. The gain event
+    // itself bounds the first eligible frame, even across a render step.
+    const q=rig(continuous),p=q.engine;
+    p.lease(0);
+    assert(p.start(a));
+    await flush();
+    const out=contexts.at(-1);
+    let elapsed=0;
+    Object.defineProperty(out,'currentTime',{configurable:true,
+      get:()=>(first+(++elapsed<=2?17:113))/rate});
+    p.lease(1);
+    Object.defineProperty(out,'currentTime',{value:tail/rate,writable:true});
+    out.nodes[0].fire();
+    await out.to(tail/rate);
+    assert.equal(q.ends,1);
+    assert.equal(frames(q),n-113,'no credit before the actual renewal');
+  }
+  // Reject an older asynchronous acknowledgement while a second copy
+  // of the same item is awaiting adoption. Only the live copy can accrue.
+  const rate=48000,item=row('same',12000,rate);
+  const r=rig(continuous),e=r.engine;
+  let rejectOld;
+  r.next=item;
+  r.join=()=>new Promise((_,reject)=>{rejectOld=reject;});
+  assert(e.start(item));
+  await flush();
+  const ctx=contexts.at(-1);
+  await ctx.to(ctx.nodes[1].at);
+  assert(e.adopt(item));
+  await flush();
+  r.join=null;
+  await ctx.to(ctx.nodes[2].at);
+  assert(e.transitioning);
+  rejectOld(Error('superseded'));
+  ctx.nodes[0].fire();
+  ctx.nodes[1].fire();
+  await flush();
+  assert.deepEqual(r.errors,[]);
+  assert(e.active&&e.transitioning);
+  r.next=null;
+  assert(e.adopt(item));
+  await ctx.to(ctx.nodes[2].at+.05);
+  e.seek(.125);
+  await flush();
+  const current=ctx.nodes.at(-1);
+  ctx.nodes[2].fire();
+  await ctx.to(current.at+.05);
+  e.stop();
+  current.fire();
+  e.drain();
+  assert.equal(new Set(r.played.map(p=>p.play)).size,3);
+  assert.deepEqual(r.played.map(p=>[p.from,p.duration]),[[0,.25],[0,.25],[0,.05],[.125,.05]]);
+}
+
 async function run(){
   const source=fs.readFileSync(path.join(__dirname,'../web/gapless.js'),'utf8');
   const {continuous,queuePlan,blocks,rolling}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
@@ -658,6 +832,8 @@ async function run(){
   await longQueue(continuous);
   await edits(continuous);
   await late(continuous);
+  await retiredCredit(rolling);
+  await earlyHistory(continuous);
   await controls(continuous);
   await loss(continuous);
   await failures(continuous);

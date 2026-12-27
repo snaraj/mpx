@@ -451,7 +451,7 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
     const count=r.tail-r.origin;
     return link?(Math.round(r.when*rate)+count)/rate:r.when+count/rate;
   }
-  let run=null,base=0,closed=false;
+  let run=null,base=0,closed=false,residual=null;
 
   function position(){
     if(!run)return base;
@@ -465,17 +465,25 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
   // Report only frames the context clock has crossed. The display cursor
   // clamps to frames-1 and the next occurrence can already be running before
   // its queue acknowledgement. Neither is a reliable measure of output.
-  function rendered(now,emit){
-    if(!run)return;
+  function rendered(now,emit,reopen=false){
+    const active=run??residual;
+    if(!active)return;
     function sample(r){
       const from=r.seen??r.origin;
       const to=Math.min(r.tail,r.origin+Math.round((now-r.when)*rate));
-      if(to<=from)return;
-      r.seen=to;
-      emit(from/rate,(to-from)/rate,r.when+(from-r.origin)/rate,r.when);
+      // A completion can precede the clock read. Reopening a gain must
+      // never convert an already completed, muted span into play time.
+      const skip=reopen?Math.min(r.tail,active.completed??0):0;
+      r.seen=Math.max(from,to,skip);
+      if(to>from){
+        const span=from<active.completed?
+          {when:r.when,endedAt:active.endedAt,completed:(Math.min(to,active.completed)-from)/rate}:r.when;
+        emit(from/rate,(to-from)/rate,r.when+(from-r.origin)/rate,span);
+      }
     }
-    if(run.previous)sample(run.previous);
-    sample(run);
+    if(active.previous)sample(active.previous);
+    sample(active);
+    if(active===residual&&active.seen>=active.tail)residual=null;
   }
   function location(){
     const frame=position();
@@ -490,6 +498,7 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
     buffering(value);
   }
   function pause(){
+    residual=null;
     const old=run;
     if(!old)return;
     base=position();
@@ -510,11 +519,18 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
     // successful return and the last source's natural completion.
     if(run!==r||r.nodes.size)return;
     link?.drain?.();
+    if(run!==r)return;
     if(r.failure){
       closed=true;
       pause();
       failed(r.failure.error);
     }else if(r.done){
+      // A browser can deliver completion before the context clock crosses
+      // this source. Keep only its numeric span for the next observed drain.
+      if(link?.drain&&(r.seen??r.origin)<r.tail){
+        const {origin,when,tail,seen,previous,completed,endedAt}=r;
+        residual={origin,when,tail,seen,previous,completed,endedAt};
+      }
       run=null;
       closed=true;
       base=frames-1;
@@ -527,12 +543,25 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
     for(let c=0;c<channels;c++)buffer.getChannelData(c).set(planes[c].subarray(0,count));
     const node=context.createBufferSource();
     node.buffer=buffer;
+    const through=r.tail+count;
     node.onended=()=>{
       if(run!==r||!r.nodes.delete(node))return;
       try{node.disconnect();}catch{}
       r.queued-=count;
       budget.queued-=count;
       budget.wake?.();
+      // Settle the budget before a drain can stop this run. A source can
+      // finish before currentTime catches up. Keep the earliest completion
+      // bound until its prefix has been fully observed.
+      const prior=r.completed??0;
+      if(link?.drain&&through>prior){
+        const at=performance.now();
+        const pending=part=>part&&Math.min(part.tail,prior)>(part.seen??part.origin);
+        if(pending(r)||pending(r.previous))link.drain();
+        if(run!==r)return;
+        if(!pending(r)&&!pending(r.previous))r.endedAt=at;
+      }
+      r.completed=Math.max(r.completed??0,through);
       finish(r);
     };
 
@@ -656,32 +685,37 @@ export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fai
     // A speculative cache miss must not interrupt the playing recording.
     try{Promise.resolve(warm(item)).catch(()=>{});}catch{}
   }
-  function gain(s){
+  function gain(s,value=level,until=s.until){
     const now=s.ctx.currentTime,param=s.output.gain;
     param.cancelScheduledValues(now);
-    param.setValueAtTime(now<s.until?level:0,now);
-    if(s.until>now&&s.until<Infinity)param.setValueAtTime(0,s.until);
+    param.setValueAtTime(now<until?value:0,now);
+    if(until>now&&until<Infinity)param.setValueAtTime(0,until);
+    return now;
   }
   // Drain both clocks in order before changing the gate or discarding
   // sources. Never backfill time behind a muted or expired gain cutoff.
-  function drain(s){
+  function drain(s,now,reopen=false){
     if(!played||!s?.ready||s.paused)return;
-    const now=s.ctx.currentTime;
+    now??=s.ctx.currentTime;
     function sample(part){
       part?.clock.rendered(now,(from,seconds,at,span)=>{
         const duration=Math.min(seconds,s.until-at);
         if(!level||duration<=0||s.ctx.state!=='running')return;
         try{played(part.item,part.play,span,from,duration,now-at);}catch{}
-      });
+      },reopen);
     }
     sample(s.current);
     sample(s.future);
   }
   function volume(value){
     if(!Number.isFinite(value))return;
-    drain(live);
-    level=Math.min(1,Math.max(0,value));
-    if(live)gain(live);
+    const next=Math.min(1,Math.max(0,value));
+    if(live){
+      // Advance each span under the old gate up to the gain event itself.
+      const at=gain(live,next);
+      drain(live,at,!level&&next>0);
+    }
+    level=next;
   }
   function lease(seconds){
     const span=typeof seconds==='number'&&seconds>0?seconds:0;
@@ -694,12 +728,15 @@ export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fai
     drain(s);
     const missed=span>0&&s.future?.at>=s.until&&s.future.at<=now;
     if(missed)withdraw(s);
-    s.until=span>0?now+span:Math.min(s.until,now);
-    gain(s);
+    const until=span>0?now+span:Math.min(s.until,now);
+    const at=gain(s,level,until);
+    const reopen=s.until<=at&&until>at;
+    if(reopen||at>now)drain(s,at,reopen);
+    s.until=until;
     if(missed)refresh();
   }
-  function heard(s){
-    return s.future?.at<=s.ctx.currentTime&&s.ctx.currentTime<s.until?s.future:s.current;
+  function heard(s,now=s.ctx.currentTime){
+    return s.future?.at<=now&&now<s.until?s.future:s.current;
   }
   function position(part){
     return (part.done?part.layout.frames:part.clock.location().offset)/part.layout.rate;
@@ -742,9 +779,11 @@ export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fai
   function observe(s){
     if(live!==s||s.paused||!s.ready)return;
     if(s.ctx.state&&s.ctx.state!=='running')return interrupted(s);
-    drain(s);
-    if(s.ctx.currentTime>=s.until)return;
-    const part=heard(s);
+    // Use the same render frontier for credit, expiry and promotion.
+    const now=s.ctx.currentTime;
+    drain(s,now);
+    if(now>=s.until)return;
+    const part=heard(s,now);
     if(part!==s.current){
       // The old ended event may still be in the browser's task queue.
       s.current.clock.close();
@@ -761,6 +800,7 @@ export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fai
     }
     if(part.error)return failure(s,part.error);
     if(!part.done||s.pending)return;
+    if(part.tail!==undefined&&now<part.tail)return;
     // A compatible but late successor owns the next unplayed sample.
     if(s.future){
       if(s.future.error)failure(s,s.future.error);
