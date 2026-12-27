@@ -518,6 +518,7 @@ struct Index {
     // This snapshot is the entire host-approved view. Sidecars and
     // subsequent publications belong to a different authorization.
     published: bool,
+    collection: Option<String>,
     ranges: Vec<Span>,
     edits: Arc<Mutex<Cache>>,
     facets: std::sync::OnceLock<Result<crate::organize::Organizer>>,
@@ -810,6 +811,11 @@ impl Index {
         drop(vocab.terms);
         Ok(Self {
             published: expected.is_some(),
+            collection: if expected.is_none() {
+                crate::runtime::collection_label(dir, &snapshot.stamp, &snapshot.identity).ok()
+            } else {
+                None
+            },
             ranges: spans(&rows, &vocab.words),
             edits: Arc::default(),
             facets: std::sync::OnceLock::new(),
@@ -1896,7 +1902,7 @@ impl Engine {
         let op = string(req, "op")?;
         let index = self.active(matches!(op, "control" | "state" | "read"))?;
         let row = || index.entry(string(req, "track")?);
-        match op {
+        let mut answer = match op {
             "playlists" => {
                 crate::playlists::request(&self.dir, req, |id| index.ids.contains_key(id))
             }
@@ -2058,7 +2064,23 @@ impl Engine {
             }
             "read" => Ok(self.audio_block(&index, req)?.legacy()),
             _ => Err(BAD),
+        }?;
+        // Only the first-party view requests this optional field. Keep
+        // legacy clients, health checks and published readers unchanged.
+        if matches!(op, "search" | "detail" | "state")
+            && req.get("collection").and_then(V::as_bool) == Some(true)
+        {
+            if let (Some(label), V::Object(fields)) = (&index.collection, &mut answer) {
+                // The catalog can stay open while its identifying marker
+                // disappears or the storage location is being restored.
+                let verified =
+                    crate::runtime::collection_label(&self.dir, &index.stamp, &index.identity);
+                if verified.as_ref() == Ok(label) {
+                    fields.insert("collection".into(), label.as_str().into());
+                }
+            }
         }
+        Ok(answer)
     }
 }
 

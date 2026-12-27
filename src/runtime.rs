@@ -9,7 +9,7 @@ use std::time::Instant;
 mod activity;
 mod bootstrap;
 pub(crate) mod listener;
-pub(crate) use bootstrap::{publish_catalog, resume_catalog};
+pub(crate) use bootstrap::{collection_label, publish_catalog, resume_catalog};
 #[cfg(target_os = "linux")]
 mod linux;
 use activity::Activity;
