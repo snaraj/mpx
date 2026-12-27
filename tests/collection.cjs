@@ -325,11 +325,55 @@ async function run(){
     await peerContext.close();
     console.log('Independent profile playlist sync, ordering and stale mutation refusal passed');
 
-    await action('play');
-    await p.waitForFunction(()=>Number(document.getElementById('seek').value)>0);
-    await click('#toggle');await p.waitForSelector('#toggle[aria-label="Play"]');
-    await click('#tracks .track button:last-child');
-    await p.waitForFunction(()=>document.getElementById('notice').textContent.includes('Added to queue'));
+    // Silence precedes the receipt. Deliver real taps in that gap. A
+    // contradictory reply must neither enqueue nor trigger a pause loop.
+    for(const contradictory of [true,false]){
+      await action('play');
+      await p.waitForFunction(()=>Number(document.getElementById('seek').value)>0&&
+        document.getElementById('toggle').getAttribute('aria-label')==='Pause');
+      const originalCall=folder.call;
+      let resume,paused,adds=0,pauses=0;
+      const receipt=new Promise(resolve=>resume=resolve);
+      folder.call=async req=>{
+        if(req.op==='control'&&req.action==='enqueue')adds++;
+        const response=await originalCall(req);
+        if(req.op==='control'&&req.action==='pause'){
+          pauses++;
+          paused=response;
+          await receipt;
+          if(contradictory&&pauses===1)
+            return {...response,result:{...response.result,playing:true}};
+        }
+        return response;
+      };
+      try{
+        await click('#toggle');await p.waitForSelector('#toggle[aria-label="Play"]');
+        const add=p.locator('#tracks .track button:last-child').first();
+        const queued=await add.locator('..').getAttribute('data-track');
+        await add.click();
+        assert.match(await p.textContent('#notice'),/Waiting for Pause/);
+        await add.click();
+        assert.match(await p.textContent('#notice'),/One song is waiting/);
+        assert.equal(adds,0);
+        resume();
+        const message=contradictory?'Pause was not confirmed':'Added to queue';
+        await p.waitForFunction(text=>document.getElementById('notice').textContent.includes(text),message);
+        const room=(await call({op:'state'})).result;
+        assert.equal(pauses,1);
+        assert.equal(adds,contradictory?0:1);
+        assert.equal(paused.ok,true);
+        assert.equal(room.playing,false);
+        assert.equal(room.occurrence,paused.result.occurrence);
+        assert.deepEqual(room.queue,contradictory?paused.result.queue:[...paused.result.queue,queued]);
+      }finally{
+        resume();
+        folder.call=originalCall;
+      }
+      if(contradictory){
+        await click('#playlists');await action('open');
+        await p.waitForSelector('.ml-row:nth-child(2) strong');
+      }
+    }
     await click('#queue');await p.waitForSelector('.ml-row:nth-child(2)');
     await action('down');await p.getByText('Moved to position 2.',{exact:true}).waitFor();
     await action('remove');await p.getByText('Track removed.',{exact:true}).waitFor();

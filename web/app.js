@@ -55,6 +55,7 @@ let state={rev:-1,queue:[]},recoverLibrary=false,isLocal=false,busy=false,timer,
 // Commands use the newest observed revision. Only a completed transition can
 // suppress another poll of that revision (detail may be temporarily unavailable).
 let appliedRev=-1,loadedOccurrence,pendingPause=null,pendingEnd=null,preparing=null;
+let confirmingPause=null;
 const preparations=new Map();
 const sameTurn=(a,b)=>a.owner===b.owner&&a.occurrence===b.occurrence&&a.track===b.track;
 const ownsTurn=()=>!rejoinReason&&!isLocal&&state.owner===id&&state.playing&&!pendingPause;
@@ -162,7 +163,7 @@ const collection=lists({saveList:transfers.batch,call,panel,button,el,notify,com
 // acknowledgement is in flight. No third track is admitted before that ack.
 const temporary=playbackCache(queueDetail);
 let joining=null,nativeOnly=false,lastSeconds=0;
-window.addEventListener('pagehide',()=>{copyRequest=null;stopOutput();temporary.clear();sound.pause();});
+window.addEventListener('pagehide',()=>{cancelQueueTap();copyRequest=null;stopOutput();temporary.clear();sound.pause();});
 // Selection and room position are never evidence of playback. The FLAC
 // scheduler supplies its own occurrence and applies its exact gain cutoff.
 const journal=collectionHistory(audio,path=>{
@@ -326,6 +327,7 @@ function notify(msg) {
   timer=setTimeout(()=>$('notice').hidden=true,4000);
 }
 function connected(value) {
+  if(!value)cancelQueueTap('Connection lost. Try adding the song again after reconnecting.');
   if(!value&&!isLocal)temporary.warm(null);
   if(!value&&!isLocal&&!ownsTurn())platform.reset();
   if (value&&!online) $('notice').hidden=true;
@@ -437,7 +439,7 @@ function trackRow(track,list=false,copy=null) {
     const menu=button('…',()=>collection.menu(track));
     menu.className='row-menu';attr(menu,'label','More options for '+track.title);menu.title='More options';
     row.append(menu);
-    const add=button('+',async()=>{if(await command('enqueue',{track:track.id}))notify('Added to queue');});
+    const add=button('+',()=>queueTrack(track,add));
     add.className='';attr(add,'label','Queue '+track.title);add.title='Add to queue';
     row.append(add);
   }
@@ -1435,11 +1437,45 @@ async function apply(nextState,stamp,force=false,explicitPlay=false){
   appliedRev=state.rev;
   updateControls();
 }
-async function command(action,params={}) {
+// Pause silences the output before its reply arrives. Keep one explicit
+// selection only until that reply. Release the row even if the request stalls.
+function cancelQueueTap(message){
+  const pause=confirmingPause;
+  confirmingPause=null;
+  if(!pause?.add)return;
+  clearTimeout(pause.timer);
+  pause.add=null;
+  if(message)notify(message);
+}
+async function queueTrack(track,button){
+  if(changing){
+    const pause=confirmingPause;
+    if(pause?.add)return notify('One song is waiting for Pause. Wait to add another.');
+    if(!pause||!online||isLocal||remaining(pause.stamp)<=0){
+      notify('Playback is changing. Try adding this song again.');
+      return;
+    }
+    pause.add={track,button,serial,selected};
+    pause.timer=setTimeout(()=>{
+      if(pause===confirmingPause)cancelQueueTap('Pause was not confirmed. Try adding the song again.');
+    },remaining(pause.stamp));
+    notify('Waiting for Pause to add the song…');
+    return;
+  }
+  if(await command('enqueue',{track:track.id}))notify('Added to queue');
+}
+// Only an explicit pause can hold a tap. Automatic recovery and switching
+// to a local copy must never carry a queue edit across that transition.
+function pauseFromControl(){
+  return command('pause',{},{acceptAdd:true});
+}
+async function command(action,params={},{acceptAdd=false}={}) {
   if(changing)return false;
   const advancing=pendingEnd&&['select','next'].includes(action)?pendingEnd:null;
   changing=true;
   const stamp=requestTime();
+  const pause=action==='pause'?{turn:state,stamp}:null;
+  confirmingPause=acceptAdd&&state.playing&&!isLocal?pause:null;
   let result;
   try{
     if((action==='pause'||action==='leave')&&state.playing){
@@ -1447,6 +1483,11 @@ async function command(action,params={}) {
       if(ms!==null&&ms>checkpoint())params={...params,...cursorFields(),position_ms:ms};
     }
     result=await call('control',{action,client:id,rev:state.rev,...params});
+    // Applying a contradictory success would immediately settle another
+    // pending Pause. Leave recovery to a fresh poll instead.
+    if(pause&&(result?.playing!==false||result.rev!==pause.turn.rev+1||
+              !sameTurn(pause.turn,result)||remaining(stamp)<=0))
+      throw Error('Pause was not confirmed.');
   }catch(e){
     // A conflict or a lost reply is ambiguous. Only a later state poll may
     // retry an end, using the latest queue and the same owner/occurrence.
@@ -1459,13 +1500,27 @@ async function command(action,params={}) {
       pauseOutput();
       updateControls();
       notify('Next recording unavailable. Refresh the collection or choose another song.');
-    }else if(!pendingEnd)notify(e.message);
+    }else if(pause?.add)notify('Pause was not confirmed. Try adding the song again.');
+    else if(!pendingEnd)notify(e.message);
     return false;
   }
-  finally{changing=false;}
+  finally{
+    changing=false;
+    if(pause){
+      clearTimeout(pause.timer);
+      confirmingPause=null;
+    }
+  }
   void apply(result,stamp,action==='select'||action==='take'||action==='sequence',action==='play')
     .catch(e=>notify(e.message));
   settle();
+  if(pause?.add){
+    const add=pause.add;
+    if(online&&!isLocal&&!rejoinReason&&!changing&&remaining(stamp)>0&&state===result&&
+       serial===add.serial&&selected===add.selected&&add.button.isConnected)
+      void queueTrack(add.track,add.button);
+    else notify('Playback changed. Try adding the song again.');
+  }
   return true;
 }
 // Only explicit commands wait for IndexedDB. A newer command (even Pause,
@@ -1552,9 +1607,9 @@ async function toggle(session=null){
     cancelPreparation();
     pauseOutput();
     updateControls();
-    if(online)await command('pause');
+    if(online)await pauseFromControl();
   }else if(!online)notify('Reconnect to resume streaming.');
-  else if(!pendingPause)await command(remote()&&state.playing?'pause':'play');
+  else if(!pendingPause)await (remote()&&state.playing?pauseFromControl():command('play'));
 }
 function albumSequence(){
   const tracks=albumTracks(current,isLocal);
