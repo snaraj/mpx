@@ -11,6 +11,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 ASSET = "MPX Portable.html"
 TOOLS = "35.0.0"
+ICON = ("icon", "icon_sky", "icon_wizard", "icon_mono")
 KEY_VARS = ("MPX_ANDROID_KEYSTORE", "MPX_ANDROID_ALIAS", "MPX_ANDROID_STORE_PASS", "MPX_ANDROID_KEY_PASS")
 
 
@@ -54,7 +55,7 @@ def verify_payload(apk, page):
         if [name for name in names if name.startswith("assets/")] != ["assets/" + ASSET]:
             raise ValueError("Unexpected APK assets")
         allowed = {"AndroidManifest.xml", "resources.arsc", "classes.dex", "assets/" + ASSET,
-                   "res/drawable/record.xml", "res/xml/extraction.xml"}
+                   "res/xml/extraction.xml", *(f"res/drawable/{name}.xml" for name in ICON)}
         if set(names) - allowed:
             raise ValueError("Unexpected APK entry")
         if archive.read("assets/" + ASSET) != page:

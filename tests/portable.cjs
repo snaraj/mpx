@@ -476,6 +476,8 @@ async function browserChecks(demo){
     assert.match(await tab(),/^blob:/);
     await p.getByRole('radio',{name:'Cobalt'}).check();
     assert.equal(await tab(),own);
+    const mark=await p.locator('.brand svg').innerHTML();
+    assert.ok(mark.length>2000,'No icon beside the name');
     await p.click('#soundClose');
     assert.ok(await p.isHidden('#soundSheet'));
     // Android opens the same page under this address. Its launcher cannot follow a choice.
@@ -484,6 +486,7 @@ async function browserChecks(demo){
     await phone.goto(address);
     await phone.click('#settings');
     assert.equal(await phone.locator('#soundTabs button').last().textContent(),'Devices');
+    assert.equal(await phone.locator('.brand svg').innerHTML(),mark);
     await phone.close();
     await shot('open');
     await choose('#openFolder',demo);

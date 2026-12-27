@@ -14,9 +14,9 @@ grow and drift apart the way smoke does.
 <img src="icon/six.png" width="738" alt="The same wizard six times: Cobalt in blue on an icy sky, Night in blue on near-black, Silver in grays, Graphite in dark grays, Amethyst in violet, and Ultraviolet glowing violet on near-black.">
 
 From left to right: Cobalt, Night, Silver, Graphite, Amethyst and Ultraviolet. Choose one in
-MPX under **Settings → Icon**. The Dock shows it while the Mac app is open. Firefox and
-Chrome show it on the MPX tab, Safari does not. MPX Client has its own choice for the iPhone's
-Home Screen.
+MPX under **Settings → Icon**. It stands beside the name at the top of the page. The Dock shows
+it while the Mac app is open. Firefox and Chrome show it on the MPX tab, Safari does not. MPX
+Client has its own choice for the iPhone's Home Screen.
 
 They share one drawing, pixel for pixel. Cobalt is the standard icon. It follows light and dark
 with the colors for day and night below. The others look the same in both.
@@ -103,7 +103,10 @@ These files have exactly the colors above:
 - [wizard-day.gif](icon/wizard-day.gif) and [wizard-night.gif](icon/wizard-night.gif): this page and
   the README files
 - [web/favicon.svg](../web/favicon.svg): browser tabs
-- [web/icons.js](../web/icons.js): the six pictures in Settings, and browser tabs after a choice
+- [web/icons.js](../web/icons.js): beside the name at the top of the page, the six pictures in
+  Settings, and browser tabs after a choice
+- [packaging/android](../packaging/android/res/drawable): the Android app, always in Cobalt. Themed
+  icons get only his shape, and the phone picks the color
 - [six.png](icon/six.png): this page
 - [src/wizard.rs](../src/wizard.rs): `mpx --help` in color terminals. Older ones get colors picked by
   eye from their 256
@@ -127,8 +130,8 @@ Light or compression changes the colors in these:
    - **The detailed drawing.** Paint in `wizard-day.png` and `wizard-night.png` with colors
      from the table, at their true size.
 2. Run `python3 tools/icon.py` after each kind of edit. It needs only Python. It writes the tables
-   above, the pictures in Settings, the tab icons and the wizard in the terminal, and gives the
-   detailed and moving pictures the new colors.
+   above, the pictures in the page, the tab icons, the Android icon and the wizard in the terminal,
+   and gives the detailed and moving pictures the new colors.
 3. Run `python3 -m unittest tests.test_icon`. It takes a second and fails while a file is out of
    date. `make check` includes it.
 

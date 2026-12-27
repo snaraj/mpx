@@ -14,7 +14,7 @@ header{border-bottom:1px solid var(--line)}
 .top,.brand,nav,.search,.bar,.transport,.timeline,.right,#now,.section,.layouts,.actions,.track{display:flex;align-items:center}
 .top{height:80px;gap:clamp(18px,3.1vw,60px)}
 .brand{font-size:28px;font-weight:900;letter-spacing:-2px;gap:9px}
-.brand svg{color:var(--orange);width:33px;height:32px;stroke-width:3.2}
+.brand svg{width:36px;height:36px;border-radius:8px;stroke:none}
 nav{height:100%;gap:22px}
 nav button{height:100%;border-radius:0;border-bottom:2px solid transparent;padding:2px 0 0;font-size:14px;color:var(--muted)}
 nav button[aria-pressed=true]{color:var(--ink);border-color:var(--orange);font-weight:650}
@@ -109,7 +109,7 @@ dialog dd{margin:0}
 #notice{position:fixed;bottom:111px;left:50%;transform:translateX(-50%);background:#272924;color:white;padding:11px 18px;border-radius:9px;z-index:3;max-width:85vw;text-align:center}
 @media(max-width:1020px){#collection{grid-template-columns:repeat(3,minmax(0,1fr))}#format{display:none}.top{gap:25px}.sleeve{margin-left:0}.wrap{width:92%}}
 @media(max-width:760px){
-.top{height:auto;flex-wrap:wrap;gap:12px;padding:15px 0}.wrap{width:90%}.brand{font-size:24px}.brand svg{width:25px}
+.top{height:auto;flex-wrap:wrap;gap:12px;padding:15px 0}.wrap{width:90%}.brand{font-size:24px}
 .search{width:100%;order:4}nav{gap:15px;margin:auto}nav button{font-size:13px;padding:6px 0}
 #connection b{display:none}#connection span{width:10px;height:10px}
 #featured{display:block;padding:24px 0 10px}.sleeve{width:58%;margin-left:11%;max-width:300px}
