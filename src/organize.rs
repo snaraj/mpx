@@ -595,7 +595,7 @@ impl<'a> RowField<'a> {
     }
 }
 
-// Cache only the displayed buckets. Selection revision already binds the
+// Cache the displayed buckets. Selection revision already binds the
 // snapshot, overlay, filter intent and exact row membership. The page cursor
 // and page size change IDs, never bucket counts. Four pages cost at most
 // 4 * TOP bounded labels plus their counts and object overhead.
@@ -606,11 +606,18 @@ struct Buckets {
     values: Value,
 }
 
+struct WholeRevision {
+    prefix: Vec<u8>,
+    rows: usize,
+    digest: String,
+}
+
 #[derive(Default)]
 pub struct Organizer {
     snapshot_generation: Option<String>,
     snapshot_stamp: Option<String>,
     buckets: Mutex<Vec<Buckets>>,
+    whole: Mutex<Option<WholeRevision>>,
     ids: Pool,
     inheritance: Vec<Inheritance>,
     fields: BTreeMap<String, Column>,
@@ -1136,6 +1143,52 @@ impl View {
 }
 
 impl Organizer {
+    fn selection_revision(
+        &self,
+        mut binding: Vec<u8>,
+        rows: &[bool],
+        plain: bool,
+    ) -> (usize, String) {
+        // Only immutable snapshots may reuse the all-rows suffix 0..len.
+        // Verify membership too, so a future exclusion cannot reuse it.
+        let eligible = plain
+            && self.snapshot_generation.is_some()
+            && rows.len() >= 4096
+            && rows.iter().all(|&keep| keep);
+        let prefix = if eligible {
+            if let Ok(cache) = self.whole.try_lock() {
+                if let Some(hit) = cache.as_ref() {
+                    if hit.rows == rows.len() && hit.prefix == binding {
+                        return (hit.rows, hit.digest.clone());
+                    }
+                }
+            }
+            Some(binding.clone())
+        } else {
+            None
+        };
+        let mut total = 0;
+        for (i, &keep) in rows.iter().enumerate() {
+            if keep {
+                binding.extend_from_slice(&(i as u32).to_le_bytes());
+                total += 1;
+            }
+        }
+        let digest = sha256(&binding);
+        // Keep one bounded key per organizer. Neither hashing nor serving a
+        // page needs to wait for a reader that is replacing the entry.
+        if let Some(prefix) = prefix {
+            if let Ok(mut cache) = self.whole.try_lock() {
+                *cache = Some(WholeRevision {
+                    prefix,
+                    rows: total,
+                    digest: digest.clone(),
+                });
+            }
+        }
+        (total, digest)
+    }
+
     fn select(
         &self,
         state: &Overlay,
@@ -1303,6 +1356,12 @@ impl Organizer {
         }
         // Bind to filter intent as well as exact membership. Pagination and
         // facet find are presentation controls, not part of the selection.
+        let plain = query.is_empty()
+            && filters.is_empty()
+            && req.get("review").is_none()
+            && req.get("edit").is_none()
+            && req.get("sort").is_none()
+            && !source_credit;
         let mut binding = object([
             ("catalog", catalog.into()),
             (
@@ -1323,18 +1382,12 @@ impl Organizer {
             binding.extend_from_slice(b"\0credit-v1\0");
             binding.extend_from_slice(review.stringify().as_bytes());
         }
-        let mut total = 0;
-        for (i, &keep) in rows.iter().enumerate() {
-            if keep {
-                binding.extend_from_slice(&(i as u32).to_le_bytes());
-                total += 1;
-            }
-        }
+        let (total, revision) = self.selection_revision(binding, &rows, plain);
         Ok(Selection {
             rows,
             total,
             credit,
-            revision: sha256(&binding),
+            revision,
         })
     }
 
@@ -2553,6 +2606,43 @@ mod tests {
         fs::write(&file, b"corrupt").unwrap();
         assert_eq!(org.request(&dir.0, &cmd), Err(IO));
         assert_eq!(fs::read(&file).unwrap(), b"corrupt");
+    }
+
+    #[test]
+    fn only_full_snapshot_membership_can_reuse_a_revision() {
+        let org = Organizer::for_snapshot("index", "stamp");
+        let mut rows = vec![true; 4096];
+        let digest = |org: &Organizer, prefix: &[u8], rows: &[bool], plain| {
+            let mut expected = prefix.to_vec();
+            let mut total = 0;
+            for (index, _) in rows.iter().enumerate().filter(|(_, keep)| **keep) {
+                expected.extend_from_slice(&(index as u32).to_le_bytes());
+                total += 1;
+            }
+            let result = org.selection_revision(prefix.to_vec(), rows, plain);
+            assert_eq!(result, (total, sha256(&expected)));
+            result.1
+        };
+        let standalone = Organizer::new();
+        digest(&standalone, b"a", &rows, true);
+        assert!(standalone.whole.lock().unwrap().is_none());
+        digest(&org, b"a", &rows[..4095], true);
+        digest(&org, b"a", &rows, false);
+        assert!(org.whole.lock().unwrap().is_none());
+        let first = digest(&org, b"a", &rows, true);
+        assert_eq!(org.whole.lock().unwrap().as_ref().unwrap().digest, first);
+        assert_eq!(digest(&org, b"a", &rows, true), first);
+        rows[4095] = false;
+        assert_ne!(digest(&org, b"a", &rows, true), first);
+        assert_eq!(org.whole.lock().unwrap().as_ref().unwrap().digest, first);
+        rows[4095] = true;
+        let other = digest(&org, b"b", &rows, true);
+        assert_ne!(other, first);
+        rows.push(true);
+        assert_ne!(digest(&org, b"b", &rows, true), other);
+        let pinned = org.whole.lock().unwrap();
+        assert_eq!(pinned.as_ref().unwrap().rows, 4097);
+        assert_eq!(digest(&org, b"a", &rows[..4096], true), first);
     }
 
     fn synthetic_index(rows: usize) -> Result<Organizer> {
