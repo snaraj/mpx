@@ -1462,6 +1462,66 @@ mod selected {
     }
 
     #[test]
+    fn published_pin_and_prepared_hash_required_before_browsing() {
+        let (volume, _, _, _) = fixture();
+        let file = volume.0.join("library.mpx");
+        let approved = sha256(&fs::read(&file).unwrap());
+        for pin in [
+            "",
+            &approved[..63],
+            &"0".repeat(64),
+            &approved.to_uppercase(),
+        ] {
+            assert!(Engine::open_published(&volume.0, pin).is_err());
+        }
+        assert!(Engine::open_published(&volume.0, &approved).is_ok());
+
+        let media = volume.0.join("media");
+        fs::write(media.join("new.flac"), flac(&["TITLE=New"], false)).unwrap();
+        assert_eq!(scan(&volume.0, &media, true), Ok(2));
+        let deferred = sha256(&fs::read(file).unwrap());
+        assert_ne!(approved, deferred);
+        assert!(Engine::open_published(&volume.0, &approved).is_err());
+        assert!(Engine::open_published(&volume.0, &deferred).is_err());
+        assert!(Engine::open(&volume.0).is_ok());
+    }
+
+    #[test]
+    fn published_ignores_room_edits_and_cache_and_retires_on_replacement() {
+        let (volume, _, id, data) = padded_fixture(150_000);
+        let view = Volume::new();
+        let file = view.0.join("library.mpx");
+        let bytes = fs::read(volume.0.join("library.mpx")).unwrap();
+        storage::store(&file, &bytes).unwrap();
+        let approved = sha256(&bytes);
+        let engine = Engine::open_published(&view.0, &approved).unwrap();
+        let mut ch = Selected::new(grant(&engine)).unwrap();
+        select(&mut ch, &id, &data);
+        verify(&mut ch, &id, &data, 0, 131072);
+        verify(&mut ch, &id, &data, 149_997, 512);
+        assert_eq!(fs::read_dir(&view.0).unwrap().count(), 1);
+        for path in ["room.json", "organize.mpx", "verified"] {
+            storage::store(&view.0.join(path), b"unrelated").unwrap();
+        }
+        let mut second = Selected::new(grant(&engine)).unwrap();
+        let item = browse(&mut second);
+        assert_eq!(string(&item, "title"), Ok("Sample"));
+        assert_eq!(item.get("source_tags_only"), None);
+        let prepared = result(&send(&mut second, &detail(&id)));
+        assert_eq!(prepared.get("source_tags_only"), None);
+        verify(&mut second, &id, &data, 11, 64);
+        assert_eq!(fs::read_dir(&view.0).unwrap().count(), 4);
+
+        // A fresh inode with identical bytes has the same generation.
+        // A check of logical generation alone would permit this reload.
+        storage::store(&file, &bytes).unwrap();
+        refused(&mut ch, &read(&id, &sha256(&data), 0, 1));
+        refused(&mut second, &read(&id, &sha256(&data), 0, 1));
+        assert!(Selected::new(grant(&engine)).is_err());
+        assert!(Engine::open_published(&view.0, &approved).is_ok());
+    }
+
+    #[test]
     fn two_libraries_same_id_distinct_contents_and_retirement() {
         let pair = ["East", "West"].map(|name| {
             let volume = Volume::new();

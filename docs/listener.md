@@ -158,6 +158,38 @@ development. This command supplies neither device enrollment nor a network
 service. Keep the existing observer for clients that need its full operation
 set. The synthetic test profiles below are separate.
 
+### Opening a prepared, read-only publication
+
+A trusted local host can use the same selected protocol with a fixed catalog.
+
+```sh
+.local/mpx-native listener "$VIEW" demo 2 300 --published "$APPROVED_SHA256"
+```
+
+Obtain the lowercase SHA-256 of the complete `library.mpx` file from the
+trusted publisher, independently of the listener and the view being opened.
+The digest identifies content. It cannot prove that a device is authorized
+or a publication is still active. Never derive approval from the file found
+at launch. The command reads the entire catalog once more at startup to
+check that exact file before parsing. Every recording must already have a
+digest in the catalog. A wrong digest or any deferred row stops startup
+before the first reply. Do not retry with a broader mode.
+
+Give the process only the approved, immutable catalog and original files.
+Use read-only storage. File replacement ends the channel on detection,
+even for a byte-identical catalog. Existing in-flight writes still follow
+the delivery rules above. The command reads original display fields,
+ignores organization sidecars and uses an empty, channel-local session.
+It never opens the persistent room or creates a checksum cache. It does
+not validate every media byte on each range. Use verified, isolated media
+and keep the file identity checks in place. Original bytes can include
+embedded comments and artwork.
+
+The host must separately bind the publisher, library, device, validity
+interval and one-use grant, cancel active transports on withdrawal and
+reject obsolete approvals after restart. A retained snapshot alone cannot
+supply this decision. This command opens no endpoint.
+
 ## Synthetic observer profiles (offline tests only)
 
 The Rust test host selects one fixed sequence before the first request.
