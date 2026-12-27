@@ -163,7 +163,7 @@ dialog{max-height:80dvh;overscroll-behavior:contain}
   #body li{gap:0}
 }
 @media(max-width:370px){
-  #thumb,.brand svg{display:none}
+  #thumb{display:none}
   #pickers button{padding:9px 12px;font-size:13px}
   nav #pickers button{padding:7px}
   .intro h1{font-size:43px}

@@ -602,11 +602,14 @@ async function iconChoice(browser){
       await p.click('#settings');
       await p.locator('#soundTabs button').filter({hasText:/^Icon$/}).click();
     };
+    const mark=p=>p.locator('.brand svg').innerHTML();
     const used=async(p,name,own)=>{
       await p.locator('.snd-icons input[value='+name+']:checked').waitFor();
       const href=await p.getAttribute('link[rel=icon]','href');
       if(own)assert.equal(href,'/favicon.svg');
       else assert.match(href,/^blob:/);
+      assert.equal(await mark(p),await p.locator('.snd-icons label',{has:p.locator('input:checked')}).locator('svg').innerHTML(),
+        'The page shows another icon beside its name');
       return href;
     };
     // Decode what the tab gets. The corners are clear and the rest is his picture.
@@ -638,8 +641,10 @@ async function iconChoice(browser){
     const violet=await pixels(page,await used(page,'ultraviolet'));
     for(const icon of [night,violet])assert.ok(icon.corner==='0,0,0,0'&&icon.colors>12,'Tab icon');
     assert.deepEqual([night.hat,violet.hat],['79,123,255,255','115,82,234,255']);
+    const chosen=await mark(page);
     await page.reload();
     assert.match(await page.getAttribute('link[rel=icon]','href'),/^blob:/,'The choice did not survive a restart');
+    assert.equal(await mark(page),chosen,'The page forgot the icon beside its name');
     await show(page);
     await used(page,'ultraviolet');
     for(const width of [320,390,640,801]){

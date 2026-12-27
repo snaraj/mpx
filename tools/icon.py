@@ -27,6 +27,7 @@ TAB = "web/favicon.svg"
 MENU = "web/icons.js"
 SIX = "docs/icon/six.png"
 TERMINAL = "src/wizard.rs"
+ANDROID = "packaging/android/res/drawable"
 VENDOR = "io.github.snaraj.mpx"
 PAINTED = ("docs/icon/wizard-day.png", "docs/icon/wizard-night.png",
            "docs/icon/wizard-day.gif", "docs/icon/wizard-night.gif")
@@ -240,6 +241,44 @@ def tab_icon(rows, parts, look, palette):
             f'shape-rendering="crispEdges">{"".join(shapes)}</svg>\n')
 
 
+def android(rows, parts, looks, palette):
+    """His Android icon in layers. A launcher cuts them to its own shape and shows about 40 of the
+    60 pixels. He stands where even a round one shows him whole."""
+    inks = dict(zip("54321", SKY)) | parts
+    colors = {letter: palette[looks["day"][part]] for letter, part in inks.items()}
+    heaven = ["".join(sky(x - 10, y - 10, 40) for x in range(60)) for y in range(60)]
+    wizard = ["." * 60] * 15 + ["." * 12 + row for row in rows]
+    note = '<?xml version="1.0" encoding="utf-8"?>\n<!-- tools/icon.py writes this file. -->\n'
+    names = 'xmlns:android="http://schemas.android.com/apk/res/android"'
+
+    def layer(rows, fill, under):
+        """One shape for each color, dark to light."""
+        fills, shapes = {}, []
+        for letter in sorted(set("".join(rows)) - {"."}, key=lambda letter: (brightness(colors[letter]), letter)):
+            fills[fill(letter)] = fills.get(fill(letter), "") + letter
+        for number, color in enumerate(fills):
+            # A color also lies under the lighter ones. Otherwise thin gaps show between the pixels.
+            inside = "".join(list(fills.values())[number:]) if under else fills[color]
+            runs = "".join(f"M{run.start()},{y}h{len(run[0])}v1h-{len(run[0])}z"
+                           for y, row in enumerate(rows) for run in re.finditer(f"[{inside}]+", row))
+            shapes.append(f'    <path {color} android:pathData="{runs}" />\n')
+        return (f'{note}<vector {names}\n    android:width="108dp" android:height="108dp"\n'
+                f'    android:viewportWidth="60" android:viewportHeight="60">\n{"".join(shapes)}</vector>\n')
+
+    def solid(letter):
+        return f'android:fillColor="#{colors[letter]}"'
+
+    def tint(letter):
+        """For themed icons the system picks the color and takes only how solid each part is."""
+        gray = brightness(palette[looks["graphite"][parts[letter]]]) ** .5
+        return f'android:fillColor="#ffffff" android:fillAlpha="{max(.35, gray):.2f}"'
+
+    layers = (("background", "icon_sky"), ("foreground", "icon_wizard"), ("monochrome", "icon_mono"))
+    icon = "".join(f'    <{layer} android:drawable="@drawable/{name}" />\n' for layer, name in layers)
+    return {"icon": f"{note}<adaptive-icon {names}>\n{icon}</adaptive-icon>\n", "icon_sky": layer(heaven, solid, True),
+            "icon_wizard": layer(wizard, solid, True), "icon_mono": layer(wizard, tint, False)}
+
+
 def terminal(rows, parts, look, palette, numbers):
     """The drawing that `mpx --help` prints, and its colors."""
     inks = [f"    (b'{letter}', 0x{palette[look[parts[letter]]]}, {numbers[parts[letter]]}),"
@@ -384,6 +423,8 @@ def build(root=ROOT):
     files[SWATCHES] = swatches(palette).encode()
     files[TAB] = tab_icon(drawings[min(drawings)], parts, anywhere, palette).encode()
     files[SIX] = six(parts, drawings, looks, palette)
+    for name, data in android(drawings[32], parts, looks, palette).items():
+        files[f"{ANDROID}/{name}.xml"] = data.encode()
     files[MENU] = between((root / MENU).read_text(encoding="utf-8"), "// tools/icon.py writes this part.\n",
                           "\n// End of that part.", menu(parts, drawings, looks, palette)).encode()
     files[PAGE] = between((root / PAGE).read_text(encoding="utf-8"), "<!-- tools/icon.py writes this table -->\n",

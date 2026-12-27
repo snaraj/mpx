@@ -45,7 +45,7 @@ PUBLIC = {
              "migrate.py", "portable.py", "bundle.py", "bench.py", "check.py", "delivery.sh", "client.cjs", "demo.py", "play", "play-cluster",
               "transfer.py"),
     "packaging/android": ("AndroidManifest.xml", "PlayerActivity.java", "build.py"),
-    "packaging/android/res/drawable": ("record.xml",),
+    "packaging/android/res/drawable": ("icon.xml", "icon_sky.xml", "icon_wizard.xml", "icon_mono.xml"),
     "packaging/android/res/xml": ("extraction.xml",),
     "packaging/macos": ("Info.plist", "folder.py", "Mark.icns", "Assets.car", "icon-night.webp", "icon-silver.webp", "icon-graphite.webp", "icon-amethyst.webp", "icon-ultraviolet.webp", "MPX.m", "native.sh", "desktop.cjs", "build.sh"),
     "packaging": ("build.py", "verify.py", "smoke.sh"),

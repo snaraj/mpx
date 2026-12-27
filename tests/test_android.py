@@ -35,7 +35,13 @@ class AndroidTests(unittest.TestCase):
             self.assertEqual({e.get("domain") for e in rules.find(channel)
                               if e.tag == "exclude" and e.get("path") == "."},
                              {"root", "file", "database", "sharedpref"})
-        self.assertEqual(ET.parse(ANDROID / "res/drawable/record.xml").getroot().tag, "vector")
+        self.assertEqual(app.get(A + "icon"), "@drawable/icon")
+        icon = ET.parse(ANDROID / "res/drawable/icon.xml").getroot()
+        self.assertEqual([icon.tag, *(layer.tag for layer in icon)],
+                         ["adaptive-icon", "background", "foreground", "monochrome"])
+        layers = [layer.get(A + "drawable").removeprefix("@drawable/") for layer in icon]
+        self.assertEqual({"icon", *layers}, set(BUILD["ICON"]))
+        self.assertEqual({path.stem for path in (ANDROID / "res/drawable").iterdir()}, set(BUILD["ICON"]))
         self.assertEqual([n.tag for n in app], ["activity"])
         activity, = app
         self.assertEqual(activity.get(A + "name"), ".PlayerActivity")

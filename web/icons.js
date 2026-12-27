@@ -1,4 +1,5 @@
-// The six icons people can choose in Settings. They share one drawing.
+// The six icons people can choose in Settings. They share one drawing. The one
+// in use also stands beside the name at the top of the page.
 // A browser shows the choice in its tab, and this page remembers it. The Mac
 // app remembers it for all its windows and shows it in the Dock.
 // tools/icon.py writes this part.
@@ -100,7 +101,10 @@ export function picture(name){
 
 let current='cobalt',unsaved=false,url;
 const link=document.querySelector('link[rel=icon]'),original=link?.getAttribute('href');
+const mark=document.querySelector('.brand svg');
 function show(){
+  mark?.replaceChildren(...picture(current).children);
+  if(app||!available)return;
   if(url)URL.revokeObjectURL(url);
   url=current==='cobalt'?null:URL.createObjectURL(new Blob([
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges">',
@@ -112,7 +116,11 @@ function show(){
 // whether it will still be there next time. A choice that could not be saved
 // stays with this window until one can be.
 export async function choose(name){
-  if(app)return [current=await window.webkit.messageHandlers.mpx.postMessage(name?'icon:'+name:'icon'),true];
+  if(app){
+    name=await window.webkit.messageHandlers.mpx.postMessage(name?'icon:'+name:'icon');
+    if(name!==current||!mark?.firstChild){current=name;show();}
+    return [current,true];
+  }
   let kept=true;
   try{
     if(name){unsaved=true;localStorage.setItem(key,name);unsaved=false;}
@@ -123,7 +131,16 @@ export async function choose(name){
   return [current,kept];
 }
 
-if(!app&&available){
-  choose();
-  addEventListener('storage',event=>{if(!event.key||event.key===key)choose();});
+// The app answers a moment later, so its page starts without a picture. Another
+// window can change the icon, and then this one follows when it gets the focus.
+if(app){
+  const follow=()=>choose().catch(()=>{if(!mark?.firstChild)show();});
+  follow();
+  addEventListener('focus',follow);
+}else{
+  show();
+  if(available){
+    choose();
+    addEventListener('storage',event=>{if(!event.key||event.key===key)choose();});
+  }
 }

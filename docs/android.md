@@ -3,7 +3,8 @@
 MPX 0.3.0 (build 6) runs the [Portable player](portable.md) inside Android
 System WebView. It needs Android 9 (API 28) or later and a current WebView.
 The app opens without a server, account, network connection or music library.
-Its package name is `local.mpx.portable`.
+Its package name is `local.mpx.portable`. The launcher shows the standard
+[icon](icon.md), Cobalt. Where the phone uses themed icons, it takes their color.
 
 ## Listen on one device
 

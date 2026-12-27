@@ -1,6 +1,7 @@
 """Keep the wizard's pictures, color table and page in step with their sources."""
 from functools import cache
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import xml.etree.ElementTree as ET
 import zlib
 
 from tools import icon
@@ -149,6 +151,27 @@ class Icon(unittest.TestCase):
                     if pair in found:
                         with self.subTest(icon=choice, size=size, parts=pair):
                             self.assertGreaterEqual(icon.median(found[pair]), least)
+
+    def test_android_shows_him_whole(self):
+        # A launcher may cut away everything outside a circle of 66 of the 108 units.
+        name = "{http://schemas.android.com/apk/res/android}"
+        parts, drawings = icon.read_letters((icon.ROOT / icon.LETTERS).read_text())
+        day = {f"#{self.palette[color]}" for part, color in self.looks["day"].items()
+               if part in {parts[letter] for letter in set("".join(drawings[32])) - {"."}}}
+
+        def shapes(layer):
+            for path in ET.fromstring(self.files[f"{icon.ANDROID}/{layer}.xml"]):
+                yield path.get(name + "fillColor"), {(int(x) + i, int(y)) for x, y, width in re.findall(
+                    r"M(\d+),(\d+)h(\d+)v1", path.get(name + "pathData")) for i in range(int(width))}
+
+        him = list(shapes("icon_wizard"))
+        self.assertEqual({color for color, _ in him}, day)
+        self.assertEqual(len(him[0][1]), len("".join(drawings[32]).replace(".", "")))
+        for x, y in him[0][1]:
+            for corner in ((x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)):
+                self.assertLessEqual(math.dist(corner, (30, 30)), 60 * 33 / 108)
+        self.assertEqual(set().union(*(cells for _, cells in shapes("icon_mono"))), him[0][1])
+        self.assertEqual(len(next(shapes("icon_sky"))[1]), 60 * 60)
 
     def test_every_square_exists(self):
         squares = set(re.findall(r'<view id="([\w-]+)"', self.files[icon.SWATCHES].decode()))
