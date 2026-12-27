@@ -109,6 +109,13 @@ pub fn private_file(p: &Path) -> Result<File> {
     let (parent, name) = parent_fd(p)?;
     private_file_at(&parent, &name)
 }
+/// Open one fixed state file relative to an already validated directory.
+pub(crate) fn private_leaf(parent: &File, leaf: &str) -> Result<File> {
+    if Path::new(leaf).file_name() != Some(leaf.as_ref()) {
+        return Err(IO);
+    }
+    private_file_at(parent, &CString::new(leaf).map_err(|_| IO)?)
+}
 fn private_file_at(parent: &File, name: &CStr) -> Result<File> {
     let fd = unsafe { openat(parent.as_raw_fd(), name.as_ptr(), FLAGS) };
     if fd < 0 {

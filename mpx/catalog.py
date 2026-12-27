@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import hashlib
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -52,8 +52,36 @@ PUBLIC = """seq,id,sig,sha256,size,mime,title,artist,album,album_artist,year,edi
  release,disc_no,track_no,cover,audio"""
 
 
+class _Index(sqlite3.Connection):
+    """Pin the local index separately from its contents and the recordings."""
+    location = None
+
+
+def _location(db):
+    name = db.execute('PRAGMA database_list').fetchone()[2]
+    if name:
+        try:
+            info = Path(name).lstat()
+        except OSError:
+            return None
+        if stat.S_ISREG(info.st_mode) and info.st_ino:
+            return f'{info.st_dev}/{info.st_ino}'
+    return None
+
+
+def collection_label(db):
+    location = getattr(db, 'location', None)
+    if not location or location != _location(db):
+        return None
+    row = db.execute("SELECT value FROM settings WHERE key='collection'").fetchone()
+    if row and isinstance(row[0], str) and re.fullmatch('[0-9a-f]{32}', row[0]) and int(row[0], 16):
+        return hashlib.sha256(f'mpx-collection-sql-v1:{row[0]}:{location}'.encode()).hexdigest()
+    return None
+
+
 def connect(path):
-    db = sqlite3.connect(path, timeout=8)
+    db = sqlite3.connect(path, timeout=8, factory=_Index)
+    db.location = _location(db)
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA foreign_keys=ON')
     db.execute('PRAGMA journal_mode=WAL')
@@ -189,6 +217,7 @@ def scan(db, source, *, defer_hash=False):
         stored = db.execute("SELECT value FROM settings WHERE key='source_identity'").fetchone()[0]
         if identity != stored:
             raise ValueError('source volume or root changed, verify mount or build a separate index')
+        db.execute("INSERT OR IGNORE INTO settings VALUES('collection',?)", (uuid.uuid4().hex,))
         db.execute('CREATE TEMP TABLE IF NOT EXISTS seen(seq INTEGER PRIMARY KEY)')
         db.execute('DELETE FROM seen')
         for folder, dirs, names in os.walk(root, onerror=fail):
@@ -298,7 +327,9 @@ def detail(db, copy, *, prepare=False):
             root = Path(db.execute("SELECT value FROM settings WHERE key='root'").fetchone()[0])
             with snapshot(root, root / row['path'], row['sig']) as stream:
                 digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-            with db:
+            # A labelled request reads the row and collection together.
+            # Keep an outer transaction open until its owner completes it.
+            with nullcontext() if db.in_transaction else db:
                 if not db.execute("UPDATE copies SET sha256=? WHERE id=? AND present=1 AND sig=?",
                                   (digest, copy, row['sig'])).rowcount:
                     raise RuntimeError('changed')

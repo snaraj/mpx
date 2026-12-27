@@ -196,6 +196,76 @@ class ServerTests(TestCase):
     def call(self, op, **params):
         return service.handle(self.db, self.channel, dict(op=op, **params))
 
+    def test_collection_label_uses_same_sqlite_snapshot_as_rows(self):
+        label = self.call('search', collection=True)['collection']
+        incoming = catalog.connect(self.root.parent/'replacement.sqlite')
+        target = catalog.connect(self.root.parent/'library.sqlite')
+        self.addCleanup(incoming.close)
+        self.addCleanup(target.close)
+        replacement = self.root.parent/'replacement'
+        write_wav(replacement/'other.wav')
+        catalog.scan(incoming, replacement)
+        lookup = catalog.lookup
+
+        def restore_after_page(*args):
+            page = lookup(*args)
+            incoming.backup(target)
+            return page
+
+        with mock.patch.object(catalog, 'lookup', restore_after_page):
+            page = self.call('search', collection=True)
+        self.assertEqual(page['items'], [self.a, self.b])
+        self.assertEqual(page['collection'], label)
+        fresh = self.call('search', collection=True)
+        self.assertEqual(len(fresh['items']), 1)
+        self.assertNotEqual(fresh['collection'], label)
+        self.assertFalse(self.db.in_transaction)
+
+    def test_collection_label_preserves_prepared_detail_transaction(self):
+        key = self.call('search', collection=True)['collection']
+        track = self.a['id']
+        with self.db:
+            self.db.execute("UPDATE copies SET sha256='' WHERE id=?", (track,))
+        self.db.execute('BEGIN')
+        self.db.execute("INSERT INTO settings VALUES ('uncommitted', 'pending')")
+        result = self.call('detail', track=track, prepare=True, collection=True)
+        self.assertEqual(result['collection'], key)
+        self.assertEqual(result['sha256'], self.a['sha256'])
+        self.assertTrue(self.db.in_transaction)
+        self.db.rollback()
+        self.assertFalse(self.db.execute("SELECT 1 FROM settings WHERE key='uncommitted'").fetchone())
+        self.assertFalse(self.call('detail', track=track)['sha256'])
+        self.call('detail', track=track, prepare=True, collection=True)
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(self.call('detail', track=track)['sha256'], self.a['sha256'])
+
+    def test_collection_label_tracks_one_index_across_refresh(self):
+        original = self.call('search',collection=True)
+        key = original['collection']
+        self.assertRegex(key, '^[a-f0-9]{64}$')
+        self.assertNotIn('collection',self.call('search'))
+        self.assertEqual(key,self.call('detail',track=self.a['id'],collection=True)['collection'])
+        write_wav(self.root/'another.wav')
+        catalog.scan(self.db,self.root)
+        self.assertEqual(key,self.call('search',collection=True)['collection'])
+        other=catalog.connect(self.root.parent/'other.sqlite')
+        self.addCleanup(other.close)
+        catalog.scan(other,self.root)
+        self.assertNotEqual(key,service.handle(other,self.channel,dict(op='search',collection=True))['collection'])
+        self.db.backup(other)
+        restored=service.handle(other,self.channel,dict(op='search',collection=True))
+        self.assertEqual(self.call('search')['items'],restored['items'])
+        self.assertNotEqual(key,restored['collection'])
+        self.assertNotIn('collection',self.call('state',collection=1))
+        self.assertEqual(key,self.call('state',collection=True)['collection'])
+        for value in ('','invalid','0'*32,None):
+            with self.db:
+                if value is None:
+                    self.db.execute("DELETE FROM settings WHERE key='collection'")
+                else:
+                    self.db.execute("UPDATE settings SET value=? WHERE key='collection'",(value,))
+            self.assertNotIn('collection',self.call('search',collection=True))
+
     def test_search_cursor_and_explicit_detail_preparation(self):
         track = self.a['id']
         with self.db:
