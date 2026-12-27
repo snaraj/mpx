@@ -217,6 +217,7 @@ const output=continuous({
 const platform=mediaControls();
 function stopped(){return output.active?output.paused:audio.paused;}
 function stopOutput(reason='unknown'){
+  nativeAttempt=null;
   platform.reset();
   joining=null;
   output.stop();
@@ -224,6 +225,7 @@ function stopOutput(reason='unknown'){
   temporary.warm(null);
 }
 function pauseOutput(){
+  nativeAttempt=null;
   if(output.transitioning)stopOutput();
   else if(output.active)output.pause();
   journal.stop('paused');
@@ -983,7 +985,8 @@ async function preparePlayback(t){
     // Latch the failure until the server acknowledges pause. Play retries
     // explicitly, rather than rehashing on each poll or queue edit.
     pendingPause=state;
-    notify(e.message+' Press Play to retry.');
+    notify(e.code==='changed'?'Recording changed. Refresh the library and select it again.':
+      e.message+' Press Play to retry.');
     updateControls();
   }
   if(preparing===job)void sync();
@@ -1002,6 +1005,7 @@ async function nativeSource(t,local,tick){
   return true;
 }
 async function load(t,local) {
+  failedAttempt=null;
   stopOutput('skipped');
   playingCopy=copyRequest=null;
   const tick=++loading;
@@ -1274,8 +1278,36 @@ function seekTo(seconds){
   clearTimeout(scrubTimer);
   scrubTimer=setTimeout(commitSeek,140);
 }
+// A rejected play promise can outlive the media element's source or even
+// a second occurrence of the same recording. Only stop the current attempt.
+const failedRecording='Playback stopped. Check the recording, refresh the library and select it again.';
+let nativeAttempt=null,failedAttempt=null;
+const failedTurn=()=>failedAttempt?.tick===loading&&sameTurn(failedAttempt.turn,state)&&ownsSource();
+function liveNative(job){
+  return !!job&&job===nativeAttempt&&nativeOnly&&!output.active&&job.tick===loading&&
+    job.src===audio.src&&job.item===current&&job.local===isLocal&&
+    (isLocal||(!pendingEnd&&ownsTurn()&&loadedTurn()&&sameTurn(job.turn,state)));
+}
+function stopFailedNative(job){
+  if(!liveNative(job))return;
+  nativeAttempt=null;
+  if(isLocal)return notify('Unable to play. Check the source or codec.');
+  // NotSupportedError can reject play() without populating audio.error.
+  // Do not retry that same loaded occurrence on a local or remote Play.
+  failedAttempt={tick:job.tick,turn:job.turn};
+  journal.stop('interrupted');
+  temporary.clear();
+  sound.pause();
+  pendingPause=state;
+  settle();
+  updateControls();
+  notify(failedRecording);
+}
+// The Mac player first attempts a verified copy for custom-scheme failures.
+const nativeFailure=stopFailedNative;
 async function nativePlay(seconds,session){
   const tick=loading;
+  let job;
   try{
     if(!audio.hasAttribute('src')){
       if(!await nativeSource(current,isLocal,tick))return;
@@ -1290,14 +1322,24 @@ async function nativePlay(seconds,session){
     outputSettings();
     if(!platform.consent(session))return;
     sound.media();
+    job=nativeAttempt={tick,item:current,src:audio.src,local:isLocal,turn:state};
     await audio.play();
-  }catch(e){if(e.name!=='AbortError')notify('Press Play here to enable audio, or check codec support.');}
+  }catch(e){
+    if(e.name==='AbortError'||tick!==loading||(job&&!liveNative(job)))return;
+    if(job&&(audio.error||e.name==='NotSupportedError'))return nativeFailure(job);
+    notify('Press Play here to enable audio, or check codec support.');
+  }
 }
 async function play(session){
   if(!current||!platform.consent(session))return;
   if(!isLocal){
     checkOutput();
     if(!outputLease||!ownsTurn()||!loadedTurn()||pendingEnd)return;
+    if(failedTurn()){
+      pendingPause=state;
+      settle();
+      return notify(failedRecording);
+    }
   }
   if(!nativeOnly){
     outputSettings();
@@ -1365,6 +1407,7 @@ async function apply(nextState,stamp,force=false,explicitPlay=false){
   state=nextState;
   if(state.rev!==previous.rev)collection.roomChanged();
   const newTurn=!sameTurn(previous,state);
+  if(newTurn)failedAttempt=null;
   const seek=(state.seek_rev??0)>(previous.seek_rev??0);
   const restartAfterSeek=seek&&!!pendingEnd;
   if(!isLocal&&(newTurn||seek||!state.playing))cancelScrub();
@@ -1595,6 +1638,7 @@ async function toggle(session=null){
   }
   if(remote()&&!online)return notify('Reconnect to control the other player.');
   if(!current&&(isLocal||!state.track))return playSelected();
+  if(failedTurn())return notify(failedRecording);
   if(isLocal){
     if(stopped()&&playingCopy)return checkedCopy(playingCopy.list,
       ()=>stopped()&&platform.accepts(session),()=>play(session),true);
@@ -1991,7 +2035,7 @@ audio.onended=()=>{
   rememberEnd();
   settle();
 };
-audio.onerror=()=>{if(state.owner===id||isLocal)notify('Unable to play. Check the source or codec.');};
+audio.onerror=()=>{if(audio.error)nativeFailure(nativeAttempt);};
 for(const name of ['library','saved'])$(name).onclick=()=>{
   recoverLibrary=false;
   // Choosing Collection again is an explicit refresh. Always read every page.
