@@ -121,6 +121,70 @@ async function main(){
     assert.deepEqual(await read(),before);
     assert.deepEqual(errors,[]);
     console.log('Saved album joined without a server, permanent changes or extra clocks');
+
+    // A changed source can reject the first range after a successful
+    // selection. Use the real media element and an independent room reader.
+    const page=await peer.call({op:'search',query:'',limit:32});
+    const wav=page.result.items.find(item=>item.mime==='audio/wav');
+    assert(wav);
+    await q.click('#list');
+    const track=id=>q.locator('#collection .track[data-track="'+id+'"] > button');
+    await track(a).last().click();
+    const queued=await wait(room=>room.queue.includes(a));
+    const range=peer.call.bind(peer),actions=[];
+    let refuse=true,rejected=0;
+    peer.call=async req=>{
+      if(req.op==='control')actions.push(req.action);
+      if(refuse&&req.op==='read'&&req.track===wav.id){
+        rejected++;
+        return {ok:false,error:'changed'};
+      }
+      return range(req);
+    };
+    await track(wav.id).first().click();
+    const failed=await wait(room=>room.track===wav.id&&!room.playing);
+    assert(rejected>0);
+    assert.equal(failed.owner,queued.owner);
+    assert.equal(failed.occurrence,queued.occurrence+1);
+    assert.deepEqual(failed.queue,queued.queue);
+    assert.equal(failed.position_ms??0,0);
+    await q.locator('#notice').filter({hasText:'refresh the library'}).waitFor();
+    await q.click('#toggle');
+    await q.evaluate(()=>document.getElementById('audio').dispatchEvent(new Event('error')));
+    refuse=false;
+    await track(wav.id).first().click();
+    await q.waitForFunction(()=>document.getElementById('audio').currentTime>0.1);
+    const retry=await read();
+    assert.equal(retry.occurrence,failed.occurrence+1);
+    assert(retry.playing);
+    assert.deepEqual(retry.queue,queued.queue);
+    // An old event without a current media error must not stop a repeat.
+    await q.evaluate(()=>document.getElementById('audio').dispatchEvent(new Event('error')));
+    await q.waitForFunction(()=>document.getElementById('audio').currentTime>0.3);
+    assert((await read()).playing);
+    assert.deepEqual(actions.filter(a=>a!=='position'),['select','pause','select']);
+    // play() may also reject a new occurrence without an element error.
+    // Toggling the failed occurrence must not resubmit it.
+    await q.evaluate(()=>{
+      const audio=document.getElementById('audio');
+      audio.play=()=>{
+        delete audio.play;
+        return Promise.reject(new DOMException('test','NotSupportedError'));
+      };
+    });
+    await track(wav.id).first().click();
+    const denied=await wait(room=>room.occurrence===retry.occurrence+1&&!room.playing);
+    assert(await q.evaluate(()=>document.getElementById('audio').error===null));
+    await q.click('#toggle');
+    await track(wav.id).first().click();
+    await q.waitForFunction(()=>document.getElementById('audio').currentTime>0.1);
+    const final=await read();
+    assert.equal(final.occurrence,denied.occurrence+1);
+    assert(final.playing);
+    assert.deepEqual(final.queue,queued.queue);
+    assert.deepEqual(actions.filter(a=>a!=='position'),['select','pause','select','select','pause','select']);
+    assert.deepEqual(errors,[]);
+    console.log('Unavailable native recording paused once, kept the queue and recovered on explicit selection');
   }finally{await browser.close();server.close();peer.close();}
 }
 main().catch(e=>{console.error(String(e.stack).slice(0,440));process.exitCode=1;});
