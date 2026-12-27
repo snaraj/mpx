@@ -125,6 +125,76 @@ async function visual(browser) {
     }finally{await fresh.close();}
   }
 
+  async function sourceChange(delayed) {
+    const context=await browser.newContext({serviceWorkers:'block'});
+    const page=await context.newPage();
+    const previous=albums(1)[0], replacement=albums(2)[2];
+    let current=previous,previews=0,previewBytes=0,fallbackBytes=0;
+    let startOld,finishOld;
+    const oldStarted=new Promise(resolve=>{startOld=resolve;});
+    const oldReply=new Promise(resolve=>{finishOld=resolve;});
+    try{
+      const encoded=await page.evaluate(()=>{
+        const canvas=document.createElement('canvas');
+        canvas.width=canvas.height=448;
+        return canvas.toDataURL('image/jpeg').split(',')[1];
+      });
+      await attach(context,{
+        async call(req){
+          if(req.op==='state')return ok({rev:0,track:null,queue:[],owner:null,playing:false,occurrence:0});
+          if(req.op==='search'){
+            if(current===replacement&&!delayed){
+              const {catalog_generation,...legacy}=replacement;
+              return ok({items:[legacy],next:null});
+            }
+            return ok({items:[current],next:null,previews:true});
+          }
+          assert.equal(req.op,'previews');
+          if(current===previous&&delayed){
+            startOld();
+            await oldReply;
+            return {ok:false,error:'invalid'};
+          }
+          if(current===replacement){
+            previews++;
+            if(!delayed)return {ok:false,error:'invalid'};
+            previewBytes+=Buffer.byteLength(encoded,'base64');
+          }
+          assert.deepEqual(req.hashes,[current.cover]);
+          return ok({count:1,pictures:{[current.cover]:encoded}});
+        },
+        async cover(key,small){
+          const data=art.get(key).data;
+          if(small&&key===replacement.cover)fallbackBytes+=data.length;
+          return {mime:'image/png',data};
+        },
+      });
+      await page.goto(origin);
+      const tile=album=>page.locator('#collection .tile').filter({hasText:album});
+      const settled=()=>page.waitForFunction(()=>document.querySelector('#collection .tile img')?.naturalWidth>0);
+      await tile(previous.album).waitFor();
+      if(delayed)await oldStarted;
+      else await settled();
+      current=replacement;
+      await page.locator('#library').click();
+      await tile(replacement.album).waitFor();
+      assert.equal(await tile(previous.album).count(),0);
+      finishOld();
+      await settled();
+      const width=await tile(replacement.album).locator('img').evaluate(node=>node.naturalWidth);
+      const actual={width,previews,previewBytes,fallbackBytes};
+      if(delayed)assert.deepEqual(actual,{
+        width:448,previews:1,previewBytes:Buffer.byteLength(encoded,'base64'),fallbackBytes:0,
+      },'A delayed error from the old catalog disabled replacement previews');
+      else assert.deepEqual(actual,{
+        width:1,previews:0,previewBytes:0,fallbackBytes:art.get(replacement.cover).data.length,
+      },'A legacy replacement inherited the previous catalog’s preview capability');
+    }finally{
+      finishOld();
+      await context.close();
+    }
+  }
+
   async function visit(mode,rows) {
     const page = await ctx.newPage();
     page.setDefaultTimeout(10_000);
@@ -446,6 +516,8 @@ async function visual(browser) {
   try {
     // attach installs the catch-all context route, with no server or network fallback.
     await preparedGrid();
+    await sourceChange(false);
+    await sourceChange(true);
     await attach(ctx,bridge);
     await visit('cold',albums(1));
     await visit('warm',albums(1));
