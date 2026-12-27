@@ -80,6 +80,7 @@ class DistributionTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(original)) as archive:
             self.assertEqual(archive.namelist(), ["MPX.app/" + name for name in names])
             for name, item in zip(names, archive.infolist()):
+                self.assertEqual(item.date_time, (1980, 1, 1, 0, 0, 0))
                 self.assertEqual(archive.read(item), (app / name).read_bytes())
                 self.assertEqual(item.external_attr >> 16, (app / name).stat().st_mode)
                 self.assertEqual(item.compress_type, zipfile.ZIP_DEFLATED)
