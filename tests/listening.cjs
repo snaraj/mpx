@@ -145,14 +145,55 @@ async function collectionScope(browser){
     }
     await open(a);
     // A read admitted before a source swap cannot return the earlier page.
-    assert.equal(await page.evaluate(async scope=>{
+    assert.deepEqual(await page.evaluate(async scope=>{
       const {collectionHistory}=await import('/history.js');
       const log=collectionHistory(document.createElement('audio'),()=>null);
       log.observe(scope);
       const read=log.exportPage().then(()=>'stale',e=>e.message);
+      const result=log.summarize(()=>({summary:()=>0}),()=>true).then(()=>'stale',e=>e.message);
       log.observe('d'.repeat(64));
-      return read;
-    },a),'Collection changed');
+      return Promise.all([read,result]);
+    },a),['Collection changed','Collection changed']);
+    // Hold the append at the writer boundary. A label change can
+    // arrive after the interval was queued but before checking consent.
+    for(const mode of ['append','pause'])assert.equal(await page.evaluate(async mode=>{
+      const {collectionHistory}=await import('/history.js');
+      const item={id:'late',collection:'c'.repeat(64)};
+      const logger=()=>{
+        const log=collectionHistory(document.createElement('audio'),()=>({item}));
+        log.observe(item.collection);
+        return log;
+      };
+      const log=logger();
+      if(!await log.change('on'))throw Error('Consent refused');
+      if(!localStorage.getItem('mpx.history.v1.'+item.collection))throw Error('Missing scoped preference');
+      const original=IDBDatabase.prototype.transaction;
+      let pause,timer;
+      try{
+        await new Promise((resolve,reject)=>{
+          timer=setTimeout(()=>reject(Error('Expected scoped writer')),5000);
+          IDBDatabase.prototype.transaction=function(...args){
+            const tx=original.apply(this,args);
+            if(this.name==='mpx-history.'+item.collection&&args[1]==='readwrite'){
+              tx.addEventListener('complete',resolve);
+              tx.addEventListener('abort',()=>reject(Error('Unexpected abort')));
+              log.observe('d'.repeat(64));
+            }
+            return tx;
+          };
+          log.played(item,1,1,0,0.12,0);
+          log.cut('paused');
+          if(mode==='pause')pause=log.change('paused');
+        });
+        if(pause&&!await pause)throw Error('Pause rejected');
+      }finally{
+        clearTimeout(timer);
+        IDBDatabase.prototype.transaction=original;
+      }
+      const reopened=logger();
+      if(!await reopened.change('paused'))throw Error('Pause refused');
+      return (await reopened.exportPage()).count;
+    },mode),0,'Late '+mode+' reached the earlier collection after a source change');
     assert.equal(await record('',55),1);
     assert.equal(await record(a,70),1);
     await open(b);

@@ -19,7 +19,7 @@ function precedes(left,right){
 
 // Like playlists, use a dedicated database. Never upgrade, lock or write
 // the offline audio stores. Open lazily, only for an explicit history action.
-function database(name,reading){
+function database(name,reading,current){
   let pending;
   function open(){
     if(!pending)pending=new Promise((resolve,reject)=>{
@@ -61,7 +61,9 @@ function database(name,reading){
       return run('readwrite',({rows,grant})=>{
         // Check again under the writer lock. A delayed flush from another
         // tab cannot resurrect cleared intervals after a fresh opt-in.
-        if(reading()!==token)return;
+        // The original source may have been replaced while waiting
+        // for the writer even when its preference has not changed.
+        if(!current()||reading()!==token)return;
         if(grant!==token)throw Error();
         put(rows,batch);
       });
@@ -70,7 +72,7 @@ function database(name,reading){
       return run('readwrite',({rows,grant,control})=>{
         if(reading()!==marker)throw Error();
         if(clear)rows.clear();
-        else if(previous===grant&&enabled(previous))put(rows,batch);
+        else if(current()&&previous===grant&&enabled(previous))put(rows,batch);
         // A paused/off generation also pins every page of an export.
         control.put(token,'grant');
       });
@@ -106,13 +108,13 @@ function database(name,reading){
 
 // The owner supplies the actual output, independent of the visible album,
 // slider preview, polling cursor, or the room's next predicted recording.
-export function listeningHistory(audio,source,report=()=>{},drain=()=>{},collection=''){
+export function listeningHistory(audio,source,report=()=>{},drain=()=>{},collection='',current=()=>true){
   const suffix=collection?'.'+collection:'';
   const preference='mpx.history.v1'+suffix;
   const reading=()=>{
     try{return localStorage.getItem(preference)??'off';}catch{return null;}
   };
-  const store=database('mpx-history'+suffix,reading),dirty=new Map();
+  const store=database('mpx-history'+suffix,reading,current),dirty=new Map();
   let token=reading(),since=performance.now(),error=false,changing=false,away=false;
   let play,segment,native,started=false,timer,writing,lastWrite=-Infinity;
   let refresh=()=>{},inFlight,recovery;
@@ -464,7 +466,7 @@ export function collectionHistory(audio,source,report,drain){
       if(changed)return;
       const info=source(path);
       if(info?.item?.collection===scope)return info;
-    },report,drain,scope);
+    },report,drain,scope,()=>!changed);
     if(watcher)active.watch(watcher.fn,watcher.signal);
   }
   async function read(operation){

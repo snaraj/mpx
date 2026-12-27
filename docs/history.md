@@ -35,8 +35,7 @@ Previously exported files and clipboard contents remain outside MPX.
 The player asks for a collection label with its usual library requests,
 even when recording is off. Keeping history adds no separate requests.
 MPX does not send your choice or history to the library, other players,
-system media controls or analytics. Normal
-playback, room controls and the separate [system controls](media-controls.md)
+system media controls or analytics. Normal playback, room controls and the separate [system controls](media-controls.md)
 preference work as before. Private session affects history only.
 
 During a preference change, recording and exports pause in other windows.
@@ -46,7 +45,8 @@ off **Keep listening history** to retry access without recording.
 
 Rescanning the same collection keeps its history. A library restored to
 new storage may appear as a new collection. If the collection changes
-while MPX is open, recording stops and the current history view closes.
+while MPX is open, recording stops and any displayed records disappear.
+Recent playback still waiting to be saved can be lost during a switch.
 Reopen the player to check the new collection and choose whether to
 record. If the library cannot identify itself, you can still play music
 but recording stays off.
