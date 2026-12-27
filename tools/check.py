@@ -1,15 +1,18 @@
 """Offline checks for a trusted local MPX checkout."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
+from pathlib import Path
+import re
 import runpy
 import shlex
-from pathlib import Path
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,7 +36,7 @@ PUBLIC = {
     "mpx": ("__init__.py", "__main__.py", "catalog.py", "probe.py",
             "service.py", "sleeves.py", "runtime.py"),
     "tests": ("test_updates.py", "insights.cjs", "history.cjs", "test_scale.py", "weight.cjs", "listening.cjs", "dsp.cjs", "profiles.cjs", "sound-check.cjs", "test_intake_transfer.py", "intake.cjs", "toolbar.cjs", "test_distribution.py", "test_android.py", "test_rehearse.py", "automatic.cjs", "normal-play.cjs", "blocks.cjs", "rolling.cjs", "queue-store.cjs", "copy-isolation.cjs", "queue-player.cjs",
-              "test_recovery.py", "gapless.cjs", "offline.cjs", "test_watch.py", "stress.py", "join.py", "test_flux_plan.py",
+              "test_check.py", "test_recovery.py", "gapless.cjs", "offline.cjs", "test_watch.py", "stress.py", "join.py", "test_flux_plan.py",
              "__init__.py", "visual.cjs", "large.cjs", "organize.cjs", "test_folder.py", "test_migration.py", "collection.cjs", "slow.cjs", "lyric-versions.cjs", "portable.cjs", "test_portable.py", "player.cjs", "test_probe.py", "test_server.py",
               "test_transfer.py", "test_runtime.py", "test_reconcile.py", "test_image.py", "recovery.cjs"),
     "tools": ("guide.cjs", "guide.py", "updates.py", "scale.py", "intake_transfer.py", "distribute.py", "rehearse.py", "recovery.py", "watch.py", "version.py", "preview.py", "flux_plan.py",
@@ -81,32 +84,173 @@ def snapshot(dest):
     return paths
 
 
-def native(work, env, test=False):
-    compiler = shutil.which("rustc")
+def job_limit():
+    setting = os.environ.get("MPX_CHECK_JOBS", "auto")
+    if setting not in ("auto", "1", "2", "3"):
+        raise SystemExit("MPX_CHECK_JOBS must be auto, 1, 2 or 3")
+    return setting
+
+
+def linux_capacity(cpus, proc=Path("/proc"), root=Path("/sys/fs/cgroup")):
+    """Intersect affinity and host memory with each visible cgroup v2 limit."""
+    mem = re.search(rb"^MemAvailable:[ \t]+(0|[1-9]\d{0,19}) kB\n", (proc / "meminfo").read_bytes(), re.M)
+    group = re.fullmatch(rb"0::/([a-zA-Z0-9_.:@-]+(?:/[a-zA-Z0-9_.:@-]+)*)?\n",
+                         (proc / "self/cgroup").read_bytes())
+    if not mem or not group:
+        raise ValueError
+    parts = group[1].decode("ascii").split("/") if group[1] else []
+    if "." in parts or ".." in parts:
+        raise ValueError
+    available = int(mem[1]) // 1024
+    cpus = min(cpus, len(os.sched_getaffinity(0)))
+    directory = root
+
+    # Only the hierarchy root may omit limits. Require complete kernel
+    # records, including the LF, even for unlimited bandwidth or memory.
+    def record(name, pattern):
+        try:
+            data = (directory / name).read_bytes()
+        except FileNotFoundError:
+            if directory == root and name in ("cpu.max", "memory.max"):
+                return None
+            raise
+        match = re.fullmatch(pattern + rb"\n", data)
+        if not match:
+            raise ValueError
+        return match
+
+    for part in ["", *parts]:
+        directory = directory / part
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            raise ValueError
+        (directory / "cgroup.controllers").stat()
+        cpu = record("cpu.max", rb"(max|[1-9]\d{0,19}) ([1-9]\d{0,19})")
+        if cpu and cpu[1] != b"max":
+            cpus = min(cpus, int(cpu[1]) // int(cpu[2]))
+        limit = record("memory.max", rb"(max|0|[1-9]\d{0,19})")
+        if limit and limit[1] != b"max":
+            used = record("memory.current", rb"(0|[1-9]\d{0,19})")
+            available = min(available, max(0, int(limit[1]) - int(used[1])) >> 20)
+    return cpus, available
+
+
+def capacity():
+    """Logical CPUs and available MiB. Unknown limits permit only serial work."""
+    try:
+        cpus = getattr(os, "process_cpu_count", os.cpu_count)()
+        if not cpus:
+            raise ValueError
+        if sys.platform == "darwin":
+            def probe(*cmd):
+                return subprocess.check_output(cmd, text=True, timeout=3,
+                                               env={"LC_ALL": "C"}, stderr=subprocess.DEVNULL)
+
+            if probe("/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level") != "1\n":
+                return cpus, 0, "pressure"
+            vm = probe("/usr/bin/vm_stat")
+            size = re.search(r"page size of ([1-9][0-9]*) bytes", vm)
+
+            def pages(kind):
+                value, = re.findall(rf"^Pages {kind}:(.*)$", vm, re.M)
+                if not re.fullmatch(r"[ \t]+(?:0|[1-9][0-9]{0,19})\.", value):
+                    raise ValueError
+                return int(value[:-1])
+
+            if size:
+                # vm_stat subtracts speculative pages from its displayed free count.
+                count = pages("free") + pages("speculative")
+                return cpus, int(size[1]) * count >> 20, "normal"
+        elif sys.platform == "linux":
+            return (*linux_capacity(cpus), "cgroup-v2")
+    except (AttributeError, OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return 0, 0, "unknown"
+
+
+def build_workers(setting, targets):
+    cpus, mib, status = capacity()
+    limit = targets if setting == "auto" else int(setting)
+    # rustc can itself use several threads. Leave memory for the host.
+    workers = max(1, min(limit, targets, cpus // 2, (mib - 1024) // 2048))
+    print(f"Native builds: requested={setting} capacity={status} cpus={cpus} available_mib={mib} "
+          f"targets={targets} workers={workers}", flush=True)
+    return workers
+
+
+def compile_batch(work, compiler, env, targets, workers, *, publish):
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(dir=work) as tmp:
+        # The compilations share only immutable snapshot inputs. Isolate
+        # same-crate intermediates, compiler caches and the import binding.
+        def build(name):
+            directory = Path(tmp) / name
+            directory.mkdir()
+            build_env = dict(env, HOME=str(directory), TMPDIR=str(directory))
+            if name == "native-import-tests":
+                build_env["MPX_NATIVE_IMPORT"] = str(work / "mpx-fixture-launcher")
+            start = time.monotonic()
+            try:
+                subprocess.run([compiler, "--edition=2021", *targets[name], "src/main.rs",
+                                "-o", directory / name], cwd=work, env=build_env,
+                               stdin=subprocess.DEVNULL, check=True, timeout=600)
+                info = (directory / name).lstat()
+                if not stat.S_ISREG(info.st_mode) or not info.st_size or info.st_nlink != 1:
+                    raise OSError("invalid compiler output")
+            except (OSError, subprocess.SubprocessError):
+                print(f"Native build failed: {name}", file=sys.stderr, flush=True)
+                raise
+            return time.monotonic() - start
+
+        if workers == 1:
+            times = list(map(build, targets))
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                times = list(pool.map(build, targets))
+        # Join even on failure. Publish only after the entire batch passed.
+        for name, elapsed in zip(targets, times, strict=True):
+            if publish:
+                (Path(tmp) / name / name).replace(work / name)
+            print(f"Native build: {name} seconds={elapsed:.3f}", flush=True)
+    print(f"Native batch: workers={workers} seconds={time.monotonic() - started:.3f}", flush=True)
+
+
+def native(work, env, *, test=False, jobs="auto", timing=None):
+    compiler = shutil.which("rustc", path=env["PATH"])
     if not compiler:
         raise SystemExit("Install rustc 1.84 or newer")
-    # Resolve rustup before entering the throwaway HOME. The proxy otherwise
-    # tries to install a toolchain in the empty directory.
-    root = subprocess.check_output([compiler, "--print", "sysroot"], text=True,
-                                   env={**os.environ, "RUSTUP_AUTO_INSTALL": "0"}).strip()
+    # Only toolchain selection needs the caller's rustup settings.
+    lookup = {key: os.environ[key] for key in ("HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN")
+              if key in os.environ}
+    root = subprocess.check_output([compiler, "--print", "sysroot"], text=True, stdin=subprocess.DEVNULL,
+                                   env=dict(lookup, PATH=env["PATH"], RUSTUP_AUTO_INSTALL="0"),
+                                   timeout=30).strip()
     if (Path(root) / "bin/rustc").is_file():
         compiler = Path(root) / "bin/rustc"
-    out = work / ("native-tests" if test else "mpx-player")
-    flags = ["--test"] if test else ["-C", "panic=abort", "-C", "strip=symbols"]
-    build_env = dict(env)
+    build_env = dict(PATH=env["PATH"], RUSTUP_AUTO_INSTALL="0", TZ="UTC",
+                     PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
     if sys.platform == "darwin":
         build_env["DYLD_LIBRARY_PATH"] = str(Path(root) / "lib")
-    subprocess.run([compiler, "--edition=2021", "-C", "opt-level=3", "-Dwarnings", *flags,
-                    "src/main.rs", "-o", out], cwd=work, env=build_env, check=True)
+    optimized = ["-C", "opt-level=3", "-Dwarnings"]
+    targets = {}
     if test:
+        targets["native-tests"] = [*optimized, "--test"]
+    targets["mpx-player"] = [*optimized, "-C", "panic=abort", "-C", "strip=symbols"]
+    if test and sys.platform == "darwin":
+        targets["native-import-tests"] = ["-Dwarnings", "--test"]
+
+    order = (jobs,)
+    if timing:
+        order = ("1", jobs) if timing == "serial-first" else (jobs, "1")
+    for setting in order:
+        workers = build_workers(setting, len(targets)) if test else 1
+        compile_batch(work, compiler, build_env, targets, workers, publish=not timing)
+    if timing:
+        return
+
+    if test:
+        out = work / "native-tests"
         subprocess.run([out, "--quiet"], cwd=work, env=env, check=True)
         if sys.platform == "darwin":
-            # The default asset tests must retain the unconfigured build.
-            # Bind only the isolated launcher test to this temporary path.
-            subprocess.run([compiler, "--edition=2021", "-Dwarnings", "--test",
-                            "src/main.rs", "-o", work / "native-import-tests"],
-                           cwd=work, check=True, env={**build_env,
-                           "MPX_NATIVE_IMPORT": str(work / "mpx-fixture-launcher")})
             # Keep subprocesses out of parallel tests that depend on pipe EOF.
             syntax = subprocess.run(
                 [out, "--ignored", "--exact", "mac::assets::tests::embedded_player_javascript_parses"],
@@ -139,7 +283,7 @@ def native(work, env, test=False):
                         raise SystemExit("Missing native audio verification")
         subprocess.run([out, "--ignored", "--nocapture", "synthetic_100k"], cwd=work, env=env, check=True)
         subprocess.run([out, "--ignored", "--nocapture", "full_catalog_100k"], cwd=work, env=env, check=True)
-    return out
+    return work / "mpx-player"
 
 
 def check_hosted_import(work, env, tests, player):
@@ -165,7 +309,7 @@ def check_hosted_import(work, env, tests, player):
         raise SystemExit("Mac confirmed import did not reach the test receiver")
 
 
-def run_gate(work, env):
+def run_gate(work, env, jobs, timing=None):
     paths = snapshot(work)
     if (ROOT / ".git").exists():
         files = subprocess.check_output(["git", "ls-files", "--cached", "-z"],
@@ -179,8 +323,9 @@ def run_gate(work, env):
 
     # Audit the exact staged compiler inputs before uploading any archive.
     runpy.run_path(str(work / "packaging/build.py"))["sources"]()
-    native(work, env, test=True)
-    player = native(work, env)
+    player = native(work, env, test=True, jobs=jobs, timing=timing)
+    if timing:
+        return
     if sys.platform == "darwin":
         check_hosted_import(work, env, work / "native-import-tests", player)
     env = {**env, 'MPX_TEST_BINARY': str(player)}
@@ -262,7 +407,10 @@ def integration(work, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--integration", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--integration", action="store_true")
+    mode.add_argument("--time-native", choices=("serial-first", "serial-last"),
+                      help="time two native builds on one audited snapshot without running the gate")
     args = parser.parse_args()
     if sys.version_info < (3, 12):
         raise SystemExit("Python 3.12+ required")
@@ -277,7 +425,10 @@ def main():
                     env[key] = os.environ[key]
             integration(work, env)
         else:
-            run_gate(work, env)
+            run_gate(work, env, job_limit(), args.time_native)
+    if args.time_native:
+        print("Native timing only. No test results.")
+        return
     print("MPX player integration passed" if args.integration else "MPX local checks passed")
 
 
