@@ -1,0 +1,250 @@
+"""Rebuild the MPX wizard's pictures from the files people edit.
+
+python3 tools/icon.py           write everything again
+python3 tools/icon.py --check   write nothing, fail if anything is out of date
+
+People edit these files in docs/icon.
+  colors.tokens.json   every color once, and which part takes it
+  wizard.txt           the small drawings, one letter for each pixel
+  wizard-day.png       the detailed drawing at its true size, by day
+  wizard-night.png     the same by night
+"""
+import argparse
+import json
+import re
+import struct
+import sys
+import zlib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+COLORS = "docs/icon/colors.tokens.json"
+LETTERS = "docs/icon/wizard.txt"
+VENDOR = "io.github.snaraj.mpx"
+PAINTED = ("docs/icon/wizard-day.png", "docs/icon/wizard-night.png",
+           "docs/icon/wizard-day.gif", "docs/icon/wizard-night.gif")
+SKY = ("sky-top", "sky-upper", "sky", "sky-lower", "sky-bottom")
+
+
+def brightness(color):
+    """Relative luminance as WCAG 2.2 defines it, from 0 to 1."""
+    r, g, b = linear(bytes.fromhex(color))
+    return .2126 * r + .7152 * g + .0722 * b
+
+
+def terminal_color(number):
+    """One of the 240 colors that every 256-color terminal shows the same way."""
+    if number > 231:
+        return bytes([8 + 10 * (number - 232)] * 3)
+    steps, number = (0, 95, 135, 175, 215, 255), number - 16
+    return bytes((steps[number // 36], steps[number // 6 % 6], steps[number % 6]))
+
+
+def difference(one, other):
+    """How different two colors look in Oklab. Hue counts more than light, so
+    that the closest color to a dark green is a green."""
+    def oklab(color):
+        r, g, b = linear(color)
+        l, m, s = ((.4122 * r + .5363 * g + .0515 * b) ** (1 / 3), (.2119 * r + .6807 * g + .1074 * b) ** (1 / 3),
+                   (.0883 * r + .2817 * g + .63 * b) ** (1 / 3))
+        return .2105 * l + .7936 * m - .0041 * s, 1.978 * l - 2.4286 * m + .4506 * s, .0259 * l + .7828 * m - .8087 * s
+    light, a, b = (p - q for p, q in zip(oklab(one), oklab(other)))
+    return (light * light / 4 + a * a + b * b) ** .5
+
+
+def linear(color):
+    """Red, green and blue as amounts of light, from 0 to 1."""
+    return [v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4 for v in (value / 255 for value in color)]
+
+
+def read_colors(text):
+    """Return the tidy file, every color by name, the parts of each look, and
+    the numbers of the colors for terminals that have only 256."""
+    try:
+        tree = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{COLORS}: {error}") from None
+    palette = {f"{group}.{name}": color["$value"]["hex"].lower().removeprefix("#")
+               for group, colors in tree["palette"].items() if group[0] != "$"
+               for name, color in colors.items() if name[0] != "$"}
+    names, last = {}, {}
+    for name, color in palette.items():
+        group, shade = name.split(".")
+        if not re.fullmatch("[0-9a-f]{6}", color):
+            raise ValueError(f"{name} needs a hex code such as #345cf0")
+        if color in names:
+            raise ValueError(f"{name} and {names[color]} are both #{color}. Keep one of them")
+        if shade.isdigit() and brightness(color) < last.get(group, 0):
+            raise ValueError(f"{name} is darker than the color before it. Keep each group from dark to light")
+        names[color] = name
+        last[group] = brightness(color)
+    looks = {look: {part: token["$value"].removeprefix("{palette.").removesuffix("}")
+                    for part, token in tree[look].items() if part[0] != "$"}
+             for look in ("day", "night", "anywhere")}
+    for look, parts in looks.items():
+        for part, name in parts.items():
+            if name not in palette:
+                raise ValueError(f"{look} {part} uses {name}, which has no color")
+
+    def fractions(match):
+        # The standard also wants numbers from 0 to 1. People edit the hex code.
+        parts = (f"{value / 255:.4f}".rstrip("0").rstrip(".") for value in bytes.fromhex(match[1]))
+        return f'"components": [{", ".join(parts)}], "hex": "#{match[1].lower()}"'
+
+    def closest(match):
+        # These were picked by eye. Replace one only when it stopped fitting.
+        color, number = bytes.fromhex(palette[match[2]]), int(match[3])
+        if number < 16 or difference(color, terminal_color(number)) > .15:
+            number = min(range(16, 256), key=lambda n: difference(color, terminal_color(n)))
+        return match[1] + str(number)
+
+    text, count = re.subn(r'"components": \[[^]]*\], "hex": "#?([0-9a-fA-F]{6})"', fractions, text)
+    if count != len(palette):
+        raise ValueError("Keep each color on one line, written like the others")
+    text = re.sub(r'(\{palette\.([\w.-]+)\}", [^}]*"terminal": )(\d+)', closest, text)
+    numbers = {part: token["$extensions"][VENDOR]["terminal"]
+               for part, token in json.loads(text)["anywhere"].items() if part[0] != "$"}
+    return text, palette, looks, numbers
+
+
+def read_letters(text):
+    """Return the part each letter stands for and the drawings by size."""
+    text = re.sub(r"^#.*\n", "", text, flags=re.M)
+    legend, *blocks = re.split(r"^(\d+)$", text, flags=re.M)
+    words = legend.split()
+    parts = dict(zip(words[::2], words[1::2]))
+    drawings = {int(size): rows.split() for size, rows in zip(blocks[::2], blocks[1::2])}
+    for size, rows in drawings.items():
+        if [len(row) for row in rows] != [size] * size:
+            raise ValueError(f"The drawing of {size} needs {size} rows of {size} letters")
+        for letter in sorted(set("".join(rows)) - set(parts) - {"."}):
+            raise ValueError(f"The drawing of {size} uses {letter}, which stands for nothing")
+    return parts, drawings
+
+
+def color_names(note, palette):
+    """Name the colors in a picture. Its own note counts first, so that a color
+    can be found and repainted after it changed in the color file."""
+    names = {color: name for name, color in palette.items()}
+    names.update((color, name) for name, color in re.findall(r"([\w.-]+)=([0-9a-f]{6})", note))
+    return names
+
+
+def named(color, names, palette, where):
+    name = names.get(color)
+    if name not in palette:
+        raise ValueError(f"{where} is {name or '#' + color}, which is not in {COLORS}")
+    return name
+
+
+def read_png(data):
+    """Return the rows of colors and the note of an 8-bit PNG from any editor."""
+    chunks, at = {}, 8
+    while at < len(data):
+        size, kind = struct.unpack_from(">I4s", data, at)
+        chunks[kind] = chunks.get(kind, b"") + data[at + 8:at + 8 + size]
+        at += size + 12
+    width, _, depth, kind, _, _, interlaced = struct.unpack(">IIBBBBB", chunks[b"IHDR"])
+    step = {2: 3, 3: 1, 6: 4}.get(kind)
+    if not step or depth != 8 or interlaced:
+        raise ValueError("Save the picture as a plain 8-bit color PNG")
+    raw, line, rows = zlib.decompress(chunks[b"IDAT"]), bytes(width * step), []
+    table = [chunks.get(b"PLTE", b"")[i:i + 3].hex() for i in range(0, 768, 3)]
+    for start in range(0, len(raw), width * step + 1):
+        above, line = line, bytearray(raw[start + 1:start + 1 + width * step])
+        for i, value in enumerate(line):
+            up, left, corner = above[i], *((line[i - step], above[i - step]) if i >= step else (0, 0))
+            near = min((left, up, corner), key=lambda v: abs(left + up - corner - v))
+            line[i] = value + (0, left, up, (left + up) // 2, near)[raw[start]] & 255
+        rows.append([table[i] for i in line] if step == 1
+                    else [line[i:i + 3].hex() for i in range(0, len(line), step)])
+    return rows, chunks.get(b"tEXt", b"").decode("latin-1")
+
+
+def paint_png(data, palette):
+    """Return the detailed drawing in today's colors and the names it uses."""
+    rows, note = read_png(data)
+    if (len(rows[0]), len(rows)) != (128, 128):
+        raise ValueError("Save it at its true size, 128 by 128 pixels")
+    names = color_names(note, palette)
+    rows = [[named(color, names, palette, f"The pixel at {x}, {y}") for x, color in enumerate(row)]
+            for y, row in enumerate(rows)]
+    used = [name for name in palette if any(name in row for row in rows)]
+    fresh = " ".join(f"{name}={palette[name]}" for name in used)
+    if note == f"Colors\0{fresh}":
+        return data, used
+
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+    size = struct.pack(">IIBBBBB", len(rows[0]), len(rows), 8, 3, 0, 0, 0)
+    colors = bytes.fromhex("".join(palette[name] for name in used))
+    pixels = b"".join(b"\0" + bytes(map(used.index, row)) for row in rows)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", size) + chunk(b"tEXt", b"Colors\0" + fresh.encode())
+            + chunk(b"PLTE", colors) + chunk(b"IDAT", zlib.compress(pixels, 9)) + chunk(b"IEND", b"")), used
+
+
+def paint_gif(data, palette):
+    """Do the same for a moving picture. Only its color list changes, never a frame."""
+    if data[:6] != b"GIF89a" or data[10] < 128:
+        raise ValueError("Save it as a GIF with one list of colors")
+    end = 13 + 3 * (2 << (data[10] & 7))
+    frames, note = data[end:], b""
+    if frames[:2] == b"!\xfe":
+        at = 2
+        while frames[at]:
+            note += frames[at + 1:at + 1 + frames[at]]
+            at += frames[at] + 1
+        frames = frames[at + 1:]
+    clear = frames[frames.index(b"!\xf9\x04") + 6]
+    names = color_names(note.decode("latin-1"), palette)
+    table = [data[i:i + 3].hex() for i in range(13, end, 3)]
+    used = [named(color, names, palette, f"Color {number}")
+            for number, color in enumerate(table) if number != clear]
+    colors = [palette[name] for name in used]
+    colors.insert(clear, table[clear])
+    fresh = " ".join(f"{name}={palette[name]}" for name in dict.fromkeys(used)).encode()
+    blocks = b"".join(bytes([len(fresh[i:i + 255])]) + fresh[i:i + 255] for i in range(0, len(fresh), 255))
+    return data[:13] + bytes.fromhex("".join(colors)) + b"!\xfe" + blocks + b"\0" + frames, used
+
+
+def build(root=ROOT):
+    """Return every file this script looks after, the way it should be."""
+    text, palette, looks, _ = read_colors((root / COLORS).read_text(encoding="utf-8"))
+    parts, drawings = read_letters((root / LETTERS).read_text(encoding="utf-8"))
+    for look, own in looks.items():
+        if set(own) != set(parts.values()) | (set() if look == "anywhere" else set(SKY)):
+            raise ValueError(f"The parts of {look} in {COLORS} differ from the ones in {LETTERS}")
+    files, used = {COLORS: text.encode()}, {name for look in looks.values() for name in look.values()}
+    for name in PAINTED:
+        try:
+            paint = paint_png if name.endswith(".png") else paint_gif
+            files[name], colors = paint((root / name).read_bytes(), palette)
+        except (ValueError, LookupError, struct.error, zlib.error) as error:
+            raise ValueError(f"{name}: {error}") from error
+        used.update(colors)
+    if set(palette) - used:
+        raise ValueError(f"Nothing uses {', '.join(sorted(set(palette) - used))}. Remove it from {COLORS}")
+    return files
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--check", action="store_true", help="write nothing, fail if anything is out of date")
+    check = parser.parse_args().check
+    try:
+        files = build()
+    except ValueError as error:
+        sys.exit(str(error))
+    stale = [name for name, data in files.items() if not (ROOT / name).is_file() or (ROOT / name).read_bytes() != data]
+    if check and stale:
+        sys.exit(f"Out of date: {', '.join(stale)}. Run python3 tools/icon.py")
+    for name in stale:
+        (ROOT / name).write_bytes(files[name])
+        print("Wrote", name)
+    if not stale:
+        print(f"All {len(files)} icon files match")
+
+
+if __name__ == "__main__":
+    main()
