@@ -128,11 +128,17 @@ impl<'a> Selected<'a> {
         let mut request = None;
         let phase = &self.phase;
         let generation = &self.generation;
+        let slot = self.grant.slot;
         let dispatch = |engine: &Engine, req: &Value| match string(req, "op")? {
             "detail" => Ok(success(
                 engine.selected_detail(generation, string(req, "track")?)?,
             )),
             transport::READ => Frame::audio(req, engine.selected_audio(generation, req)?),
+            // A published selection has a new, private, read-only slot.
+            // Do not load a persistent room or create its lock file.
+            "state" if engine.published()? => {
+                Ok(empty_reply(slot, &format!("{}.0", storage::nonce()?)))
+            }
             "state" => transport::dispatch(engine, req),
             _ => Err(DENIED),
         };

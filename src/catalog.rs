@@ -515,6 +515,9 @@ fn search_window(
 }
 
 struct Index {
+    // This snapshot is the entire host-approved view. Sidecars and
+    // subsequent publications belong to a different authorization.
+    published: bool,
     ranges: Vec<Span>,
     edits: Arc<Mutex<Cache>>,
     facets: std::sync::OnceLock<Result<crate::organize::Organizer>>,
@@ -666,10 +669,21 @@ impl Index {
 impl Snapshot {
     fn read(
         dir: &Path,
+        expected: Option<&str>,
         mut visit: impl FnMut(u64, usize, Arc<str>, &V, &V) -> Result<()>,
     ) -> Result<Self> {
         let file = private_file(&dir.join("library.mpx"))?;
         let m = file.metadata().map_err(|_| IO)?;
+        if let Some(pin) = expected {
+            // Use positional reads on this descriptor. Never reopen the
+            // path between authenticating the bytes and parsing them.
+            if !hex(pin, 64)
+                || digest(&mut Cursor(&file, 0)).map_err(|_| IO)? != pin
+                || stamp(&file)? != signature(&m)
+            {
+                return Err(CHANGED);
+            }
+        }
         let mut f = BufReader::with_capacity(128 * 1024, &file);
         let mut magic = [0; 8];
         f.read_exact(&mut magic).map_err(|_| IO)?;
@@ -752,10 +766,15 @@ impl Snapshot {
 }
 
 impl Index {
-    fn read(dir: &Path) -> Result<Self> {
+    fn read(dir: &Path, expected: Option<&str>) -> Result<Self> {
         let mut rows = Vec::new();
         let mut vocab = Vocabulary::default();
-        let mut snapshot = Snapshot::read(dir, |offset, seq, id, item, data| {
+        let mut snapshot = Snapshot::read(dir, expected, |offset, seq, id, item, data| {
+            // Never consult a writable digest cache or prepare a missing
+            // hash in a publisher-owned view.
+            if expected.is_some() && !hex(string(data, "sha256")?, 64) {
+                return Err(BAD);
+            }
             string(item, "folder")?;
             let artist = string(data, "artist")?;
             let album_artist = string(data, "album_artist")?;
@@ -790,6 +809,7 @@ impl Index {
         drop(vocab.labels);
         drop(vocab.terms);
         Ok(Self {
+            published: expected.is_some(),
             ranges: spans(&rows, &vocab.words),
             edits: Arc::default(),
             facets: std::sync::OnceLock::new(),
@@ -911,6 +931,9 @@ impl Index {
         parse(&frame_at(&self.file, row.offset)?.bytes)
     }
     fn overlay(&self, dir: &Path) -> Result<Arc<Overlay>> {
+        if self.published {
+            return Ok(Arc::default());
+        }
         Overlay::load(&self.edits, dir, |id| {
             u32::try_from(*self.ids.get(id)?).ok()
         })
@@ -1554,7 +1577,7 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
     let mut folders = Vocabulary::default();
     let mut sidecars = HashMap::new();
     let mut high = 0;
-    let old = match Snapshot::read(dir, |offset, seq, id, item, data| {
+    let old = match Snapshot::read(dir, None, |offset, seq, id, item, data| {
         // Require the same projection fields as the reader, even on a no-op.
         string(item, "words")?;
         for field in SEARCH[..6].iter().copied().chain(["release"]) {
@@ -1709,7 +1732,13 @@ pub struct Engine {
 }
 impl Engine {
     pub fn open(dir: &Path) -> Result<Self> {
-        let index = Index::read(dir)?;
+        Self::load(dir, None)
+    }
+    pub(crate) fn open_published(dir: &Path, pin: &str) -> Result<Self> {
+        Self::load(dir, Some(pin))
+    }
+    fn load(dir: &Path, expected: Option<&str>) -> Result<Self> {
+        let index = Index::read(dir, expected)?;
         Ok(Self {
             dir: dir.into(),
             current: Mutex::new(Arc::new(index)),
@@ -1734,6 +1763,9 @@ impl Engine {
         if stamp()? == active.stamp {
             return Ok(active);
         }
+        if active.published {
+            return Err(CHANGED);
+        }
         // A new request has already seen a different publication. The old
         // snapshot can still name removed recordings, even with a valid hash.
         // Let playback refresh instead of queuing behind a full index rebuild.
@@ -1748,7 +1780,7 @@ impl Engine {
         if stamp()? == old.stamp {
             return Ok(old);
         }
-        let next = Arc::new(Index::read(&self.dir)?);
+        let next = Arc::new(Index::read(&self.dir, None)?);
         if old.root != next.root || old.identity != next.identity || stamp()? != next.stamp {
             return Err(CHANGED);
         }
@@ -1834,6 +1866,10 @@ impl Engine {
         Ok(h)
     }
     // Selection grants bind the published catalog, not a path or a row number.
+    pub(crate) fn published(&self) -> Result<bool> {
+        Ok(self.active(true)?.published)
+    }
+
     pub(crate) fn catalog_generation(&self) -> Result<String> {
         Ok(self.active(true)?.generation.clone())
     }

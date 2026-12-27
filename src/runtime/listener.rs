@@ -18,24 +18,35 @@ const DENIED: &str = "forbidden";
 const BAD: &str = "invalid";
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
-    let (control, selected) = match args {
-        [_, _, _, _] => (false, false),
-        [_, _, _, _, flag] if flag == "--control" => (true, false),
-        [_, _, _, _, flag] if flag == "--selected" => (false, true),
+    enum Mode<'a> {
+        Observer,
+        Control,
+        Selected,
+        Published(&'a str),
+    }
+    let mode = match args {
+        [_, _, _, _] => Mode::Observer,
+        [_, _, _, _, flag] if flag == "--control" => Mode::Control,
+        [_, _, _, _, flag] if flag == "--selected" => Mode::Selected,
+        [_, _, _, _, flag, pin] if flag == "--published" => Mode::Published(pin),
         _ => return Err(BAD),
     };
     let dir = Path::new(&args[0]).canonicalize().map_err(|_| "missing")?;
-    let engine = super::open(&dir)?;
+    super::require_catalog(&dir)?;
+    let engine = match mode {
+        Mode::Published(pin) => Engine::open_published(&dir, pin)?,
+        _ => Engine::open(&dir)?,
+    };
     let mut channel = Listener::new(
         &engine,
         &args[1],
         args[2].parse().map_err(|_| BAD)?,
         args[3].parse().map_err(|_| BAD)?,
-        control,
+        matches!(mode, Mode::Control),
     )?;
     let input = io::stdin().lock();
     let output = io::stdout().lock();
-    if selected {
+    if matches!(mode, Mode::Selected | Mode::Published(_)) {
         selection::Selected::new(channel)?.stdio(input, output)
     } else {
         channel.stdio(input, output)
@@ -432,18 +443,20 @@ fn empty_state(line: &str, slot: u64) -> Result<bool> {
     if !rev.strip_suffix(".0").is_some_and(|id| hex(id, 32)) {
         return Err(DENIED);
     }
-    Ok(line
-        == success(object([
-            ("session", slot.into()),
-            ("session_rev", rev.into()),
-            ("rev", 0u64.into()),
-            ("occurrence", 0u64.into()),
-            ("owner", Value::Null),
-            ("playing", false.into()),
-            ("queue", Value::Array(vec![])),
-            ("track", Value::Null),
-        ]))
-        .line)
+    Ok(line == empty_reply(slot, rev).line)
+}
+
+fn empty_reply(slot: u64, rev: &str) -> Frame {
+    success(object([
+        ("session", slot.into()),
+        ("session_rev", rev.into()),
+        ("rev", 0u64.into()),
+        ("occurrence", 0u64.into()),
+        ("owner", Value::Null),
+        ("playing", false.into()),
+        ("queue", Value::Array(vec![])),
+        ("track", Value::Null),
+    ]))
 }
 
 // Only the offline test host can select the synthetic trial profiles.
