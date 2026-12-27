@@ -1,7 +1,6 @@
 """One JSON line per request. The authorized process/SSH pipe is the trust boundary."""
 from __future__ import annotations
 from base64 import b64encode
-from contextlib import nullcontext
 import json
 from pathlib import Path
 import re
@@ -282,23 +281,6 @@ def _artist(db, name):
 
 
 def handle(db, channel, req):
-    if req.get('collection') is not True or req['op'] not in ('search', 'detail', 'state'):
-        return _handle(db, channel, req)
-    # Read the label in the same SQLite snapshot as the page. A restored
-    # database can have the same file identity and an entirely new catalog.
-    # Leave existing caller-owned transactions intact.
-    opened = not db.in_transaction
-    with db if opened else nullcontext():
-        if opened:
-            db.execute('BEGIN')
-        answer = _handle(db, channel, req)
-        label = catalog.collection_label(db)
-        if label:
-            answer['collection'] = label
-        return answer
-
-
-def _handle(db, channel, req):
     op = req['op']
     if op == 'search':
         return catalog.lookup(db, req.get('query',''), req.get('after',0), req.get('limit',48),req.get('release'))

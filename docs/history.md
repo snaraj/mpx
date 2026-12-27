@@ -52,7 +52,10 @@ while MPX is open, recording stops and any displayed records disappear.
 Recent playback still waiting to be saved can be lost during a switch.
 Reopen the player to check the new collection and choose whether to
 record. If the library cannot identify itself, you can still play music
-but recording stays off.
+but recording stays off. The [legacy desktop launcher](portable.md)
+uses a SQLite index that cannot reliably identify the open collection
+during a restore. You can still play music and review earlier history
+there. Use the native player to record new listening history.
 
 Choose **Earlier history** to review records from versions that shared
 one history across libraries at this address. Close any older players

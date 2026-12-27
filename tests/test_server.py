@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import errno
 import hashlib
 import io
@@ -196,8 +196,8 @@ class ServerTests(TestCase):
     def call(self, op, **params):
         return service.handle(self.db, self.channel, dict(op=op, **params))
 
-    def test_collection_label_uses_same_sqlite_snapshot_as_rows(self):
-        label = self.call('search', collection=True)['collection']
+    def test_legacy_restore_never_attaches_consent_to_rows(self):
+        self.assertNotIn('collection', self.call('search', collection=True))
         incoming = catalog.connect(self.root.parent/'replacement.sqlite')
         target = catalog.connect(self.root.parent/'library.sqlite')
         self.addCleanup(incoming.close)
@@ -215,21 +215,20 @@ class ServerTests(TestCase):
         with mock.patch.object(catalog, 'lookup', restore_after_page):
             page = self.call('search', collection=True)
         self.assertEqual(page['items'], [self.a, self.b])
-        self.assertEqual(page['collection'], label)
+        self.assertNotIn('collection', page)
         fresh = self.call('search', collection=True)
         self.assertEqual(len(fresh['items']), 1)
-        self.assertNotEqual(fresh['collection'], label)
+        self.assertNotIn('collection', fresh)
         self.assertFalse(self.db.in_transaction)
 
-    def test_collection_label_preserves_prepared_detail_transaction(self):
-        key = self.call('search', collection=True)['collection']
+    def test_legacy_prepared_detail_preserves_caller_transaction(self):
         track = self.a['id']
         with self.db:
             self.db.execute("UPDATE copies SET sha256='' WHERE id=?", (track,))
         self.db.execute('BEGIN')
         self.db.execute("INSERT INTO settings VALUES ('uncommitted', 'pending')")
         result = self.call('detail', track=track, prepare=True, collection=True)
-        self.assertEqual(result['collection'], key)
+        self.assertNotIn('collection', result)
         self.assertEqual(result['sha256'], self.a['sha256'])
         self.assertTrue(self.db.in_transaction)
         self.db.rollback()
@@ -239,32 +238,51 @@ class ServerTests(TestCase):
         self.assertFalse(self.db.in_transaction)
         self.assertEqual(self.call('detail', track=track)['sha256'], self.a['sha256'])
 
-    def test_collection_label_tracks_one_index_across_refresh(self):
-        original = self.call('search',collection=True)
-        key = original['collection']
-        self.assertRegex(key, '^[a-f0-9]{64}$')
-        self.assertNotIn('collection',self.call('search'))
-        self.assertEqual(key,self.call('detail',track=self.a['id'],collection=True)['collection'])
-        write_wav(self.root/'another.wav')
-        catalog.scan(self.db,self.root)
-        self.assertEqual(key,self.call('search',collection=True)['collection'])
-        other=catalog.connect(self.root.parent/'other.sqlite')
-        self.addCleanup(other.close)
-        catalog.scan(other,self.root)
-        self.assertNotEqual(key,service.handle(other,self.channel,dict(op='search',collection=True))['collection'])
-        self.db.backup(other)
-        restored=service.handle(other,self.channel,dict(op='search',collection=True))
-        self.assertEqual(self.call('search')['items'],restored['items'])
-        self.assertNotEqual(key,restored['collection'])
-        self.assertNotIn('collection',self.call('state',collection=1))
-        self.assertEqual(key,self.call('state',collection=True)['collection'])
-        for value in ('','invalid','0'*32,None):
-            with self.db:
-                if value is None:
-                    self.db.execute("DELETE FROM settings WHERE key='collection'")
-                else:
-                    self.db.execute("UPDATE settings SET value=? WHERE key='collection'",(value,))
-            self.assertNotIn('collection',self.call('search',collection=True))
+    def test_legacy_backup_cannot_establish_collection_identity(self):
+        # Even an apparently usable nonce can belong to several different
+        # indices after a backup. The reference service cannot attest them.
+        self.assertIsNone(self.db.execute("SELECT 1 FROM settings WHERE key='collection'").fetchone())
+        with self.db:
+            self.db.execute("INSERT INTO settings VALUES ('collection', ?)", ('a'*32,))
+        with closing(catalog.connect(self.root.parent/'older.sqlite')) as older:
+            self.db.backup(older)
+            write_wav(self.root/'another.wav')
+            catalog.scan(self.db, self.root)
+            for db, count in ((self.db, 3), (older, 2)):
+                page = service.handle(db, self.channel, dict(op='search', collection=True))
+                self.assertEqual(len(page['items']), count)
+                self.assertNotIn('collection', page)
+                for request in (dict(op='state'), dict(op='detail', track=self.a['id'])):
+                    reply = service.handle(db, self.channel, dict(request, collection=True))
+                    self.assertNotIn('collection', reply)
+                    self.assertEqual(reply, service.handle(db, self.channel, request))
+
+    def test_legacy_open_during_restore_returns_no_collection(self):
+        dbdir = self.root.parent
+        name, replacement = dbdir / 'current.sqlite', dbdir / 'restored.sqlite'
+        for path in (name, replacement):
+            with closing(catalog.connect(path)) as db:
+                self.db.backup(db)
+                with db:
+                    db.execute("INSERT OR REPLACE INTO settings VALUES ('collection', ?)", ('a'*32,))
+                    if path == replacement:
+                        db.execute('UPDATE copies SET present=0 WHERE id=?', (self.b['id'],))
+        connect = catalog.sqlite3.connect
+
+        def restore(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            name.rename(dbdir / 'prior.sqlite')
+            replacement.rename(name)
+            return db
+
+        with mock.patch.object(catalog.sqlite3, 'connect', restore):
+            with closing(catalog.connect(name)) as original:
+                prior = service.handle(original, self.channel, dict(op='search', collection=True))
+        with closing(catalog.connect(name)) as current:
+            fresh = service.handle(current, self.channel, dict(op='search', collection=True))
+        self.assertEqual((len(prior['items']), len(fresh['items'])), (2, 1))
+        self.assertNotIn('collection', prior)
+        self.assertNotIn('collection', fresh)
 
     def test_search_cursor_and_explicit_detail_preparation(self):
         track = self.a['id']
