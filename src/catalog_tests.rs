@@ -908,42 +908,44 @@ fn incomplete_duplicate_or_foreign_mappings_cannot_publish_partial_state() {
 #[test]
 fn room_rechecks_the_catalog_selected_before_the_lock() {
     for private in [false, true] {
-        for change in ["remove", "replace", "unrelated", "unchanged"] {
-            let f = Fixture::new();
-            f.put("keep.flac", &flac(&["TITLE=Retained"], false));
-            f.put("item.flac", &flac(&["TITLE=Requested"], false));
-            let db = f.index(false, 2);
-            let find = |title| text(&items(&search(&db, title))[0], "id").to_owned();
-            let kept = find("retained");
-            let requested = find("requested");
-            let slot = if private { r#","session":1"# } else { "" };
-            let state = json::parse(&format!(r#"{{"op":"state"{slot}}}"#)).unwrap();
-            let control = |action: &str, track: &str, current: &V| {
-                let rev = if private { "session_rev" } else { "rev" };
-                let mut req = object([
-                    ("op", "control".into()),
-                    ("action", action.into()),
-                    ("client", "test".into()),
-                    ("track", track.into()),
-                    (rev, current.get(rev).unwrap().clone()),
-                ]);
-                if let V::Object(fields) = &mut req {
-                    if action == "pause" {
-                        fields.insert(
-                            "occurrence".into(),
-                            current.get("occurrence").unwrap().clone(),
-                        );
-                        fields.insert("position_ms".into(), 4200usize.into());
-                    }
-                    if private {
-                        fields.insert("session".into(), 1usize.into());
-                    }
+        let f = Fixture::new();
+        f.put("keep.flac", &flac(&["TITLE=Retained"], false));
+        f.put("item.flac", &flac(&["TITLE=Requested"], false));
+        let db = f.index(false, 2);
+        let find = |title| text(&items(&search(&db, title))[0], "id").to_owned();
+        let kept = find("retained");
+        let requested = find("requested");
+        let slot = if private { r#","session":1"# } else { "" };
+        let state = json::parse(&format!(r#"{{"op":"state"{slot}}}"#)).unwrap();
+        let control = |action: &str, track: &str, current: &V| {
+            let rev = if private { "session_rev" } else { "rev" };
+            let mut req = object([
+                ("op", "control".into()),
+                ("action", action.into()),
+                ("client", "test".into()),
+                ("track", track.into()),
+                (rev, current.get(rev).unwrap().clone()),
+            ]);
+            if let V::Object(fields) = &mut req {
+                if action == "pause" {
+                    fields.insert(
+                        "occurrence".into(),
+                        current.get("occurrence").unwrap().clone(),
+                    );
+                    fields.insert("position_ms".into(), 4200usize.into());
                 }
-                req
-            };
-            let initial = db.request(&state).unwrap();
-            let playing = db.request(&control("select", &kept, &initial)).unwrap();
-            let paused = db.request(&control("pause", &kept, &playing)).unwrap();
+                if private {
+                    fields.insert("session".into(), 1usize.into());
+                }
+            }
+            req
+        };
+        let initial = db.request(&state).unwrap();
+        let playing = db.request(&control("select", &kept, &initial)).unwrap();
+        let mut paused = db.request(&control("pause", &kept, &playing)).unwrap();
+        // Keep one paused player and one revision chain through all four
+        // scans. Private sessions live for the lifetime of the process.
+        for change in ["unchanged", "replace", "unrelated", "remove"] {
             let queued = db.request(&control("enqueue", &kept, &paused)).unwrap();
             assert_eq!(queued.get("position_ms"), Some(&4200usize.into()));
             let room = || fs::read(f.state.join("room.json")).unwrap();
@@ -955,7 +957,7 @@ fn room_rechecks_the_catalog_selected_before_the_lock() {
                 match change {
                     "remove" => fs::remove_file(f.media.join("item.flac")).unwrap(),
                     "replace" => f.put("item.flac", &flac(&["TITLE=Revised"], false)),
-                    "unrelated" => f.put("keep.flac", &flac(&["TITLE=Revised"], false)),
+                    "unrelated" => f.put("keep.flac", &flac(&["TITLE=Other revision"], false)),
                     _ => (),
                 }
                 assert_eq!(f.scan(false), Ok(if change == "remove" { 1 } else { 2 }));
@@ -983,11 +985,17 @@ fn room_rechecks_the_catalog_selected_before_the_lock() {
             assert_eq!(reopened.get("position_ms"), Some(&4200usize.into()));
             assert_eq!(
                 reopened.get("queue"),
-                Some(&V::Array(vec![kept.into(), requested.into()]))
+                Some(&V::Array(vec![
+                    kept.as_str().into(),
+                    requested.as_str().into()
+                ]))
             );
             if private {
                 assert_eq!(room(), before);
             }
+            paused = db.request(&control("clear", &kept, &reopened)).unwrap();
+            assert_eq!(paused.get("position_ms"), Some(&4200usize.into()));
+            assert_eq!(paused.get("playing"), Some(&false.into()));
         }
     }
 }
