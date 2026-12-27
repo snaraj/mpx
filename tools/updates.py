@@ -97,7 +97,7 @@ def install_mac(folder, meta, dest, digest):
     with tempfile.TemporaryDirectory(dir=dest) as tmp:
         tmp = Path(tmp)
         app = tmp / "MPX.app"
-        # Read only the four exact paths verified by the release tool.
+        # Read only the exact paths verified by the release tool.
         with zipfile.ZipFile(folder / dist.mac_name(meta)) as archive:
             for path in dist.MAC_FILES:
                 out = app / path
