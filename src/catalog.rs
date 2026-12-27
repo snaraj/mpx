@@ -804,36 +804,99 @@ impl Index {
             vocabulary: vocab.words,
         })
     }
+    fn facet_frames(&self, from: usize) -> impl Iterator<Item = Result<Frame>> + '_ {
+        // Reuse one private read-ahead buffer for adjacent frames. Sequence
+        // order can differ from physical order after a move or a rescan.
+        let mut stream = BufReader::with_capacity(128 * 1024, Cursor(&self.file, 0));
+        let mut next = 0;
+        self.rows[from..].iter().map(move |row| {
+            if next == 0 {
+                stream.get_mut().1 = row.offset;
+            } else if row.offset != next {
+                return frame_at(&self.file, row.offset);
+            }
+            let frame = read_frame(&mut stream, None)?;
+            next = row.offset + (frame.marker.len() + frame.bytes.len()) as u64;
+            Ok(frame)
+        })
+    }
+
+    fn send_facet_batches(&self, tx: std::sync::mpsc::SyncSender<Vec<Result<V>>>) -> Result<()> {
+        // The rendezvous channel queues nothing. Bound each side by both
+        // serialized bytes and row count. Decoded JSON can occupy more.
+        const LIMIT: usize = 64 * 1024;
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        for frame in self.facet_frames(0) {
+            let size = frame.as_ref().map_or(0, |f| f.bytes.len());
+            if size > LIMIT {
+                // Leave this and all later frames for the serial path.
+                break;
+            }
+            if bytes + size > LIMIT || batch.len() == 64 {
+                tx.send(std::mem::take(&mut batch)).map_err(|_| IO)?;
+                bytes = 0;
+            }
+            bytes += size;
+            // Keep failures in order. A preceding row may fail its own
+            // metadata or dictionary checks before this error is reached.
+            let item = frame.and_then(|f| parse(&f.bytes));
+            let failed = item.is_err();
+            batch.push(item);
+            if failed {
+                break;
+            }
+        }
+        tx.send(batch).map_err(|_| IO)
+    }
+
+    fn build_facets(&self, overlap: bool) -> Result<crate::organize::Organizer> {
+        let mut facets = crate::organize::Organizer::for_snapshot(&self.generation, &self.stamp);
+        let mut add = |row: &Row, value: V| {
+            facets.add(
+                &row.id,
+                value.get("data").ok_or(IO)?,
+                value.get("tags").ok_or(IO)?,
+            )
+        };
+        let mut consumed = 0;
+        if overlap {
+            std::thread::scope(|scope| -> Result<()> {
+                let (tx, rx) = std::sync::mpsc::sync_channel(0);
+                let worker = std::thread::Builder::new()
+                    .spawn_scoped(scope, move || self.send_facet_batches(tx));
+                // If spawning fails, the serial path takes the whole index.
+                if let Ok(worker) = worker {
+                    // Dropping the receiver on error unblocks a pending send.
+                    for value in rx.into_iter().flatten() {
+                        add(&self.rows[consumed], value?)?;
+                        consumed += 1;
+                    }
+                    worker.join().map_err(|_| IO)??;
+                }
+                Ok(())
+            })?;
+        }
+        if consumed < self.rows.len() {
+            for (row, frame) in self.rows[consumed..]
+                .iter()
+                .zip(self.facet_frames(consumed))
+            {
+                add(row, parse(&frame?.bytes)?)?;
+            }
+        }
+        facets.share_cache(&self.edits);
+        Ok(facets)
+    }
+
     fn organizer(&self) -> Result<&crate::organize::Organizer> {
         self.facets
             .get_or_init(|| {
-                let mut facets =
-                    crate::organize::Organizer::for_snapshot(&self.generation, &self.stamp);
-                // Reuse a single bounded read-ahead buffer for adjacent frames.
-                // Out-of-order seq values are legal. Never use the physical
-                // order instead of catalog order or share a seek cursor.
-                let mut stream = BufReader::with_capacity(128 * 1024, Cursor(&self.file, 0));
-                let mut next = 0;
-                for row in &self.rows {
-                    let frame = if row.offset == next || next == 0 {
-                        if next == 0 {
-                            stream.get_mut().1 = row.offset;
-                        }
-                        let frame = read_frame(&mut stream, None)?;
-                        next = row.offset + (frame.marker.len() + frame.bytes.len()) as u64;
-                        frame
-                    } else {
-                        frame_at(&self.file, row.offset)?
-                    };
-                    let value = parse(&frame.bytes)?;
-                    facets.add(
-                        &row.id,
-                        value.get("data").ok_or(IO)?,
-                        value.get("tags").ok_or(IO)?,
-                    )?;
-                }
-                facets.share_cache(&self.edits);
-                Ok(facets)
+                // Keep small libraries and constrained or unknown CPU budgets
+                // serial. Leave capacity for the player on larger machines.
+                let overlap = self.rows.len() >= 4096
+                    && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 3);
+                self.build_facets(overlap)
             })
             .as_ref()
             .map_err(|e| *e)
@@ -2023,6 +2086,18 @@ impl Engine {
 
 #[cfg(test)]
 impl Engine {
+    // Exercise both builders on the already opened file, including failures
+    // between opening the index and its first lazy metadata read.
+    pub(crate) fn prime_facets(&self, overlap: bool) -> Result<()> {
+        let index = self.current.lock().map_err(|_| IO)?;
+        index
+            .facets
+            .get_or_init(|| index.build_facets(overlap))
+            .as_ref()
+            .map(|_| ())
+            .map_err(|e| *e)
+    }
+
     // Model a second reader validating a replacement. Release the loader
     // even if a regression blocks a request instead of returning promptly.
     pub(crate) fn during_reload(&self, run: impl FnOnce()) {
