@@ -17,7 +17,7 @@
 //! Verify one test passed. Target peak RSS below 268435456 bytes (262144 KiB).
 //! The file cache may be warm. Setup and replacement timings are separate
 //! from opening, serving pages, building facets and reloading the new index.
-//! For a size sweep, run the two ignored catalog and organizer tests in
+//! For a size sweep, run the ignored catalog, organizer and playback tests in
 //! separate processes with MPX_BENCH_ROWS set. Keep incremental scans fixed.
 //! Aggregate the raw samples per process and phase outside the measured run.
 
@@ -659,6 +659,52 @@ fn incremental_scan_100k() -> Result<()> {
     Ok(())
 }
 
+fn extend_playback_catalog(path: &Path, rows: usize) -> Result<()> {
+    if rows < 2 {
+        return Err("range");
+    }
+    let mut single = fs::read(path).map_err(|_| IO)?;
+    assert_eq!(&single[..8], b"MPXIDX02");
+    let count = 8 + 68 + u32::from_le_bytes(single[8..12].try_into().unwrap()) as usize;
+    assert_eq!(&single[count..count + 8], &1u64.to_le_bytes());
+    single[count..count + 8].copy_from_slice(&(rows as u64).to_le_bytes());
+    assert_eq!(&single[single.len() - 8..], &[0; 8]);
+    single.truncate(single.len() - 8);
+    storage::publish(path, |file| {
+        let mut out = BufWriter::new(file);
+        out.write_all(&single).map_err(|_| IO)?;
+        for i in 1..rows {
+            frame(&mut out, &record(i, false))?;
+        }
+        out.write_all(&0u64.to_le_bytes()).map_err(|_| IO)?;
+        out.flush().map_err(|_| IO)
+    })
+}
+
+#[test]
+fn playback_catalog_keeps_the_first_record_and_the_partial_last_page() -> Result<()> {
+    let tmp = Temp::new()?;
+    let path = tmp.0.join("library.mpx");
+    let header = r#"{"identity":"synthetic","root":"."}"#;
+    let tail = publish(&path, header, 1, None)?;
+    publish(&path, header, 1, Some(tail))?;
+    let before = fs::read(&path).map_err(|_| IO)?;
+    for rows in [0, 1] {
+        assert_eq!(extend_playback_catalog(&path, rows), Err("range"));
+        assert_eq!(fs::read(&path).map_err(|_| IO)?, before);
+    }
+    let rows = PAGE + 57;
+    extend_playback_catalog(&path, rows)?;
+    let db = Engine::open(&tmp.0)?;
+    assert_eq!(db.count(), rows);
+    check_page(&search(&db, "", 0)?, 0, PAGE, true)?;
+    check_page(&search(&db, "", PAGE)?, PAGE, 57, false)?;
+    check_page(&search(&db, "revision", 0)?, 0, 1, false)?;
+    let result = db.request(&facet("genre", Vec::new(), 0))?;
+    assert_eq!(number(&result, "total")?, rows as u64);
+    check_ids(&result, |i| i, true)
+}
+
 // Measure delivery of the first decoded PCM while the *same* engine builds
 // its cold facet index. Reuse the local integration fixture without opening
 // a sound device. Keep this run separate from the metadata-only scale lane.
@@ -667,6 +713,7 @@ fn incremental_scan_100k() -> Result<()> {
 fn cold_facet_with_audio() -> Result<()> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
+    let rows = Benchmark::new().rows;
     let root = storage::Root::bind(&std::env::current_dir().map_err(|_| IO)?, None)?;
     let rel = Path::new(".local/demo/WFT-001 - Iona Lume - Soft Meridian (Day Edition)/01 - Light Between Islands.flac");
     let meta = root.access(rel)?.metadata().map_err(|_| IO)?;
@@ -695,23 +742,10 @@ fn cold_facet_with_audio() -> Result<()> {
     // and version. Retain its header and first frame verbatim, then extend
     // the disposable snapshot with unique synthetic rows in sequence order.
     let path = dir.join("library.mpx");
-    let mut single = fs::read(&path).map_err(|_| IO)?;
-    assert_eq!(&single[..8], b"MPXIDX02");
-    let count = 8 + 68 + u32::from_le_bytes(single[8..12].try_into().unwrap()) as usize;
-    assert_eq!(&single[count..count + 8], &1u64.to_le_bytes());
-    single[count..count + 8].copy_from_slice(&(ROWS as u64).to_le_bytes());
-    assert_eq!(&single[single.len() - 8..], &[0; 8]);
-    single.truncate(single.len() - 8);
-    storage::publish(&path, |file| {
-        let mut out = BufWriter::new(file);
-        out.write_all(&single).map_err(|_| IO)?;
-        for i in 1..ROWS {
-            frame(&mut out, &record(i, false))?;
-        }
-        out.write_all(&0u64.to_le_bytes()).map_err(|_| IO)?;
-        out.flush().map_err(|_| IO)
-    })?;
+    extend_playback_catalog(&path, rows)?;
     let db = timed("playback_open", || Engine::open(&dir))?;
+    let loaded = db.count();
+    assert_eq!(loaded, rows);
     let page = search(&db, "", 0)?;
     let track = array(&page, "items")?.first().ok_or(IO)?;
     let id = track.get("id").ok_or(IO)?;
@@ -795,7 +829,7 @@ fn cold_facet_with_audio() -> Result<()> {
             let begin = Instant::now();
             let result = engine.request(&request)?;
             let end = Instant::now();
-            assert_eq!(number(&result, "total")?, ROWS as u64);
+            assert_eq!(number(&result, "total")?, rows as u64);
             Ok((begin, end))
         });
         ready.recv().map_err(|_| IO)?;
@@ -812,6 +846,11 @@ fn cold_facet_with_audio() -> Result<()> {
     let mut reference = Capture::new();
     assert_eq!(crate::flac::decode(&bytes[..], &mut reference)?, frames);
     assert_eq!(output.digest.finish(), reference.digest.finish());
+    println!(
+        "scale playback_rows={loaded} overlap_lead_ms={:.3} overlap_remaining_ms={:.3}",
+        (first - begin).as_secs_f64() * 1000.,
+        (end - first).as_secs_f64() * 1000.
+    );
     println!(
         "first PCM {:.3} ms, cold filter {:.3} ms, verified frames {frames}",
         (first - start).as_secs_f64() * 1000.,
