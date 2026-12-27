@@ -274,7 +274,10 @@ function adopt(track){
   // adopt() asks for the following prediction synchronously.
   if(previous){
     const next=copyStep(1,true);
-    if(!next||next.rows[next.index].id!==track.id)return false;
+    // A title edit can commit after this successor was scheduled.
+    const row=next?.rows[next.index];
+    if(!row||row.id!==track.id||row.copyToken!==track.copyToken)return false;
+    track=row;
     playingCopy=next;
   }
   current=track;
@@ -324,9 +327,11 @@ async function settleJoin(job){
     temporary.warm(null);
   }
 }
-function notify(msg) {
-  clearTimeout(timer); $('notice').hidden=false; $('notice').textContent=msg;
-  timer=setTimeout(()=>$('notice').hidden=true,4000);
+function notify(msg,byTracks=false) {
+  const notice=$('notice'),anchor=byTracks?$('tracks'):audio;
+  if(notice.nextElementSibling!==anchor)anchor.before(notice);
+  clearTimeout(timer);notice.hidden=false;notice.textContent=msg;
+  timer=setTimeout(()=>notice.hidden=true,4000);
 }
 function connected(value) {
   if(!value)cancelQueueTap('Connection lost. Try adding the song again after reconnecting.');
@@ -715,7 +720,7 @@ function paint(reset){
   painted=end-offset;
   showLabels();
 }
-function render(keep=false,added=null){
+function render(keep=false,added=null,copy=null){
   const query=$('query').value.trim(),scope=$('scope').value;
   const words=fold(query).split(/\s+/).filter(Boolean);
   const type=$('codec').value,sort=$('sort').value;
@@ -770,6 +775,7 @@ function render(keep=false,added=null){
   const restore=added?null:rowFocus($('collection'));
   paint(!added);
   restore?.();
+  if(copy)return select(copy.rows[copy.index],copy);
   // A refresh leaves the old sleeves usable until the first reply. Never
   // silently retarget a focused album action between selection and Enter.
   // close() releases focus before the queued close event. A new search in
@@ -1771,9 +1777,27 @@ function edit(t) {
   const msg=el('p','');
   const submit=button('Save title',async()=>{
     try{
-      await rename(t,name.value);$('panel').close();
-      if(isLocal&&current?.id===t.id){current={...current,title:name.value.trim()};now(current);}
-      await browse();select(items.find(item=>item.id===t.id)||items[0]);notify('Updated on this device');
+      const updated=await rename(t,name.value);
+      if(submit.isConnected)$('panel').close();
+      // A saved playlist can use the same copy several times. Change only
+      // that copy's metadata, keeping the snapshot token and each position.
+      const matches=row=>row?.id===updated.id&&row.copyToken===updated.copyToken&&
+        (row.editRevision??0)<updated.editRevision;
+      const replace=row=>matches(row)?updated:row;
+      const refresh=copy=>copy?.rows.some(matches)?{...copy,rows:copy.rows.map(replace)}:copy;
+      if(isLocal&&matches(current)){current=updated;now(current);}
+      playingCopy=refresh(playingCopy);
+      if(view==='saved'){
+        // The listener may have left the playlist while the edit committed.
+        // Repaint the current view without starting a second navigation.
+        const copy=refresh(shownCopy);
+        // Reopening the playlist may already have read a newer revision
+        // or a recreated copy from storage. Keep the album in sync.
+        const visible=copy?.rows.find(row=>row.id===updated.id);
+        items=saved=saved.map(row=>matches(row)?visible??updated:row);
+        render(true,null,copy);
+      }
+      notify('Updated on this device',view==='saved'&&!!selected);
     }catch(e){msg.textContent=e.message;}
   });
   body.append(name,submit,msg);name.focus();

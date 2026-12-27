@@ -202,6 +202,11 @@ dialog dd{margin:0}
 #body dd{min-width:0}
 dialog form[method=dialog]{position:relative;z-index:1}
 #notice{width:max-content}
+#description .actions:has(+ #notice:not([hidden])) button:focus-visible{outline-offset:-3px}
+/* Use the space between actions and tracks for an edit confirmation.
+   A longer message or larger text can grow in normal flow. */
+#description #notice{position:static;transform:none;margin-top:-18px;padding:0;width:auto;max-width:none;
+  background:none;color:var(--ink);font-size:.8125rem;line-height:max(18px,1.3em);overflow-wrap:anywhere}
 .bar{gap:clamp(14px,1.7vw,32px)}
 #now{flex:1;min-width:0;width:auto;max-width:26%}
 .timeline{min-width:140px;flex:1.1}
