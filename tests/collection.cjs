@@ -34,13 +34,15 @@ async function routeIsolation(){
         [asset,'POST',to,to],['/audio/'+'b'.repeat(32)+'/'+'c'.repeat(64)+'/10','GET',other,other],
         ['/?controller','POST',to,to,true],['/','GET',to,to,false]
       ]){
-        let denied=false;
-        await dispatch({request:()=>({url:()=>to+name,method:()=>method,
-          isNavigationRequest:()=>nav,resourceType:()=>nav?'document':'fetch',
-          frame:()=>({url:()=>from,parentFrame:()=>null}),headers:()=>({origin:header}),
-          postData:()=>JSON.stringify({op:'state'})}),
-          abort:()=>{denied=true;},fulfill:()=>{throw Error('denied request was fulfilled');}});
-        assert(denied);
+        for(const body of [{op:'state'},{op:'previews',hashes:['a'.repeat(64)]}]){
+          let denied=false;
+          await dispatch({request:()=>({url:()=>to+name,method:()=>method,
+            isNavigationRequest:()=>nav,resourceType:()=>nav?'document':'fetch',
+            frame:()=>({url:()=>from,parentFrame:()=>null}),headers:()=>({origin:header}),
+            postData:()=>JSON.stringify(body)}),
+            abort:()=>{denied=true;},fulfill:()=>{throw Error('denied request was fulfilled');}});
+          assert(denied);
+        }
       }
     }
     assert.equal(calls,0);

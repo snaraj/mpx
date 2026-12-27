@@ -223,9 +223,12 @@ function jpeg(value,limit){
 }
 export function primeShelf(page,request){
   const generation=page.display_generation||page.items[0]?.catalog_generation;
-  if(!HASH.test(generation))return;
-  batchRequest=page.previews===true?request:null;
+  const capable=HASH.test(generation)&&page.previews===true;
+  if(!capable)batchRequest=null;
+  else if(batchRequest?.generation!==generation||batchRequest.request!==request)
+    batchRequest={generation,request};
   missed.clear();
+  if(!HASH.test(generation))return;
   const {cards,pictures}=page.shelf||{};
   if(!Array.isArray(cards)||cards.length>CARD_LIMIT||!cards.every(validCard))return;
   contact.clear();
@@ -248,11 +251,12 @@ function finish(key,blob,stamp){
   }
 }
 async function batch(keys,stamp,idleKeys){
+  const source=batchRequest;
   fetchingBatch=true;
   for(const key of keys)active.set(key,true);
   try{
-    const result=await batchRequest('previews',{hashes:keys});
-    if(stamp!==epoch)return;
+    const result=await source.request('previews',{hashes:keys});
+    if(stamp!==epoch||source!==batchRequest)return;
     if(!Number.isSafeInteger(result?.count)||result.count<1||result.count>keys.length)throw Error();
     const blobs=[];
     for(const key of keys.slice(0,result.count)){
@@ -269,7 +273,7 @@ async function batch(keys,stamp,idleKeys){
     if(blobs.length)void storeMany(blobs,stamp).catch(()=>{});
   }catch{
     // Earlier servers and failed transports retain the original path.
-    if(stamp===epoch)batchRequest=null;
+    if(stamp===epoch&&source===batchRequest)batchRequest=null;
   }finally{
     for(const key of keys)active.delete(key);
     fetchingBatch=false;
