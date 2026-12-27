@@ -101,6 +101,7 @@ async function exercise(items){
     await loc.remove(other);
     ok(!await loc.localCover(a.cover)&&!await loc.localAudio(other.id),'orphaned data');
     await loc.save(a);
+    await rejects(loc.rename(first,'stale copy'),'changed in another window');
     await rejects(loc.remove(first),'changed in another window');
     await loc.remove((await loc.savedItems())[0]);
     await count(0);
@@ -328,15 +329,40 @@ async function disconnected(page,[a,b]){
   await position(2);
   await page.click('#prev');
   await position(1);
-  // Advance the actual rolling scheduler across both joins with no audio destination.
-  for(const n of [2,3]){
+  async function prepareJoin(){
     await page.locator('#seek').evaluate(bar=>{
+      window.beforeSeek=graph.live[0];
       bar.value='96';
       bar.dispatchEvent(new Event('input',{bubbles:true}));
     });
-    await page.waitForFunction(()=>graph.frames>=3*graph.sampleRate);
+    await page.waitForFunction(()=>!graph.live.includes(beforeSeek)&&graph.frames>=3*graph.sampleRate);
+  }
+  await prepareJoin();
+  await page.evaluate(()=>{window.prepared=graph.live.at(-1);});
+  // A title belongs to every occurrence of this copy. Keep the playlist
+  // and its current index across the edit and the following natural join.
+  const renamed='Revised offline';
+  await page.click('#download');
+  const name=page.getByRole('textbox',{name:'Offline title'});
+  await name.fill(renamed);
+  await name.press('Tab');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(()=>document.getElementById('notice').textContent==='Updated on this device');
+  assert.equal(await page.locator('#song').textContent(),renamed);
+  assert.equal(await page.locator('#album').textContent(),'Updated');
+  assert.equal(await page.locator('#edition').textContent(),'Offline playlist · 1 of 3');
+  assert(await page.locator('#download:focus').count());
+  assert.deepEqual(await page.locator('#tracks .track b').allTextContents(),[renamed,renamed,a.title]);
+  await page.click('#queue');
+  assert.deepEqual(await page.locator('.ml-row strong').allTextContents(),[renamed,a.title]);
+  await page.keyboard.press('Escape');
+  // Advance the actual rolling scheduler across both joins with no audio destination.
+  for(const n of [2,3]){
+    if(n===3)await prepareJoin();
+    else assert(await page.evaluate(()=>graph.live.includes(prepared)),'Title edit restarted prepared audio');
     await page.evaluate(()=>graph.advance(graph.live[0].at+2));
     await position(n);
+    assert.equal(await page.locator('#song').textContent(),n===2?renamed:a.title);
   }
   await page.click('#toggle');
   // A second top-level player shares device storage but not playback state.
@@ -389,6 +415,100 @@ async function disconnected(page,[a,b]){
     await replace();
     await rejected('next');
     await rejected('toggle');
+
+    // An album edit must not undo a newer choice of playlist while
+    // waiting for an unnecessary second catalog read.
+    await page.click('#grid');
+    await page.waitForSelector('#edition',{state:'hidden'});
+    await page.click('#download');
+    await name.fill('From the album');
+    await page.evaluate(()=>{
+      document.getElementById('notice').textContent='';
+      const get=window.readAll=IDBObjectStore.prototype.getAll;
+      IDBObjectStore.prototype.getAll=function(...args){
+        const request=get.apply(this,args);
+        if(this.name!=='catalog')return request;
+        IDBObjectStore.prototype.getAll=get;
+        const held={};
+        request.onsuccess=()=>{
+          held.result=request.result;
+          window.finishBrowse=()=>held.onsuccess();
+        };
+        return held;
+      };
+    });
+    await page.getByRole('button',{name:'Save title'}).click();
+    await page.waitForFunction(()=>window.finishBrowse||
+      document.getElementById('notice').textContent==='Updated on this device');
+    await open();
+    await action('show').click();
+    await page.waitForSelector('#edition:text-is("Offline playlist · 1 of 3")');
+    await page.evaluate(()=>{IDBObjectStore.prototype.getAll=readAll;window.finishBrowse?.();});
+    await page.waitForFunction(()=>document.getElementById('notice').textContent==='Updated on this device');
+    assert.equal(await page.locator('#album').textContent(),'Updated');
+    assert.equal(await page.locator('#edition').textContent(),'Offline playlist · 1 of 3');
+
+    // Delay delivery of one committed edit. Another window may already have
+    // produced a later title, or recreated the same bytes under a new token.
+    for(const recreate of [false,true]){
+      await open();
+      await action('show').click();
+      await page.waitForSelector('#edition:text-is("Offline playlist · 1 of 3")');
+      await page.click('#download');
+      await name.fill('Late edit');
+      await page.evaluate(()=>{
+        const put=IDBObjectStore.prototype.put;
+        window.finishEdit=null;
+        document.getElementById('notice').textContent='';
+        IDBObjectStore.prototype.put=function(...args){
+          if(this.name==='catalog'){
+            IDBObjectStore.prototype.put=put;
+            const tx=this.transaction,done=tx.oncomplete;
+            tx.oncomplete=()=>{window.finishEdit=done;};
+          }
+          return put.apply(this,args);
+        };
+      });
+      await page.getByRole('button',{name:'Save title'}).click();
+      await page.waitForFunction(()=>!!window.finishEdit);
+      await page.keyboard.press('Escape');
+      const title=await other.evaluate(async recreate=>{
+        const loc=await import('/local.js');
+        const [row]=await loc.openPlaylistCopy((await loc.savedPlaylists())[0]);
+        if(!recreate){
+          await loc.rename(row,'Newer edit');
+          return 'Newer edit';
+        }
+        // Keep the original chunks, resetting the overlay and copy identity.
+        const db=await new Promise((resolve,reject)=>{
+          const req=indexedDB.open('mpx-copies');
+          req.onsuccess=()=>resolve(req.result);
+          req.onerror=()=>reject(req.error);
+        });
+        try{
+          await new Promise((resolve,reject)=>{
+            const tx=db.transaction(['catalog','audio'],'readwrite');
+            tx.oncomplete=resolve;
+            tx.onabort=()=>reject(tx.error);
+            tx.objectStore('catalog').put({...row,title:row.originalTitle,tags:{...row.tags,title:[row.originalTitle]},
+              copyToken:crypto.randomUUID(),editRevision:0});
+            tx.objectStore('audio').put({size:row.size,mime:row.mime},row.id);
+          });
+        }finally{db.close();}
+        return row.originalTitle;
+      },recreate);
+      await open();
+      await action('play').click();
+      await position(1);
+      assert.equal(await page.locator('#song').textContent(),title);
+      await page.evaluate(()=>finishEdit());
+      await page.waitForFunction(()=>document.getElementById('notice').textContent==='Updated on this device');
+      assert.equal(await page.locator('#song').textContent(),title);
+      assert.equal(await page.locator('#tracks .track b').first().textContent(),title);
+      await page.click('#toggle');
+      await page.click('#grid');
+      assert.equal(await page.locator('#tracks .track b').first().textContent(),title,'Wrong album row');
+    }
   }finally{await other.close();}
   await page.click('#removeOffline');
   await page.click('#confirmRemove');

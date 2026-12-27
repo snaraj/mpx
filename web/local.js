@@ -821,6 +821,7 @@ export async function rename(item,title){
   title=title.trim();
   if(!title||title.length>256)throw Error('Enter a title of 1–256 characters.');
   const patch=item.mime==='audio/flac'?await titlePatch(item.id,title):null;
+  let updated;
   await mutate(item,[],(stored,store,then)=>{
     if(patch)then(store('audio').get(item.id),entry=>{
       // A legacy single Blob also needs an immutable original for range reads.
@@ -828,9 +829,11 @@ export async function rename(item,title){
         {original:entry,mime:item.mime,edit:patch}:{...entry,edit:patch};
       store('audio').put(value,item.id);
     });
-    store('catalog').put({...stored,title,tags:{...stored.tags,title:[title]},
-      editRevision:(stored.editRevision??0)+1});
+    updated={...stored,title,tags:{...stored.tags,title:[title]},
+      editRevision:(stored.editRevision??0)+1};
+    store('catalog').put(updated);
   });
+  return updated;
 }
 
 // One foreground transfer per window. Each track commits independently, so
