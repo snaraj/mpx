@@ -59,6 +59,33 @@ class DistributionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.check(entries)
 
+    def test_mac_archive_reproduces_despite_local_file_times(self):
+        app = self.work / "MPX.app"
+        names = sorted(pkg["MAC_FILES"])
+        for name in names:
+            source = app / name
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_bytes(name.encode())
+            source.chmod(0o700 if name == "Contents/MacOS/MPX" else 0o600)
+
+        def package(stamp):
+            for name in names:
+                os.utime(app / name, (stamp, stamp))
+            output = io.BytesIO()
+            pkg["write_mac"](app, output)
+            return output.getvalue()
+
+        original = package(1_000_000_000)
+        self.assertEqual(original, package(1_600_000_000))
+        with zipfile.ZipFile(io.BytesIO(original)) as archive:
+            self.assertEqual(archive.namelist(), ["MPX.app/" + name for name in names])
+            for name, item in zip(names, archive.infolist()):
+                self.assertEqual(archive.read(item), (app / name).read_bytes())
+                self.assertEqual(item.external_attr >> 16, (app / name).stat().st_mode)
+                self.assertEqual(item.compress_type, zipfile.ZIP_DEFLATED)
+        (app / names[0]).write_bytes(b"different content")
+        self.assertNotEqual(original, package(1_000_000_000))
+
     def test_personal_configuration_blocks_build_before_compilation(self):
         for key in pkg["CONFIG"]:
             with patch.dict(os.environ, {key: "configured"}), self.assertRaises(ValueError):
