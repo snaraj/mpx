@@ -10,11 +10,20 @@ with** and choose a browser if the buttons do nothing. The HTML includes its
 own player, styles and icons. It needs no server, network access or install.
 This build delivers a standalone HTML file. The [Android build](android.md) is a separate local-file wrapper.
 
+On a computer, drop tracks or a music folder onto the opening screen.
+MPX reads nested music folders when the browser supports directory drops.
+If the browser cannot open a directory, use **Open folder**. For a drive
+with more than 100,000 entries, choose a smaller folder. After opening,
+use the pickers to replace a collection. Dropping onto a playing collection
+leaves the music and queue in place.
+
 1. Tap **Choose files** and select audio already on the device. Include
    `cover.jpg`, `folder.png` or a matching image if desired. **Open folder**
    is available with a compatible picker. Select only the music folder.
 2. Browse by sleeve or track, or search for a title, artist or format.
-   Tap a sleeve to select the release. Tap a track or **Play** to listen.
+   Tap a sleeve to select the release. Tap a track or **Play** to listen. For a long track list, scroll to see
+   more or use **Earlier tracks** and **More tracks**. Search covers the
+   entire collection.
    Matching FLAC tracks [play continuously](gapless.md) when the browser supports the source rate. Other codecs depend on the browser and operating system.
 3. The bottom bar has previous, play/pause, next, seek and **Up next**.
    Use **+** beside any song to queue it, including repeats. In **Up next**,

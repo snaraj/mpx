@@ -18,7 +18,11 @@ const join=values=>values.filter(Boolean).join(' · ');
 const collator=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
 const fold=value=>value.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase();
 const stem=name=>name.replace(/\.[^.]+$/,'');
-const folder=file=>(file.webkitRelativePath||'').split('/').slice(0,-1).join('/');
+// Directory drops supply relative paths separately. Keep the original File
+// so selecting a large volume never reads whole tracks into memory.
+const droppedPaths=new WeakMap();
+const relative=file=>droppedPaths.get(file)||file.webkitRelativePath||file.name;
+const folder=file=>relative(file).split('/').slice(0,-1).join('/');
 const formats=['flac','mp3','wav','wave','m4a','aac','mp4','ogg','oga','opus','webm','weba','aif','aiff','alac','caf'];
 const pictures=['jpg','jpeg','png','webp'];
 const ext=file=>file.name.split('.').pop().toLowerCase();
@@ -246,13 +250,58 @@ function trackRow(t,list=false){
   b.className='';
   const label=list?join([t.title,t.artist,t.album,t.edition]):t.title;
   b.title=label;
-  b.append(el('span',String(t.track||'–').padStart(2,'0')),el('b',label));
+  b.append(el('span',t.track?String(t.track).padStart(2,'0'):'–'),el('b',label));
   const add=button('+',()=>{syncJoin();queue.push(t);queueChanged();notify('Added to queue');});
   add.className='';
   attr(add,'label','Queue '+t.title);
   add.title='Add to queue';
   row.append(b,el('time',time(t.duration)),add);
   return row;
+}
+// A loose collection may be one release with thousands of tracks. Expose
+// adjacent rows on scroll or keyboard activation. Playback, search and the
+// queue always operate on the entire release, independent of this window.
+function showTracks(t){
+  const panel=$('tracks'),tracks=t.release.tracks,chunk=64;
+  const at=tracks.indexOf(t);
+  let lo=Math.floor(at/chunk)*chunk,hi=Math.min(tracks.length,lo+chunk);
+  const earlier=button('Earlier tracks',()=>extend(true,true));
+  const later=button('More tracks',()=>extend(false,true));
+  function extend(before,keyboard){
+    if(selected!==t||!panel.contains(before?earlier:later))return;
+    const start=before?Math.max(0,lo-chunk):hi;
+    const end=before?lo:Math.min(tracks.length,hi+chunk);
+    if(start===end)return;
+    const old=panel.scrollHeight;
+    const rows=tracks.slice(start,end).map(item=>trackRow(item));
+    if(before){
+      lo=start;
+      earlier.after(...rows);
+      earlier.hidden=!lo;
+      panel.scrollTop+=panel.scrollHeight-old;
+    }else{
+      hi=end;
+      later.before(...rows);
+      later.hidden=hi===tracks.length;
+    }
+    if(keyboard)rows[before?rows.length-1:0].querySelector('button').focus();
+  }
+  const rows=tracks.slice(lo,hi).map(item=>trackRow(item));
+  panel.onscroll=null;
+  panel.replaceChildren(...rows);
+  if(lo)panel.prepend(earlier);
+  if(hi<tracks.length)panel.append(later);
+  if(tracks.length>chunk){
+    panel.scrollTop=0;
+    if(at>lo){
+      const row=rows[at-lo].getBoundingClientRect(),view=panel.getBoundingClientRect();
+      if(row.bottom>view.bottom)panel.scrollTop=row.top-view.top;
+    }
+    panel.onscroll=()=>{
+      if(panel.scrollTop<20)extend(true,false);
+      else if(panel.scrollTop+panel.clientHeight>panel.scrollHeight-20)extend(false,false);
+    };
+  }else panel.scrollTop=0;
 }
 function select(t){
   selected=t;
@@ -264,7 +313,7 @@ function select(t){
   $('artist').textContent=t.albumArtist;
   $('year').textContent=t.year.trim();
   cover($('hero'),t);
-  $('tracks').replaceChildren(...t.release.tracks.map(item=>trackRow(item)));
+  showTracks(t);
   for(const row of document.querySelectorAll('#collection .track'))row.classList.toggle('active',rowTracks.get(row)===t);
   for(const tile of document.querySelectorAll('.tile'))attr(tile,'current',tile.dataset.release===t.release.id);
   if(!current)now(t);
@@ -746,6 +795,7 @@ function releaseCollection(){
   clearTimeout(debounce);
   if($('panel').open)$('panel').close();
   $('body').replaceChildren();
+  $('tracks').onscroll=null;
   current=selected=null;
   queue=[];order=[];library=[];results=[];limit=48;
   unload();
@@ -794,22 +844,20 @@ function install(tracks,state=null){
   window.scrollTo(0,0);
 }
 // Limit concurrent metadata reads on both import and restore.
-async function inspectAll(files,read){
+async function inspectAll(files,read,report=true){
   let index=0,done=0;
   const rows=new Array(files.length);
   async function worker(){
     while(index<files.length){
       const i=index++;
       rows[i]=await read(files[i]);
-      if(++done%100===0)$('status').textContent=done+' / '+files.length;
+      if(report&&++done%100===0)$('status').textContent=done+' / '+files.length;
     }
   }
   await Promise.all(Array.from({length:Math.min(6,files.length)},worker));
   return rows;
 }
-async function openFiles(input){
-  const files=Array.from(input.files);
-  input.value='';
+async function openFiles(files){
   const tracks=files.filter(file=>formats.includes(ext(file))&&file.size&&!file.name.startsWith('._'));
   if(!tracks.length){notify('No music found. Choose audio files or a music folder.');return;}
   const images=new Map();
@@ -817,7 +865,7 @@ async function openFiles(input){
     if(pictures.includes(ext(file))&&file.size<=16*1024*1024)
       images.set(folder(file)+'/'+stem(file.name).toLowerCase(),{file});
   }
-  tracks.sort((a,b)=>collator.compare(a.webkitRelativePath||a.name,b.webkitRelativePath||b.name));
+  tracks.sort((a,b)=>collator.compare(relative(a),relative(b)));
   if(busy)return;
   const previous=$('status').textContent;
   setBusy(true);
@@ -1125,6 +1173,85 @@ $('openFolder').hidden=!('webkitdirectory' in $('folder'));
 for(const name of ['folder','files']){
   const input=$(name);
   $(name==='folder'?'openFolder':'openFiles').onclick=()=>input.click();
-  input.onchange=()=>openFiles(input);
+  input.onchange=()=>{
+    const files=Array.from(input.files);
+    input.value='';
+    if(!busy)void openFiles(files);
+  };
 }
+// Read the drag data store only inside the drop event. A failed directory
+// traversal must never become a partially opened selection.
+async function* children(entry){
+  if(entry.kind==='directory'){
+    yield* entry.values();
+    return;
+  }
+  const reader=entry.createReader();
+  for(;;){
+    const batch=await new Promise((ok,fail)=>reader.readEntries(ok,fail));
+    if(!batch.length)return;
+    yield* batch;
+  }
+}
+async function dropped(data){
+  const roots=Array.from(data.items).filter(i=>i.kind==='file');
+  if(roots.length>100000)throw Error();
+  const files=Array.from(data.files||[]);
+  if(!roots.length)return files;
+  // Chromium's legacy entries can fail on a local HTML page. Ask for all
+  // handles before the first await, while the drop still grants access.
+  const handles=roots.map(item=>item.getAsFileSystemHandle?.());
+  const legacy=roots.map(item=>item.webkitGetAsEntry?.());
+  const entries=await Promise.all(handles);
+  const pending=entries.map((entry,i)=>({entry:entry||legacy[i],prefix:''}));
+  if(pending.every(({entry})=>!entry))return files;
+  const selectedFiles=[];
+  let visited=0;
+  while(pending.length){
+    const {entry,prefix}=pending.pop();
+    if(!entry||++visited>100000||prefix.length>4096)throw Error();
+    if(entry.kind==='file'||entry.isFile){
+      const extName=ext(entry);
+      if(!formats.includes(extName)&&!pictures.includes(extName))continue;
+      selectedFiles.push({entry,prefix});
+    }else if(entry.kind==='directory'||entry.isDirectory){
+      for await(const child of children(entry)){
+        if(visited+pending.length>=100000)throw Error();
+        pending.push({entry:child,prefix:prefix+entry.name+'/'});
+      }
+    }else throw Error();
+  }
+  return inspectAll(selectedFiles.reverse(),async ({entry,prefix})=>{
+    const file=entry.kind==='file'?await entry.getFile():await new Promise((ok,fail)=>entry.file(ok,fail));
+    droppedPaths.set(file,prefix+file.name);
+    return file;
+  },false);
+}
+function acceptsDrop(){
+  return !busy&&!library.length&&!$('welcome').hidden&&!document.querySelector('dialog[open]');
+}
+window.addEventListener('dragover',event=>{
+  if(!event.dataTransfer?.types.includes('Files'))return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect=acceptsDrop()?'copy':'none';
+});
+window.addEventListener('drop',async event=>{
+  if(!event.dataTransfer?.types.includes('Files'))return;
+  event.preventDefault();
+  if(!acceptsDrop())return;
+  const previous=$('status').textContent;
+  setBusy(true);
+  $('status').textContent='Opening selection…';
+  let files;
+  try{
+    files=await dropped(event.dataTransfer);
+  }catch{
+    notify('Could not open the entire drop. Choose a smaller music folder or use Choose files.');
+    return;
+  }finally{
+    $('status').textContent=previous;
+    setBusy(false);
+  }
+  await openFiles(files);
+});
 })();

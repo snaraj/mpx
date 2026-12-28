@@ -410,6 +410,91 @@ async function run(){
     await browserChecks(demo);
   }finally{fs.rmSync(tmp,{recursive:true,force:true});}
 }
+// Exercise the actual file: origin with Chromium's disk-backed drop objects.
+// Synthetic entries omit the origin checks on directory and file reads.
+async function diskDrops(ctx,demo,song){
+  const page=await ctx.newPage();
+  const session=await ctx.newCDPSession(page);
+  const ready=()=>page.waitForFunction(()=>!document.getElementById('openFiles').disabled);
+  async function drop(file,status){
+    await page.goto(html);
+    await ready();
+    assert.ok(await page.isVisible('#welcome'));
+    const data={items:[],files:[file],dragOperationsMask:1};
+    for(const type of ['dragEnter','dragOver','drop']){
+      await session.send('Input.dispatchDragEvent',{type,x:400,y:300,data});
+    }
+    await ready();
+    assert.equal(await page.innerText('#status'),status);
+    assert.ok(await page.isHidden('#welcome'));
+    assert.equal(await page.locator('audio[src]').count(),0);
+  }
+  await drop(song,'1 release · 1 track');
+  assert.equal(await page.innerText('#song'),'Light Between Islands');
+  await drop(demo,'6 releases · 8 tracks');
+  assert.equal(await page.locator('#collection .tile').count(),6);
+  await page.fill('#query','Quiet Mile');
+  await page.waitForFunction(()=>document.getElementById('song').textContent==='The Quiet Mile');
+  await page.close();
+}
+async function firstListen(ctx){
+  const page=await ctx.newPage();
+  await page.goto(html);
+  const ready=()=>page.waitForFunction(()=>!document.getElementById('openFiles').disabled);
+  await ready();
+  const drop=kind=>page.evaluate(kind=>{
+    const file=i=>new File([new Uint8Array(16)],'Track '+i+'.wav',{type:'audio/wav'});
+    const entry=i=>({isFile:true,name:file(i).name,file:ok=>ok(file(i))});
+    const directory=(name,batches)=>({name,isDirectory:true,createReader(){
+      return {readEntries(ok,fail){
+        const batch=batches.shift();
+        if(batch===null)fail(Error());else ok(batch||[]);
+      }};
+    }});
+    let data;
+    if(kind==='direct'){
+      data=new DataTransfer();
+      data.items.add(file(7));
+    }else{
+      const batches=kind==='failure'?[[entry(0)],null]:
+        [Array.from({length:100},(_,i)=>entry(i)),[entry(100),directory('Nested',[[entry(101)]])]];
+      const root=directory('Recordings',batches);
+      data={types:['Files'],items:[{kind:'file',webkitGetAsEntry:()=>root}]};
+    }
+    const event=new Event('drop',{cancelable:true,bubbles:true});
+    Object.defineProperty(event,'dataTransfer',{value:data});
+    return !window.dispatchEvent(event);
+  },kind);
+  assert.ok(await drop('failure'));
+  await ready();
+  assert.ok(await page.isVisible('#welcome'));
+  assert.match(await page.innerText('#notice'),/entire drop/);
+  assert.ok(await drop('directory'));
+  await ready();
+  assert.equal(await page.innerText('#status'),'2 releases · 102 tracks');
+  assert.ok(await page.isHidden('#welcome'));
+  assert.ok(await drop('direct'));
+  assert.equal(await page.innerText('#status'),'2 releases · 102 tracks');
+  await page.fill('#query','Track 100');
+  await page.waitForFunction(()=>document.querySelector('#song').textContent==='Track 100');
+  assert.equal(await page.locator('#tracks .track.active b').textContent(),'Track 100');
+  assert.ok(await page.locator('#tracks .track').count()<101);
+  await page.getByRole('button',{name:'Earlier tracks'}).click();
+  assert.equal(await page.locator('#tracks .track').count(),101);
+  await page.getByRole('button',{name:'Queue Track 100'}).click();
+  assert.equal(await page.innerText('#count'),'1');
+  await page.fill('#query','Nested');
+  await page.waitForFunction(()=>document.querySelector('#song').textContent==='Track 101');
+  assert.equal(await page.innerText('#album'),'Nested');
+  await page.reload();
+  await ready();
+  assert.ok(await drop('direct'));
+  await ready();
+  assert.equal(await page.innerText('#status'),'1 release · 1 track');
+  assert.equal(await page.innerText('#song'),'Track 7');
+  assert.equal(await page.locator('audio[src]').count(),0);
+  await page.close();
+}
 async function browserChecks(demo){
   const first=path.join(demo,release);
   const copies=names.map(name=>path.join(first,name));
@@ -435,6 +520,8 @@ async function browserChecks(demo){
     });
     // Never register a real OS handler from a test, including secondary tabs.
     await ctx.addInitScript(captureMediaSession);
+    await firstListen(ctx);
+    await diskDrops(ctx,demo,song);
     const silent=await ctx.newPage();
     if(await silent.evaluate(()=>typeof OfflineAudioContext==='function')){
       const [folder,files]=Object.entries(releases).find(([,files])=>files[0].endsWith('.wav'));
