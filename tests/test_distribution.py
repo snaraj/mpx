@@ -59,6 +59,34 @@ class DistributionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.check(entries)
 
+    @unittest.skipUnless(os.name == "posix", "Mac build script requires a POSIX shell")
+    def test_mac_linker_receives_one_toolchain_prefix(self):
+        mac = self.work / "packaging/macos"
+        mac.mkdir(parents=True)
+        script = mac / "native.sh"
+        script.write_bytes((pkg["ROOT"] / "packaging/macos/native.sh").read_bytes())
+        for name in ("Info.plist", "Mark.icns", "Assets.car", "icon-night.webp"):
+            (mac / name).touch()
+        # Exercise the actual shell quoting without an SDK, compiler or signing identity.
+        for tool in ("plutil", "codesign", "rustc"):
+            stub = self.work / tool
+            stub.write_text("#!/bin/sh\nexit 0\n")
+            stub.chmod(0o700)
+        (self.work / "rustc").write_text("""#!/bin/sh
+if [ "$*" = "--print sysroot" ]; then
+    printf '%s\\n' "$TEST_SYSROOT"
+else
+    printf '%s\\n' "$@" > compiler-args
+fi
+""")
+        prefix = "/Users/example/Rust tools, stable"
+        env = dict(PATH=str(self.work) + os.pathsep + os.defpath, TEST_SYSROOT=prefix)
+        subprocess.run(["sh", script], env=env, check=True, stdout=subprocess.DEVNULL)
+        args = (self.work / "compiler-args").read_text().splitlines()
+        forwarded = [arg.removeprefix("link-arg=") for key, arg in zip(args, args[1:])
+                     if key == "-C" and arg.startswith("link-arg=")]
+        self.assertEqual(forwarded, ["-Xlinker", "-oso_prefix", "-Xlinker", prefix + "/"])
+
     def test_mac_archive_reproduces_despite_local_file_times(self):
         app = self.work / "MPX.app"
         names = sorted(pkg["MAC_FILES"])
