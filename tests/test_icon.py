@@ -113,6 +113,24 @@ class Icon(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, message):
                 icon.read_letters(text.replace(f"\n{row}\n", f"\n{new}\n"))
 
+    def test_first_picker_launches_and_restores_the_icon_before_going_modal(self):
+        # This is an order check on the two native entry paths. It runs on
+        # every host without starting a GUI or requesting Accessibility access.
+        mac = icon.ROOT / "src/mac"
+        chooser = (mac / "choose.rs").read_text()
+        folder = chooser.split("fn folder()", 1)[1].split("fn unavailable()", 1)[0]
+        steps = re.findall(r'c"(finishLaunching|activateIgnoringOtherApps:|openPanel|runModal)"'
+                           r'|super::native::(restore_icon)\(\)', re.sub(r"//.*", "", folder))
+        self.assertEqual([selector or call for selector, call in steps],
+                         ["finishLaunching", "restore_icon", "activateIgnoringOtherApps:", "openPanel", "runModal"])
+        self.assertLess(folder.index("return Ok(Some(dir))"), folder.index('c"finishLaunching"'))
+        self.assertLess(folder.index("pthread_main_np()"), folder.index('c"finishLaunching"'))
+        player = (mac / "native.rs").read_text()
+        self.assertRegex(player, r'fn launched\([^)]*\)\s*\{\s*restore_icon\(\);')
+        self.assertRegex(player, r'c"applicationDidFinishLaunching:",\s*launched as')
+        self.assertRegex(player, r'fn restore_icon\(\)\s*\{\s*let name = chosen_icon\(\);'
+                                 r'\s*if name != ICONS\[0\] \{\s*show_icon\(name\);')
+
     def test_every_place_offers_the_same_six_icons(self):
         choices = list(icon.CHOICES)
         page = re.search(r"export const icons=\{(.*?)\};", (icon.ROOT / icon.MENU).read_text(), re.S)[1]

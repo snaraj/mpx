@@ -122,6 +122,11 @@ unsafe fn choose_icon(name: &str) {
 }
 
 unsafe extern "C" fn launched(_: Id, _: Id, _: Id) {
+    restore_icon();
+}
+
+// First use can finish launching before this delegate is installed.
+pub(super) unsafe fn restore_icon() {
     let name = chosen_icon();
     if name != ICONS[0] {
         show_icon(name);
