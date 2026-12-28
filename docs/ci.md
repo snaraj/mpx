@@ -97,38 +97,17 @@ such as an expiring lease, are set where they are checked. The two browser engin
 sound suite now have two minutes each instead of two minutes together.
 
 A lane needs about one processor and 1 GiB. The gate starts at most one lane
-for every two logical CPUs and keeps 1 GiB free. A lane also waits until three
-processors are idle, for at most ten seconds and only while another lane is
-running. A busy machine so spreads the starts, which keeps the sound tests on
-time and leaves room for other work. Compilers run at a lower priority, so a
-build does not take processors from another gate's tests. `MPX_CHECK_JOBS` caps
-the lanes too. `MPX_CHECK_JOBS=1 make ci` runs every step alone.
+for every two logical CPUs and keeps 1 GiB free. Lanes are let in one at a
+time: when three processors are idle, when no other lane is running, or ten
+seconds after the lane before. A busy machine so spreads the starts, which
+keeps the sound tests on time and leaves room for other work. Compilers run at
+a lower priority, so a build does not take processors from another gate's
+tests. `MPX_CHECK_JOBS` caps the lanes too. `MPX_CHECK_JOBS=1 make ci` runs
+every step alone.
 
 On macOS the lanes use the kernel's own figure for available memory, which
 includes the file cache it can give back. The compilers keep the stricter count
 of free pages. Under memory pressure both run one at a time.
-
-### After a merge
-
-`make ci` keeps its last result for each commit in the common Git directory. A
-later run is skipped only when all of this holds.
-
-- The checkout is clean and is a merge commit on the fetched `origin/main`.
-- Its source tree is identical to the branch commit it merged.
-- That commit's last run passed, with the same tools in the same places, the
-  same Playwright packages and browser list, settings, schemas and synthetic
-  library.
-- No run of either commit failed since, with any tools or settings. A new full
-  run first drops the earlier results of both commits.
-- The source files and the synthetic library pass their usual checks, and both
-  browsers start.
-
-A moved base, an edit or a new tool runs everything. Branch commits and test
-merges of open pull requests always run, so an author's result never replaces a
-reviewer's. Use `MPX_FRESH=1 make ci` to repeat the gate anyway. A kept result
-saves time on this machine. It is not proof for anyone else, so report the
-original run and its commit. When a tool or setting cannot be identified, the
-gate still reports its result, says that it cannot be reused and keeps no pass.
 
 Tests belong in `tests/test*.py`. The gate refuses tests in a package, because
 its lanes would not run them.
