@@ -26,6 +26,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** One bundled document, no navigation, native JS bridge or network permission. */
 public final class PlayerActivity extends Activity {
@@ -70,13 +71,26 @@ public final class PlayerActivity extends Activity {
         settings.setJavaScriptEnabled(true);
         CookieManager.getInstance().setAcceptCookie(false);
         player.setWebViewClient(new WebViewClient() {
+            private final AtomicBoolean opening = new AtomicBoolean(true);
+
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 return true;
             }
 
             @Override public WebResourceResponse shouldInterceptRequest(WebView view,
                                                                         WebResourceRequest request) {
+                // WebView 124 intercepts loadDataWithBaseURL's own data document.
+                // This callback runs off the UI thread. Allow only that first load.
+                if (request.isForMainFrame() && "data".equals(request.getUrl().getScheme())
+                        && opening.compareAndSet(true, false)) {
+                    return null;
+                }
                 return new WebResourceResponse("text/plain", "UTF-8", 403, "Blocked", null, null);
+            }
+
+            @Override public void onPageFinished(WebView view, String url) {
+                // Some providers never intercept the bundled document.
+                opening.set(false);
             }
         });
         player.setWebChromeClient(new WebChromeClient() {

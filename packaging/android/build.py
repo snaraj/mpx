@@ -49,14 +49,16 @@ def toolchain(sdk, jdk, version=TOOLS):
 
 def verify_payload(apk, page):
     with zipfile.ZipFile(apk) as archive:
-        names = archive.namelist()
-        if len(names) != len(set(names)) or not {"AndroidManifest.xml", "resources.arsc", "classes.dex"} <= set(names):
+        names = set(archive.namelist())
+        required = {"AndroidManifest.xml", "resources.arsc", "classes.dex"}
+        if len(names) != len(archive.infolist()) or not required <= names:
             raise ValueError("Invalid APK contents")
         if [name for name in names if name.startswith("assets/")] != ["assets/" + ASSET]:
             raise ValueError("Unexpected APK assets")
-        allowed = {"AndroidManifest.xml", "resources.arsc", "classes.dex", "assets/" + ASSET,
-                   "res/xml/extraction.xml", *(f"res/drawable/{name}.xml" for name in ICON)}
-        if set(names) - allowed:
+        resources = {"res/xml/extraction.xml", *(f"res/drawable/{name}.xml" for name in ICON)}
+        if not resources <= names:
+            raise ValueError("Missing APK resource")
+        if names != required | resources | {"assets/" + ASSET}:
             raise ValueError("Unexpected APK entry")
         if archive.read("assets/" + ASSET) != page:
             raise ValueError("Player asset changed")
