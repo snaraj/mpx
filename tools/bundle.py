@@ -24,7 +24,7 @@ def integrity(text):
 WELCOME = """
 <input type="file" id="folder" multiple webkitdirectory hidden>
 <input type="file" id="files" multiple hidden>
-<section id="welcome">
+<section id="welcome" data-drop>
   <div class="sleeve" aria-hidden="true">
     <div class="vinyl"></div>
     <div class="print"><div class="sun"></div><div class="grooves"></div>

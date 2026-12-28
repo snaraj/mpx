@@ -465,6 +465,13 @@ async function firstListen(ctx){
     Object.defineProperty(event,'dataTransfer',{value:data});
     return !window.dispatchEvent(event);
   },kind);
+  // The Android wrapper deliberately omits desktop drop support.
+  await page.locator('#welcome').evaluate(node=>node.removeAttribute('data-drop'));
+  assert.ok(await drop('direct'));
+  await ready();
+  assert.equal(await page.innerText('#status'),'Local only');
+  assert.ok(await page.isVisible('#welcome'));
+  await page.locator('#welcome').evaluate(node=>node.setAttribute('data-drop',''));
   assert.ok(await drop('failure'));
   await ready();
   assert.ok(await page.isVisible('#welcome'));

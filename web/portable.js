@@ -1228,7 +1228,8 @@ async function dropped(data){
   },false);
 }
 function acceptsDrop(){
-  return !busy&&!library.length&&!$('welcome').hidden&&!document.querySelector('dialog[open]');
+  return !busy&&!library.length&&!$('welcome').hidden&&$('welcome').hasAttribute('data-drop')
+    &&!document.querySelector('dialog[open]');
 }
 window.addEventListener('dragover',event=>{
   if(!event.dataTransfer?.types.includes('Files'))return;

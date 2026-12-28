@@ -21,7 +21,9 @@ def portable():
     for before, after in (
         ('<button id="openFolder">', '<span hidden><button id="openFolder" disabled>'),
         ('Open folder</button>', 'Open folder</button></span>'),
-        ('Choose a music folder or a few tracks.', 'Choose local tracks and optional cover images.'),
+        ('<section id="welcome" data-drop>', '<section id="welcome">'),
+        ('Choose a music folder or tracks.<span class="dropHint"> You can also drop them here.</span>',
+         'Choose local tracks and optional cover images.'),
     ):
         if page.count(before) != 1:
             raise ValueError("Review Portable picker markup before building Android")
