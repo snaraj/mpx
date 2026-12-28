@@ -298,6 +298,9 @@ function showTracks(t){
       if(row.bottom>view.bottom)panel.scrollTop=row.top-view.top;
     }
     panel.onscroll=()=>{
+      // Tabbing to a boundary scrolls it into view. Let Enter reveal the
+      // adjacent chunk before moving focus to its first or last song.
+      if(document.activeElement===earlier||document.activeElement===later)return;
       if(panel.scrollTop<20)extend(true,false);
       else if(panel.scrollTop+panel.clientHeight>panel.scrollHeight-20)extend(false,false);
     };

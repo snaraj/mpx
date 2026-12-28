@@ -482,11 +482,22 @@ async function firstListen(ctx){
   assert.ok(await page.isHidden('#welcome'));
   assert.ok(await drop('direct'));
   assert.equal(await page.innerText('#status'),'2 releases · 102 tracks');
+  await page.fill('#query','Track 2');
+  await page.waitForFunction(()=>document.getElementById('song').textContent==='Track 2');
+  async function reveal(name,title){
+    const control=page.getByRole('button',{name,exact:true});
+    await control.focus();
+    await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done()))));
+    assert.ok(await control.evaluate(node=>node===document.activeElement&&!node.hidden));
+    await page.keyboard.press('Enter');
+    assert.equal(await page.evaluate(()=>document.activeElement.title),title);
+  }
+  await reveal('More tracks','Track 64');
   await page.fill('#query','Track 100');
   await page.waitForFunction(()=>document.querySelector('#song').textContent==='Track 100');
   assert.equal(await page.locator('#tracks .track.active b').textContent(),'Track 100');
   assert.ok(await page.locator('#tracks .track').count()<101);
-  await page.getByRole('button',{name:'Earlier tracks'}).click();
+  await reveal('Earlier tracks','Track 63');
   assert.equal(await page.locator('#tracks .track').count(),101);
   await page.getByRole('button',{name:'Queue Track 100'}).click();
   assert.equal(await page.innerText('#count'),'1');
