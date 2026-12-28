@@ -97,13 +97,16 @@ such as an expiring lease, are set where they are checked. The two browser engin
 sound suite now have two minutes each instead of two minutes together.
 
 A lane needs about one processor and 1 GiB. The gate starts at most one lane
-for every two logical CPUs and keeps 1 GiB free, using the same capacity check
-as the compilers. A lane also waits until three processors are idle, for at
-most ten seconds and only while another lane is running. A busy machine so
-spreads the starts, which keeps the sound tests on time and leaves room for
-other work. Compilers run at a lower priority, so a build does not take
-processors from another gate's tests. `MPX_CHECK_JOBS` caps the lanes too.
-`MPX_CHECK_JOBS=1 make ci` runs every step alone.
+for every two logical CPUs and keeps 1 GiB free. A lane also waits until three
+processors are idle, for at most ten seconds and only while another lane is
+running. A busy machine so spreads the starts, which keeps the sound tests on
+time and leaves room for other work. Compilers run at a lower priority, so a
+build does not take processors from another gate's tests. `MPX_CHECK_JOBS` caps
+the lanes too. `MPX_CHECK_JOBS=1 make ci` runs every step alone.
+
+On macOS the lanes use the kernel's own figure for available memory, which
+includes the file cache it can give back. The compilers keep the stricter count
+of free pages. Under memory pressure both run one at a time.
 
 ### After a merge
 

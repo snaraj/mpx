@@ -389,6 +389,16 @@ class Lanes(unittest.TestCase):
             with patch.object(check, "capacity", return_value=(cpus, mib, "fixture")):
                 self.assertEqual(check.lane_workers(setting, lanes), expected)
 
+    def test_the_file_cache_counts_as_available_only_without_pressure(self):
+        with patch.object(check.subprocess, "check_output") as read:
+            for reply, normal in (("17179869184\n50\n", 5), ("8589934592\n40\n", 2), ("17179869184\n101\n", 1),
+                                  ("garbled", 1), (PermissionError(), 1)):
+                read.side_effect = [reply]
+                with patch.object(check, "capacity", return_value=(10, 1800, "normal")):
+                    self.assertEqual(check.lane_workers("auto", 30), normal, reply)
+                with patch.object(check, "capacity", return_value=(10, 0, "pressure")):
+                    self.assertEqual(check.lane_workers("auto", 30), 1)
+
 
 class Receipts(unittest.TestCase):
     """Only a landed merge that kept its branch's exact tree may skip the gate."""

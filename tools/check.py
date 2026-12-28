@@ -230,9 +230,23 @@ def compile_batch(work, compiler, env, targets, workers, *, publish):
     print(f"Native batch: workers={workers} seconds={time.monotonic() - started:.3f}", flush=True)
 
 
+def reclaimable():
+    """MiB that macOS can hand out now, by the kernel's own percentage. Free pages
+    alone leave out the file cache, which can be most of an idle Mac's memory."""
+    try:
+        size, level = map(int, subprocess.check_output(
+            ["/usr/sbin/sysctl", "-n", "hw.memsize", "kern.memorystatus_level"], text=True, timeout=3,
+            env={"LC_ALL": "C"}, stderr=subprocess.DEVNULL).split())
+        return (size * level // 100 >> 20) if 0 <= level <= 100 else 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
 def lane_workers(setting, lanes):
     """Browser and unit test lanes average under one core and 1 GiB each."""
     cpus, mib, status = capacity()
+    if status == "normal":
+        mib = max(mib, reclaimable())
     limit = lanes if setting == "auto" else int(setting)
     workers = max(1, min(limit, lanes, cpus // 2, (mib - 1024) // 1024))
     print(f"Test lanes: requested={setting} capacity={status} lanes={lanes} workers={workers}", flush=True)
