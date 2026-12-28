@@ -205,6 +205,8 @@ class NativeBuilds(unittest.TestCase):
         demo = self.work / ".local/demo/album"
         demo.mkdir(parents=True)
         (demo / "one.flac").write_bytes(b"fixture")
+        (self.work / "tests").mkdir()
+        (self.work / "tests/test_one.py").touch()
         calls = []
         verified = []
 
@@ -243,7 +245,7 @@ class NativeBuilds(unittest.TestCase):
             ("audio_tests::verify_audio", 120), ("synthetic_100k", None),
             ("full_catalog_100k", None),
             ("mac::intake::tests::hosted_copy_through_fixture_launcher", 30),
-            ("packaging/smoke.sh", None), ("-v", None)])
+            ("packaging/smoke.sh", None), ("tests.test_one", None)])
         self.assertEqual(verified, [name for name, _ in calls[2:5]])
 
     def test_lookup_timeout_and_invalid_outputs_stop_before_testing(self):
@@ -299,3 +301,199 @@ class NativeBuilds(unittest.TestCase):
             check.native(self.work, self.env)
         self.assertEqual(self.completed, ["mpx-player"])
         self.assertFalse(self.executed)
+
+
+class Lanes(unittest.TestCase):
+    def setUp(self):
+        self.log = self.enterContext(redirect_stdout(io.StringIO()))
+
+    def test_steps_keep_their_order_and_lanes_overlap(self):
+        # Each lane waits for the other, so they pass only when both are running.
+        with tempfile.TemporaryDirectory() as tmp:
+            code = ("import pathlib,sys,time\nmine,other=map(pathlib.Path,sys.argv[1:])\nmine.touch()\n"
+                    "end=time.monotonic()+20\nwhile not other.exists():\n assert time.monotonic()<end\n time.sleep(.01)\n"
+                    "print('met',mine.name)")
+            def step(mine, other):
+                return mine, [check.sys.executable, "-c", code, f"{tmp}/{mine}", f"{tmp}/{other}"], {}
+            check.run_lanes([[step("a1", "b1"), step("a2", "b2")], [step("b1", "a1"), step("b2", "a2")]], 2)
+        log = self.log.getvalue()
+        self.assertLess(log.index("met a1"), log.index("met a2"))
+        self.assertLess(log.index("met b1"), log.index("met b2"))
+        self.assertEqual(log.count(": passed in"), 4)
+
+    def test_failure_and_timeout_show_output_and_start_nothing_more(self):
+        for code, options, error in (("print('why',flush=True);raise SystemExit(3)", {}, subprocess.CalledProcessError),
+                                     ("import time;print('why',flush=True);time.sleep(20)", {"timeout": 1},
+                                      subprocess.TimeoutExpired)):
+            bad = ("bad", [check.sys.executable, "-c", code], options)
+            with self.assertRaises(error):
+                check.run_lanes([[bad, ("late", [check.sys.executable, "-c", "print('late')"], {})]], 1)
+            self.assertIn("== bad: FAILED", self.log.getvalue())
+            self.assertIn("why", self.log.getvalue())
+            self.assertNotIn("late", self.log.getvalue())
+            self.log.seek(0)
+            self.log.truncate()
+
+    def test_a_late_failure_is_never_lost(self):
+        good = ("good", [check.sys.executable, "-c", ""], {})
+        bad = ("bad", [check.sys.executable, "-c", "raise SystemExit(4)"], {})
+        for lanes in ([[good], [good, bad]], [[bad], [good]], [[good, good], [bad]]):
+            for workers in (1, 2):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    check.run_lanes(lanes, workers)
+
+    def test_a_helper_left_running_does_not_hold_the_gate(self):
+        code = "import subprocess,sys;subprocess.Popen([sys.executable,'-c','import time;time.sleep(20)']);print('done')"
+        started = check.time.monotonic()
+        check.run_lanes([[("leaves a helper", [check.sys.executable, "-c", code], {})]], 1)
+        self.assertLess(check.time.monotonic() - started, 10)
+        self.assertIn("done", self.log.getvalue())
+
+    def test_every_discovered_module_runs_once(self):
+        found = {path.stem for path in (check.ROOT / "tests").glob("test*.py")}
+        lanes = check.unit_lanes(check.ROOT, {})
+        self.assertEqual(sorted(args[-1] for (_, args, _), in lanes), sorted(f"tests.{name}" for name in found))
+        self.assertEqual(lanes[0][0][0], "test_intake_transfer")
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(SystemExit, "Missing Python tests"):
+            check.unit_lanes(Path(tmp), {})
+
+    def test_worker_bounds(self):
+        for cpus, mib, setting, lanes, expected in ((10, 32768, "auto", 30, 6), (10, 32768, "1", 30, 1), (10, 32768, "3", 30, 3),
+                                                    (0, 0, "auto", 30, 1), (4, 32768, "auto", 30, 2),
+                                                    (10, 4096, "auto", 30, 3), (10, 32768, "auto", 4, 4)):
+            with patch.object(check, "capacity", return_value=(cpus, mib, "fixture")):
+                self.assertEqual(check.lane_workers(setting, lanes), expected)
+
+
+class Receipts(unittest.TestCase):
+    """Only a landed merge that kept its branch's exact tree may skip the gate."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.object(check, "ROOT", self.root))
+        self.log = self.enterContext(redirect_stdout(io.StringIO()))
+        self.tools, original = "tool 1", subprocess.check_output
+
+        def output(args, **options):
+            if args[0] == "git":
+                return original(args, **options)
+            if self.tools is None:
+                raise FileNotFoundError(args[0])
+            return self.tools
+
+        self.enterContext(patch.object(check.subprocess, "check_output", output))
+        self.enterContext(patch.object(check, "integration", return_value=[]))
+        self.gate = self.enterContext(patch.object(check, "run_gate"))
+        # A hook or rebase exports GIT_DIR. These commits must never reach that repository.
+        self.environment = {key: value for key, value in check.os.environ.items() if not key.startswith(("GIT_", "MPX_"))}
+        self.environment |= {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        self.enterContext(patch.dict(check.os.environ, self.environment, clear=True))
+        self.environment = check.os.environ
+        self.demo = self.root / ".local/demo/a.flac"
+        self.demo.parent.mkdir(parents=True)
+        self.demo.write_bytes(b"one")
+        self.git("init", "-qb", "main")
+        self.commit(".gitignore", ".local\n")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.git("switch", "-qc", "topic")
+        self.commit("a", "topic")
+
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.root, check=True, stdout=subprocess.DEVNULL)
+
+    def commit(self, name, text):
+        (self.root / name).write_text(text)
+        self.git("add", name)
+        self.git("commit", "-qm", name)
+
+    def ran(self):
+        self.gate.reset_mock()
+        with patch.object(check.sys, "argv", ["check.py", "--ci"]):
+            check.main()
+        return self.gate.called
+
+    def merge(self, *, landed=True):
+        self.git("switch", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "merge", "topic")
+        if landed:
+            self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def test_identical_landed_merge_is_the_only_reuse(self):
+        self.assertTrue(self.ran())
+        self.assertTrue(self.ran(), "the same branch commit always runs again")
+        self.merge(landed=False)
+        self.assertTrue(self.ran(), "a test merge of an open pull request")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.assertFalse(self.ran())
+        self.assertIn("same source tree", self.log.getvalue())
+        self.environment["MPX_FRESH"] = "1"
+        self.assertTrue(self.ran())
+
+    def test_merge_without_an_earlier_pass_runs(self):
+        self.merge()
+        self.assertTrue(self.ran())
+
+    def test_a_result_is_kept_only_when_nothing_moved(self):
+        def fail(*args, **options): raise subprocess.CalledProcessError(1, ["node"])
+        def edit(*args, **options): (self.root / "a").write_text("changed while running")
+        def upgrade(*args, **options): self.tools = "tool 2"
+        def fixture(*args, **options): self.demo.write_bytes(b"two")
+        for change in (fail, edit, upgrade, fixture):
+            self.gate.side_effect = change
+            try:
+                self.assertTrue(self.ran())
+            except subprocess.CalledProcessError:
+                self.assertIs(change, fail)
+            self.git("checkout", "-q", "a")
+        self.gate.side_effect = None
+        (self.root / "extra").touch()
+        self.assertTrue(self.ran())
+        (self.root / "extra").unlink()
+        self.assertFalse((self.root / ".git/mpx-gates").exists())
+
+    def test_a_missing_tool_never_fails_a_passing_gate(self):
+        self.tools = None
+        self.assertTrue(self.ran())
+        self.merge()
+        self.assertTrue(self.ran())
+
+    def test_a_fixture_behind_a_link_keeps_no_result(self):
+        (self.root / ".local/other").mkdir()
+        self.demo.with_name("album").symlink_to(self.root / ".local/other")
+        self.assertTrue(self.ran())
+        self.merge()
+        self.assertTrue(self.ran())
+
+    def test_any_difference_runs_the_gate(self):
+        def dirty(): (self.root / "a").write_text("edited")
+        def untracked(): (self.root / "new").touch()
+        def tools(): self.tools = "tool 2"
+        def setting(): self.environment["MPX_CHECK_JOBS"] = "1"
+        def home(): self.environment["XDG_CACHE_HOME"] = "/other"
+        def fixture(): self.demo.write_bytes(b"two")
+        def hidden():
+            self.git("update-index", "--skip-worktree", "a")
+            (self.root / "a").write_text("edited")
+        def later(): self.commit("b", "after the merge")
+        self.assertTrue(self.ran())
+        self.merge()
+        self.assertFalse(self.ran())
+        for change in (dirty, untracked, tools, setting, home, fixture, hidden, later):
+            before = dict(self.environment)
+            change()
+            self.assertTrue(self.ran(), change.__name__)
+            self.git("update-index", "--no-skip-worktree", "a")
+            self.git("reset", "-q", "--hard")
+            self.git("clean", "-qf")
+            self.demo.write_bytes(b"one")
+            self.tools = "tool 1"
+            for key in set(self.environment) - set(before):
+                del self.environment[key]
+
+    def test_moved_base_runs_the_gate(self):
+        self.assertTrue(self.ran())
+        self.git("switch", "-q", "main")
+        self.commit("c", "another change landed first")
+        self.merge()
+        self.assertTrue(self.ran())

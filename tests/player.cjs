@@ -115,7 +115,8 @@ async function exercise() {
     await p.keyboard.press('ArrowRight');
     assert.ok(await p.evaluate(()=>document.querySelector('audio').currentTime>=6.7));
     assert.equal(unsupported,0);
-    await p.unroute('**/api',compatibility);
+    // A poll may still be inside the handler. Let it answer before removing the handler.
+    await p.unrouteAll({behavior:'wait'});
     console.log('Legacy local slider and arrow seeking passed');
     await p.evaluate(()=>{const a=document.getElementById('audio');a.currentTime=a.duration*0.7;});
     await p.waitForFunction(()=>{const a=document.getElementById('audio');return a.currentTime>a.duration*0.705&&!a.seeking&&a.readyState>=2;});
