@@ -1,6 +1,7 @@
 """Package a reviewed merge or apply an authenticated, locally selected update."""
 import argparse
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -37,6 +38,20 @@ def select(channel, tag):
     return match[2]
 
 
+def local_release(channel):
+    """Select only a unique candidate on the local main tip. Never fetch or check out."""
+    require(channel in ("alpha", "nightly"), "An update channel is required")
+    revision = git("rev-parse", "--verify", "HEAD")
+    merge = git("rev-parse", "--verify", "refs/remotes/origin/main")
+    tags = git("for-each-ref", "--format=%(refname:strip=2) %(objectname)",
+               "--points-at=" + merge, "refs/tags/v*-" + channel + ".*").splitlines()
+    require(len(tags) == 1, "Expected one local release in this channel at the main tip")
+    tag, obj = tags[0].split(" ")
+    select(channel, tag)
+    require(re.fullmatch("[0-9a-f]{40}", obj), "Unexpected release object")
+    return revision, merge, tag, obj
+
+
 def approved(revision, merge, signers):
     require(signers.is_absolute() and signers.is_file(), "Trusted signer policy required")
     require(re.fullmatch("[a-f0-9]{40}", revision) and re.fullmatch("[a-f0-9]{40}", merge),
@@ -49,9 +64,10 @@ def approved(revision, merge, signers):
         "verify-commit", revision)
 
 
-def signed_digest(tag, revision, merge, signers):
+def signed_digest(tag, revision, merge, signers, expected=None):
     # Resolve once. A concurrently moved ref cannot substitute another tag payload.
     obj = git("rev-parse", "--verify", "refs/tags/" + tag + "^{tag}")
+    require(expected is None or obj == expected, "Release tag changed during selection")
     git("-c", "gpg.format=ssh", "-c", "gpg.ssh.allowedSignersFile=" + str(signers),
         "verify-tag", obj)
     raw = git("cat-file", "tag", obj)
@@ -124,7 +140,18 @@ def install_mac(folder, meta, dest, digest):
 
 
 def activate(args, meta, folder, charts, signers):
-    digest = signed_digest(args.tag, args.revision, args.merge, signers)
+    digest = signed_digest(args.tag, args.revision, args.merge, signers, args.follow_object)
+
+    def ready(**details):
+        if args.follow_object:
+            require(local_release(args.channel) == (args.revision, args.merge, args.tag, args.follow_object),
+                    "Local release changed during verification")
+            dist.clean(args.revision)
+        if args.plan:
+            print(json.dumps(dict(target=args.action, tag=args.tag, revision=args.revision,
+                                  merge=args.merge, checksums=digest, **details), sort_keys=True))
+        return not args.plan
+
     if args.action == "mac":
         # Snapshot the authenticated bytes once. Never re-open the caller's
         # candidate between verification and extraction.
@@ -142,7 +169,8 @@ def activate(args, meta, folder, charts, signers):
                         and f.stat().st_size <= {image: dist.IMAGE_LIMIT, guide: dist.GUIDE_LIMIT}.get(name, 32 << 20), "Unexpected release file")
                 (copy / name).write_bytes(f.read_bytes())
             dist.verify(ROOT, copy, meta, charts, digest)
-            install_mac(copy, meta, args.prefix, digest)
+            if ready():
+                install_mac(copy, meta, args.prefix, digest)
     else:
         # The signed pin is an immediate child of the tested application
         # source. A normal client-only merge can never change this workload.
@@ -152,6 +180,8 @@ def activate(args, meta, folder, charts, signers):
                 "Specify the current approved deployment revision")
         git("merge-base", "--is-ancestor", args.previous, args.revision)
         old = operator.read_pin(git("show", args.previous + ":" + operator.PIN))
+        if not ready(previous=args.previous, previousImage=old["image"], pin=pin):
+            return
         env = dict(os.environ, MPX_HEAD=args.revision, MPX_EXPECTED_IMAGE=old["image"])
         subprocess.run([sys.executable, "-IB", ROOT / "deploy/reconcile.py", "--ensure-image",
                         "--apply"], cwd=ROOT, env=env, check=True)
@@ -159,7 +189,6 @@ def activate(args, meta, folder, charts, signers):
 
 def publish(args, meta, folder, charts, signers):
     """Publish a pre-authorized signed alpha only after the remote draft round trip."""
-    import json
     repo = os.environ.get("MPX_PRIVATE_REPO", "")
     require(args.channel == "alpha" and re.fullmatch(r"v0\..+", args.tag)
             and re.fullmatch(r"[a-zA-Z0-9-]+/mpx", repo), "Select a private MPX alpha repository")
@@ -260,17 +289,27 @@ def main():
     parser.add_argument("--tag", default="")
     parser.add_argument("--revision", default="")
     parser.add_argument("--merge", default="")
+    parser.add_argument("--follow", action="store_true",
+                        help="select the local channel release for mac or server from the reviewed checkout")
+    parser.add_argument("--plan", action="store_true",
+                        help="verify local update inputs and print JSON without installing or contacting a server")
     parser.add_argument("--previous")
     parser.add_argument("--extras", type=Path, default=os.environ.get("MPX_EXTRAS") or None)
     parser.add_argument("--prefix", type=Path)
     args = parser.parse_args()
-    number = select(args.channel, args.tag)
-    if not number:
+    if args.channel == "manual":
         print("Manual updates selected. No changes.")
         return
+    require(not (args.follow or args.plan) or args.action in ("mac", "server"),
+            "Selection and plans are only available for updates")
     os.umask(0o077)
     os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
     signers = Path(os.environ["MPX_SIGNERS"])
+    args.follow_object = None
+    if args.follow:
+        require(not (args.tag or args.revision or args.merge), "Cannot follow with a fixed selection")
+        args.revision, args.merge, args.tag, args.follow_object = local_release(args.channel)
+    number = select(args.channel, args.tag)
     approved(args.revision, args.merge, signers)
     meta, charts = dist.assets(ROOT, args.revision, number, args.channel)
     require(args.tag == meta["tag"], "Tag and application versions differ")

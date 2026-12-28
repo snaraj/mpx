@@ -1,6 +1,12 @@
 import importlib.util
+from contextlib import redirect_stdout
+import io
+import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -19,8 +25,9 @@ class Updates(unittest.TestCase):
     def test_channel_is_explicit(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(u, "approved") as check:
             for action in ("server", "mac", "package"):
-                with patch("sys.argv", ["updates", action]):
-                    u.main()
+                for flags in ([], ["--follow"]):
+                    with patch("sys.argv", ["updates", action, *flags]):
+                        u.main()
             check.assert_not_called()
         self.assertEqual(u.select("alpha", TAG), "5")
         self.assertEqual(u.select("nightly", TAG.replace("alpha", "nightly")), "5")
@@ -28,6 +35,27 @@ class Updates(unittest.TestCase):
                     TAG.replace("alpha", "nightly")):
             with self.assertRaises(ValueError):
                 u.select("alpha", tag)
+
+    def test_follow_never_overrides_explicit_selection_or_publication(self):
+        with patch.dict(os.environ, {"MPX_SIGNERS": "unused"}), patch.object(u, "git") as git, \
+             patch.object(os, "umask"):
+            for argv in (["package"], ["publish"], ["mac", "--revision", REV],
+                         ["server", "--tag", TAG], ["mac", "--merge", MERGE]):
+                with patch("sys.argv", ["updates", "--follow", "--channel", "alpha", *argv]), \
+                     self.assertRaises(ValueError):
+                    u.main()
+            git.assert_not_called()
+
+    def test_candidate_must_be_unique_and_in_channel(self):
+        one = TAG + " " + PRIOR
+        with patch.object(u, "git", side_effect=[REV, MERGE, one]):
+            self.assertEqual(u.local_release("alpha"), (REV, MERGE, TAG, PRIOR))
+        for tags in ("", one + "\n" + one, one.replace("alpha", "nightly"), TAG + " short"):
+            with patch.object(u, "git", side_effect=[REV, MERGE, tags]), self.assertRaises(ValueError):
+                u.local_release("alpha")
+        with patch.object(u, "git", return_value=MERGE) as git, self.assertRaisesRegex(ValueError, "changed"):
+            u.signed_digest(TAG, REV, MERGE, "unused", PRIOR)
+        git.assert_called_once()
 
     def test_signature_binds_both_commits_and_checksums(self):
         payload = (f"object {MERGE}\ntype commit\ntag {TAG}\ntagger test\n\nMPX {TAG} private preview\n\n"
@@ -60,7 +88,8 @@ class Updates(unittest.TestCase):
             self.assertTrue(app.is_dir())
 
     def test_server_binds_the_verified_predecessor(self):
-        args = SimpleNamespace(tag=TAG, action="server", revision=REV, previous=PRIOR, merge=MERGE)
+        args = SimpleNamespace(tag=TAG, action="server", revision=REV, previous=PRIOR, merge=MERGE,
+                               follow_object=None, plan=False)
         with patch.object(u, "signed_digest", return_value=DIGEST), patch.object(u, "git") as git, \
              patch.object(u.operator, "verify_git"), patch.object(u.operator, "render"), \
              patch.object(u.operator, "read_pin", return_value={"image":"old"}), \
@@ -74,8 +103,32 @@ class Updates(unittest.TestCase):
                 u.activate(args, {}, None, {}, "signers")
             run.assert_called_once()
 
+    def test_plan_and_changed_release_never_install_the_mac(self):
+        args = SimpleNamespace(tag=TAG, action="mac", revision=REV, merge=MERGE, channel="alpha",
+                               follow_object=PRIOR, plan=True, prefix=None)
+        meta = dict(tag=TAG, platform="arm64")
+        with tempfile.TemporaryDirectory() as location, patch.object(u, "install_mac") as install, \
+             patch.object(u.dist, "clean"), patch.object(u, "signed_digest", return_value=DIGEST), \
+             patch.object(u.dist, "trusted_digest"), patch.object(u.dist, "verify") as verify, \
+             patch.object(u, "local_release", return_value=(REV, MERGE, TAG, PRIOR)) as release:
+            folder = Path(location)
+            for name in ("release.json", "SHA256SUMS", u.dist.mac_name(meta), u.dist.portable_name(meta)):
+                (folder / name).write_text(name)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                u.activate(args, meta, folder, {}, "signers")
+            verify.assert_called_once()
+            self.assertEqual(json.loads(output.getvalue())["checksums"], DIGEST)
+            args.plan = False
+            release.return_value = (REV, MERGE, TAG, REV)
+            with self.assertRaisesRegex(ValueError, "changed"):
+                u.activate(args, meta, folder, {}, "signers")
+            install.assert_not_called()
+            release.return_value = (REV, MERGE, TAG, PRIOR)
+            u.activate(args, meta, folder, {}, "signers")
+            install.assert_called_once()
+
     def test_verified_publication_checks_actual_downloads(self):
-        import json
         from contextlib import ExitStack
         args = SimpleNamespace(channel="alpha", tag=TAG, revision=REV, merge=MERGE)
         meta = dict(tag=TAG, platform="arm64")
@@ -146,3 +199,80 @@ class Updates(unittest.TestCase):
                     self.assertFalse(any("PATCH" in c for c in calls))
                     if fault in ("private","tag"):
                         self.assertEqual(releases, [])
+
+
+@unittest.skipUnless(all(shutil.which(tool) for tool in ("git", "ssh-keygen", "helm", "yq")),
+                     "Signed release rehearsal requires Git SSH signing, Helm and yq")
+class SignedRelease(unittest.TestCase):
+    def test_offline_server_plan_with_ephemeral_signer_and_real_chart(self):
+        # This repository has no remote, credential helpers, hooks or operator transport.
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp).resolve()
+            repo = home / "worktree"
+            repo.mkdir()
+            key = home / "test-signer"
+            policy = home / "allowed"
+            env = dict(PATH=os.environ["PATH"], HOME=str(home), GIT_CONFIG_NOSYSTEM="1",
+                       GIT_CONFIG_GLOBAL=os.devnull, MPX_SIGNERS=str(policy))
+
+            def run(*cmd, success=True):
+                result = subprocess.run(cmd, cwd=repo, env=env, input="", capture_output=True,
+                                        text=True, timeout=30)
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+                return result.stdout.strip()
+
+            def git(*args):
+                return run("git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                           "-c", "gpg.format=ssh", "-c", "user.signingkey=" + str(key), *args)
+
+            run("ssh-keygen", "-q", "-t", "ed25519", "-C", "fixture", "-N", "", "-f", key)
+            trusted = "fixture " + key.with_suffix(".pub").read_text()
+            policy.write_text(trusted)
+            git("init", "-q", "--template=", "--object-format=sha1")
+            for path in ("tools/updates.py", "tools/distribute.py", "tools/version.py", "src/version.rs",
+                         "README.md", "mpx/__init__.py", "packaging/macos/Info.plist",
+                         "packaging/macos/desktop.cjs", "deploy/mpx-storage/Chart.yaml",
+                         "deploy/flux/library.yaml.in", "deploy/reconcile.py"):
+                (repo / path).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(u.ROOT / path, repo / path)
+            shutil.copytree(u.ROOT / "deploy/mpx", repo / "deploy/mpx")
+            old = "localhost/mpx@sha256:" + "c" * 64
+            pin = dict(source=PRIOR, image=old, archive=DIGEST, manifest=DIGEST)
+            pin_file = repo / u.operator.PIN
+            pin_file.write_text(json.dumps(pin))
+            git("add", ".")
+            git("commit", "-q", "-S", "-m", "Previous installation")
+            previous = git("rev-parse", "HEAD")
+            git("commit", "-q", "-S", "--allow-empty", "-m", "Source")
+            pin.update(source=git("rev-parse", "HEAD"), image="localhost/mpx@sha256:" + "e" * 64)
+            rendered = run("helm", "template", "library", "deploy/mpx", "--namespace", "mpx",
+                           "--set-string", "storage=library", "--set-string", "image=" + pin["image"])
+            pin["manifest"] = u.dist.sha((rendered + "\n").encode())
+            pin_file.write_text(json.dumps(pin))
+            git("commit", "-q", "-S", "-am", "Pin")
+            head = git("rev-parse", "HEAD")
+            merge = git("commit-tree", "HEAD^{tree}", "-p", previous, "-p", head, "-m", "Merge")
+            git("update-ref", "refs/remotes/origin/main", merge)
+            tag = u.dist.assets(repo, head, "1")[0]["tag"]
+            msg = (f"MPX {tag} private preview\n\nReviewed source {head} in PR #1. "
+                   f"SHA256SUMS digest {DIGEST}.")
+            git("tag", "-s", tag, merge, "-m", msg)
+            command = [sys.executable, "-IB", "tools/updates.py", "server", "--channel", "alpha",
+                       "--plan", "--previous", previous]
+            expected = dict(target="server", tag=tag, revision=head, merge=merge, checksums=DIGEST,
+                            previous=previous, previousImage=old, pin=pin)
+            self.assertEqual(json.loads(run(*command, "--follow")), expected)
+            nightly = [*command]
+            nightly[nightly.index("alpha")] = "nightly"
+            self.assertFalse(run(*nightly, "--follow", success=False))
+            other = tag.replace("alpha", "nightly")
+            git("tag", "-a", other, merge, "-m", msg.replace(tag, other))
+            self.assertFalse(run(*nightly, "--follow", success=False))
+            fixed = ["--tag", tag, "--revision", head, "--merge", merge]
+            self.assertEqual(json.loads(run(*command, *fixed)), expected)
+            policy.write_text("")
+            self.assertFalse(run(*command, "--follow", success=False))
+            policy.write_text(trusted)
+            git("tag", tag[:-1] + "2", merge)
+            self.assertFalse(run(*command, "--follow", success=False))
+            self.assertEqual(json.loads(run(*command, *fixed)), expected)
