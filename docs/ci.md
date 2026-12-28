@@ -96,7 +96,9 @@ sound suite now have two minutes each instead of two minutes together.
 
 A lane needs about one processor and 1 GiB. The gate starts at most three lanes
 for every five logical CPUs and keeps 1 GiB free, using the same capacity check
-as the compilers. `MPX_CHECK_JOBS` caps the lanes too. `MPX_CHECK_JOBS=1 make ci`
+as the compilers. A lane also waits until two processors are idle, unless no
+other lane is running. On a busy machine the lanes so run one at a time, which
+keeps the sound tests on time and leaves room for other work. `MPX_CHECK_JOBS` caps the lanes too. `MPX_CHECK_JOBS=1 make ci`
 runs every step alone.
 
 ### After a merge

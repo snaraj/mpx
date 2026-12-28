@@ -10,6 +10,8 @@ from unittest.mock import patch
 
 from tools import check
 
+IDLE_CORES = check.idle_cores
+
 
 class Capacity(unittest.TestCase):
     def test_settings_and_bounds(self):
@@ -306,6 +308,24 @@ class NativeBuilds(unittest.TestCase):
 class Lanes(unittest.TestCase):
     def setUp(self):
         self.log = self.enterContext(redirect_stdout(io.StringIO()))
+        self.idle = self.enterContext(patch.object(check, "idle_cores", return_value=8))
+
+    def test_a_busy_machine_runs_one_lane_at_a_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code = ("import os,sys,time\nos.mkdir(sys.argv[1])\ntime.sleep(.3)\nos.rmdir(sys.argv[1])")
+            lanes = [[(f"alone {n}", [check.sys.executable, "-c", code, f"{tmp}/busy"], {})] for n in range(3)]
+            self.idle.return_value = 0.5
+            with patch.object(check.time, "sleep", lambda seconds, real=check.time.sleep: real(min(seconds, .05))):
+                check.run_lanes(lanes, 3)
+            self.assertEqual(self.log.getvalue().count(": passed in"), 3)
+            # The same lanes do overlap, and so collide, when processors are idle.
+            self.idle.return_value = 8
+            with self.assertRaises(subprocess.CalledProcessError):
+                check.run_lanes(lanes, 3)
+
+    def test_idle_processors_are_measured(self):
+        self.enterContext(patch.object(check, "idle_cores", IDLE_CORES))
+        self.assertTrue(0 <= check.idle_cores(.05) <= (check.os.cpu_count() or 1))
 
     def test_steps_keep_their_order_and_lanes_overlap(self):
         # Each lane waits for the other, so they pass only when both are running.
@@ -352,8 +372,8 @@ class Lanes(unittest.TestCase):
     def test_every_discovered_module_runs_once(self):
         found = {path.stem for path in (check.ROOT / "tests").glob("test*.py")}
         lanes = check.unit_lanes(check.ROOT, {})
-        self.assertEqual(sorted(args[-1] for (_, args, _), in lanes), sorted(f"tests.{name}" for name in found))
-        self.assertEqual(lanes[0][0][0], "test_intake_transfer")
+        self.assertEqual(sorted(args[-1] for lane in lanes for _, args, _ in lane), sorted(f"tests.{name}" for name in found))
+        self.assertEqual([lane[0][0] for lane in lanes[:-1]], list(check.SLOW_MODULES))
         with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(SystemExit, "Missing Python tests"):
             check.unit_lanes(Path(tmp), {})
 

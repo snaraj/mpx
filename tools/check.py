@@ -1,6 +1,7 @@
 """Offline checks for a trusted local MPX checkout."""
 
 import argparse
+import ctypes
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -63,7 +64,7 @@ PUBLIC = {
 }
 
 
-# Start these first. They take longest, so a late start would extend the gate.
+# These take longest, so each has its own lane. The others share one.
 SLOW_MODULES = ("test_intake_transfer", "test_runtime", "test_transfer")
 
 
@@ -233,8 +234,32 @@ def lane_workers(setting, lanes):
     return workers
 
 
+def idle_cores(sample=0.2):
+    """Processors that were idle just now. Other systems report all of them."""
+    count = os.cpu_count() or 1
+    if sys.platform != "darwin":
+        return count
+    system = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    system.mach_host_self.restype = ctypes.c_uint32
+
+    def ticks():  # user, system, idle, nice
+        values, size = (ctypes.c_uint32 * 4)(), ctypes.c_uint32(4)
+        if system.host_statistics(system.mach_host_self(), 3, values, ctypes.byref(size)):
+            raise OSError("CPU counters unavailable")
+        return list(values)
+
+    before = ticks()
+    time.sleep(sample)
+    spent = [(after - start) % (1 << 32) for start, after in zip(before, ticks())]
+    return count * spent[2] / max(1, sum(spent))
+
+
 def run_lanes(lanes, workers):
     """Run independent lanes side by side. Steps in a lane keep their order.
+
+    A lane starts when two processors are idle or no other lane is running. On a
+    busy machine the lanes so run one at a time, which keeps the sound tests on
+    time and leaves room for other work.
 
     A step is (label, command, options). It prints its own output in one piece,
     also when it fails or times out. After a failure no further step starts, and
@@ -242,8 +267,19 @@ def run_lanes(lanes, workers):
     outlives its step cannot hold the gate open.
     """
     printing, failed = threading.Lock(), threading.Event()
+    door, running = threading.Lock(), []
 
     def lane(steps):
+        with door:
+            while running and not failed.is_set() and idle_cores() < 2:
+                time.sleep(0.5)
+            running.append(steps)
+        try:
+            run(steps)
+        finally:
+            running.remove(steps)
+
+    def run(steps):
         for label, args, options in steps:
             if failed.is_set():
                 return
@@ -403,9 +439,10 @@ def unit_lanes(work, env):
     modules = sorted(path.stem for path in (work / "tests").glob("test*.py"))
     if not modules:
         raise SystemExit("Missing Python tests")
-    modules.sort(key=lambda name: name not in SLOW_MODULES)
-    return [[(name, [sys.executable, "-B", "-m", "unittest", "-v", f"tests.{name}"], dict(cwd=work, env=env))]
-            for name in modules]
+    steps = {name: (name, [sys.executable, "-B", "-m", "unittest", "-v", f"tests.{name}"], dict(cwd=work, env=env))
+             for name in modules}
+    slow = [[steps.pop(name)] for name in SLOW_MODULES if name in steps]
+    return [*slow, list(steps.values())]
 
 
 def integration(work, env, player=None):
