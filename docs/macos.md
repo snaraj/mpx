@@ -32,7 +32,16 @@ An operator can configure a hosted build with an absolute, trusted executable in
 
 ## Start without private configuration
 
-The [neutral preview](release.md) has a separate application identity. Open it and choose a music folder. The first scan creates a private index under Application Support in **MPX Local Library**. Reopening uses that index. Reconnect the original folder if the drive is absent. Choose **Local library** and **Scan for new music** to refresh it. The app never substitutes another folder for a missing source. Cancelling the initial picker closes the app without indexing.
+The [neutral preview](release.md) has a separate application identity.
+On first launch, use the Mac folder picker to select a music folder and
+choose **Open collection**. **Cancel** closes the app without creating an
+index. Both actions are available through the macOS Accessibility API.
+
+The first scan creates a private index under Application Support in
+**MPX Local Library**. Reopening uses that index. Reconnect the original
+folder if the drive is absent. Choose **Local library** and **Scan for new
+music** to refresh it. The app never substitutes another folder for a
+missing source.
 
 ## Build the configured app
 
