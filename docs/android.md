@@ -28,8 +28,11 @@ Its package name is `local.mpx.portable`. The launcher shows the standard
 
 The APK requests no Android permissions. It reads the bundled HTML directly
 with a fixed HTTPS base for WebView storage and WebCrypto. The base is never
-fetched. Navigation and network requests are blocked. The system picker
-requests local documents, and MPX accepts only granted document URIs. It
+fetched. Some WebView versions intercept the bundled document as a main-frame
+`data:` request. MPX permits this once during startup. The exception expires
+when the page finishes loading. Navigation and network requests stay blocked.
+The system picker requests local documents. MPX accepts only granted
+document URIs. It
 does not request write access or persist provider grants. Use trusted local
 providers and files. A provider is a separate app and controls how it
 retrieves documents. Saved copies include names, artwork and playback
@@ -54,7 +57,8 @@ button and adjusts the picker text while preserving the original inline
 script, styles and content security policy. It stages only that document
 as `assets/MPX Portable.html`. AAPT2 compiles the resources, javac and D8
 compile the Activity, and zipalign aligns the APK. The builder checks the
-archive contents and embedded bytes before publishing to a new path. Use
+archive contents, including the adaptive icon, all three layers, backup
+exclusions and embedded player bytes, before publishing to a new path. Use
 a local filesystem that supports hard links.
 
 An unsigned APK cannot be installed. For an installable build, have the
