@@ -1550,7 +1550,8 @@ async function command(action,params={},{acceptAdd=false}={}) {
       updateControls();
       notify('Next recording unavailable. Refresh the collection or choose another song.');
     }else if(pause?.add)notify('Pause was not confirmed. Try adding the song again.');
-    else if(!pendingEnd)notify(e.message);
+    else if(!pendingEnd)notify(e.code==='missing'?
+      'Recording unavailable. Refresh the collection or choose another song.':e.message);
     return false;
   }
   finally{

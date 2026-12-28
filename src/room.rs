@@ -519,6 +519,13 @@ impl Room {
             }
             Ok(item.to_owned())
         };
+        // A rescan can remove the current recording. Pausing, leaving and Next
+        // still work, but nobody can start or take over what cannot be read.
+        if matches!(action, "play" | "take")
+            && self.track.as_deref().is_some_and(|item| !available(item))
+        {
+            return Err("missing");
+        }
         match action {
             "select" | "sequence" => {
                 let here = req

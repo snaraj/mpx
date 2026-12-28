@@ -144,6 +144,12 @@ reply has an owner, only `take` can name a different client. A controller must
 still render audio and maintain its lease. The CLI cannot authenticate a
 caller, render audio or keep an unattended session playing.
 
+When a rescan removed the current recording, `play` and `take` return `missing`
+and change nothing. The output controller can still use `pause`, `next` and
+`select`. For another controller the CLI refuses these with `changed` until the
+output controller's lease is released or expires. Then poll again. The same
+recording plays again once a rescan finds it.
+
 The CLI copies the scoped revision and binds seek and takeover to the
 observed track and occurrence. It rejects malformed, unscoped and wrong-slot
 replies. A local error exits nonzero with JSON on stderr and no request on

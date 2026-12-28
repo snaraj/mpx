@@ -431,6 +431,13 @@ async function queueRaces(page,bridge){
     assert.equal(missingAttempts,1);
     assert.equal(await attempts(),beforeMissing);
     await page.getByText(/Next recording unavailable/).waitFor();
+    // A rescan can also remove the recording that is paused here. The server
+    // refuses Play without a state change. Say why and stay paused.
+    bridge.call=async req=>req.op==='control'&&req.action==='play'?{ok:false,error:'missing'}:call(req);
+    await page.click('#toggle');
+    await page.getByText(/^Recording unavailable/).waitFor();
+    assert.deepEqual(await settled(stopped.rev),stopped);
+    assert.equal(await attempts(),beforeMissing);
   }finally{bridge.call=original;}
   cold=await command(page,'select','#tracks .track:nth-child(2) button:first-child');
   await page.waitForFunction(audioPlaying);
