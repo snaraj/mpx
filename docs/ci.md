@@ -94,11 +94,12 @@ piece. The first failure stops further steps and fails the gate after the
 running ones end. Steps keep their deadlines. The two browser engines of the
 sound suite now have two minutes each instead of two minutes together.
 
-A lane needs about one processor and 1 GiB. The gate starts at most three lanes
-for every five logical CPUs and keeps 1 GiB free, using the same capacity check
-as the compilers. A lane also waits until two processors are idle, unless no
+A lane needs about one processor and 1 GiB. The gate starts at most one lane
+for every two logical CPUs and keeps 1 GiB free, using the same capacity check
+as the compilers. A lane also waits until three processors are idle, unless no
 other lane is running. On a busy machine the lanes so run one at a time, which
-keeps the sound tests on time and leaves room for other work. `MPX_CHECK_JOBS` caps the lanes too. `MPX_CHECK_JOBS=1 make ci`
+keeps the sound tests on time and leaves room for other work. Compilers run at
+a lower priority, so a build does not take processors from another gate's tests. `MPX_CHECK_JOBS` caps the lanes too. `MPX_CHECK_JOBS=1 make ci`
 runs every step alone.
 
 ### After a merge

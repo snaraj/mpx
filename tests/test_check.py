@@ -126,6 +126,9 @@ class NativeBuilds(unittest.TestCase):
 
     def run_command(self, args, *, cwd, env, **kwargs):
         self.assertEqual(cwd, self.work)
+        if args[0] == "nice":
+            self.assertEqual(tuple(args[:3]), check.GENTLY)
+            args = args[3:]
         if args[0] == "/fixture/rustc":
             self.assertTrue(kwargs["check"])
             self.assertEqual(kwargs["timeout"], 600)
@@ -218,7 +221,7 @@ class NativeBuilds(unittest.TestCase):
                 super().check_returncode()
 
         def command(args, **kwargs):
-            if args[0] == "/fixture/rustc":
+            if "/fixture/rustc" in args:
                 return self.run_command(args, **kwargs)
             self.assertTrue(kwargs.get("check") or kwargs.get("stdout") == subprocess.PIPE)
             if args[0] == self.work / "native-tests":
@@ -378,7 +381,7 @@ class Lanes(unittest.TestCase):
             check.unit_lanes(Path(tmp), {})
 
     def test_worker_bounds(self):
-        for cpus, mib, setting, lanes, expected in ((10, 32768, "auto", 30, 6), (10, 32768, "1", 30, 1), (10, 32768, "3", 30, 3),
+        for cpus, mib, setting, lanes, expected in ((10, 32768, "auto", 30, 5), (10, 32768, "1", 30, 1), (10, 32768, "3", 30, 3),
                                                     (0, 0, "auto", 30, 1), (4, 32768, "auto", 30, 2),
                                                     (10, 4096, "auto", 30, 3), (10, 32768, "auto", 4, 4)):
             with patch.object(check, "capacity", return_value=(cpus, mib, "fixture")):

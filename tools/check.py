@@ -188,6 +188,11 @@ def build_workers(setting, targets):
     return workers
 
 
+# Compilers use every processor. Other gates on this machine may be running
+# tests that must keep time, so builds only take what those leave.
+GENTLY = ("nice", "-n", "10")
+
+
 def compile_batch(work, compiler, env, targets, workers, *, publish):
     started = time.monotonic()
     with tempfile.TemporaryDirectory(dir=work) as tmp:
@@ -201,7 +206,7 @@ def compile_batch(work, compiler, env, targets, workers, *, publish):
                 build_env["MPX_NATIVE_IMPORT"] = str(work / "mpx-fixture-launcher")
             start = time.monotonic()
             try:
-                subprocess.run([compiler, "--edition=2021", *targets[name], "src/main.rs",
+                subprocess.run([*GENTLY, compiler, "--edition=2021", *targets[name], "src/main.rs",
                                 "-o", directory / name], cwd=work, env=build_env,
                                stdin=subprocess.DEVNULL, check=True, timeout=600)
                 info = (directory / name).lstat()
@@ -229,7 +234,7 @@ def lane_workers(setting, lanes):
     """Browser and unit test lanes average under one core and 1 GiB each."""
     cpus, mib, status = capacity()
     limit = lanes if setting == "auto" else int(setting)
-    workers = max(1, min(limit, lanes, cpus * 3 // 5, (mib - 1024) // 1024))
+    workers = max(1, min(limit, lanes, cpus // 2, (mib - 1024) // 1024))
     print(f"Test lanes: requested={setting} capacity={status} lanes={lanes} workers={workers}", flush=True)
     return workers
 
@@ -257,7 +262,7 @@ def idle_cores(sample=0.2):
 def run_lanes(lanes, workers):
     """Run independent lanes side by side. Steps in a lane keep their order.
 
-    A lane starts when two processors are idle or no other lane is running. On a
+    A lane starts when three processors are idle or no other lane is running. On a
     busy machine the lanes so run one at a time, which keeps the sound tests on
     time and leaves room for other work.
 
@@ -271,7 +276,7 @@ def run_lanes(lanes, workers):
 
     def lane(steps):
         with door:
-            while running and not failed.is_set() and idle_cores() < 2:
+            while running and not failed.is_set() and idle_cores() < 3:
                 time.sleep(0.5)
             running.append(steps)
         try:
