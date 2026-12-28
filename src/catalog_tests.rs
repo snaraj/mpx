@@ -906,6 +906,56 @@ fn incomplete_duplicate_or_foreign_mappings_cannot_publish_partial_state() {
 }
 
 #[test]
+fn a_removed_current_recording_cannot_be_started_or_taken_over() {
+    for (rev, slot) in [("rev", ""), ("session_rev", r#","session":1"#)] {
+        let f = Fixture::new();
+        f.put("keep.flac", &flac(&["TITLE=Retained"], false));
+        f.put("item.flac", &flac(&["TITLE=Removed"], false));
+        let db = f.index(false, 2);
+        let find = |title| text(&items(&search(&db, title))[0], "id").to_owned();
+        let (kept, removed) = (find("retained"), find("removed"));
+        let state = || {
+            db.request(&json::parse(&format!(r#"{{"op":"state"{slot}}}"#)).unwrap())
+                .unwrap()
+        };
+        let control = |action: &str, client: &str, track: &str| {
+            let now = state();
+            let (at, item) = (
+                now.get(rev).unwrap().stringify(),
+                now.get("occurrence").unwrap().stringify(),
+            );
+            let req = format!(
+                r#"{{"op":"control","action":"{action}","client":"{client}","track":"{track}","occurrence":{item},"{rev}":{at}{slot}}}"#
+            );
+            db.request(&json::parse(&req).unwrap())
+        };
+        control("select", "desk", &removed).unwrap();
+        control("enqueue", "desk", &kept).unwrap();
+        let bytes = fs::read(f.media.join("item.flac")).unwrap();
+        fs::remove_file(f.media.join("item.flac")).unwrap();
+        assert_eq!(f.scan(false), Ok(1));
+        // Another controller cannot take over, and nothing changes when it tries.
+        let before = state();
+        assert_eq!(control("take", "phone", &removed), Err("missing"));
+        assert_eq!(state(), before);
+        let paused = control("pause", "desk", &removed).unwrap();
+        assert_eq!(control("play", "desk", &removed), Err("missing"));
+        assert_eq!(state(), paused);
+        // The same recording plays again once a rescan finds it.
+        f.put("item.flac", &bytes);
+        assert_eq!(f.scan(false), Ok(2));
+        control("play", "desk", &removed).unwrap();
+        fs::remove_file(f.media.join("item.flac")).unwrap();
+        assert_eq!(f.scan(false), Ok(1));
+        // Leaving and moving to the next readable recording still work.
+        control("leave", "desk", &removed).unwrap();
+        let next = control("next", "desk", &removed).unwrap();
+        assert_eq!(text(&next, "track"), kept);
+        control("take", "phone", &kept).unwrap();
+    }
+}
+
+#[test]
 fn room_rechecks_the_catalog_selected_before_the_lock() {
     for private in [false, true] {
         let f = Fixture::new();
