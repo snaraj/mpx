@@ -590,7 +590,8 @@ async function browserChecks(demo){
     await phone.route(address,route=>route.fulfill({contentType:'text/html; charset=utf-8',path:path.join(root,'.local','MPX Portable.html')}));
     await phone.goto(address);
     await phone.click('#settings');
-    assert.equal(await phone.locator('#soundTabs button').last().textContent(),'Devices');
+    assert.equal(await phone.locator('#soundTabs button').last().textContent(),'Developer');
+    assert.equal(await phone.locator('#soundTabs button').filter({hasText:/^Icon$/}).count(),0);
     assert.equal(await phone.locator('.brand svg').innerHTML(),mark);
     await phone.close();
     await shot('open');

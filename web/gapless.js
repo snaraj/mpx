@@ -583,6 +583,8 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
   function waiting(r,value){
     if(r.waiting===value)return;
     r.waiting=value;
+    if(link?.operation&&run===r)link.diagnostics.log(link.operation,
+      value?(link.reading?'queue.read_wait':'queue.wait'):'queue.refill');
     buffering(value);
   }
   function pause(){
@@ -697,6 +699,7 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
         check(Number.isSafeInteger(count)&&count>0&&count<=limit&&r.tail+count<=end&&
           Array.isArray(planes)&&planes.length===channels&&
           planes.every(p=>p instanceof Float32Array&&p.length>=count));
+        if(link?.operation&&!r.submitted)link.diagnostics.log(link.operation,'decode.pcm');
         // Hold at most one decoded block beyond the scheduled window.
         // Completion frees space; it never selects or starts a track.
         while(budget.queued+count>limit){
@@ -713,7 +716,13 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
           });
           if(run!==r)return;
         }
-        schedule(r,block);
+        if(link?.operation){
+          r.submitting=true;
+          schedule(r,block);
+          r.submitting=false;
+          if(!r.submitted)link.diagnostics.log(link.operation,'output.submitted');
+          r.submitted=true;
+        }else schedule(r,block);
         if(run!==r)return;
       }
       if(run!==r)return;
@@ -731,6 +740,8 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
     fill(r).catch(error=>{
       if(run!==r)return;
       // Let verified sources drain. Pause or skip discards this run's error.
+      if(link?.operation)link.diagnostics.log(link.operation,
+        r.submitting?'output.failed':link.readFailed?'range.failed':'decode.failed');
       r.failure={error};
       finish(r);
     }).finally(()=>r.refilled?.());
@@ -765,7 +776,7 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
 // One clock per occurrence, even for adjacent copies of the same recording.
 // A prediction may own scheduled audio, but only its actual start can move
 // the cursor. The caller owns queue changes and acknowledges each move.
-export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fail,tick=()=>{},played}){
+export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fail,tick=()=>{},played,diagnostics}){
   let live=null,level=1,expires=Infinity;
 
   function format(item,match){
@@ -877,7 +888,10 @@ export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fai
   }
   function interrupted(s){
     // Losing the device while paused must not initiate native playback.
-    if(!s.paused)failure(s,new Failure('Audio output interrupted.'));
+    if(!s.paused){
+      if(live===s)diagnostics?.log(s.current.operation,'output.interrupted');
+      failure(s,new Failure('Audio output interrupted.'));
+    }
   }
   function observe(s){
     if(live!==s||s.paused||!s.ready)return;
@@ -920,6 +934,7 @@ export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fai
     // a controlled clock. Schedule native sources without waiting for a render.
     const part={
       realtime:true,play,drain:played?()=>drain(s):null,
+      diagnostics,operation:0,
       layout,budget:s.budget,
       get item(){return layout.entries[0].item;},
       scheduled(tail){
@@ -928,9 +943,35 @@ export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fai
       }
     };
     async function open(entry,index,offset,signal){
+      // No diagnostic work in PCM loops or on the render thread. Observe
+      // first demand and delivery on this asynchronous producer only.
+      const op=part.operation;
+      if(op){
+        part.readFailed=true;
+        part.reading=true;
+        diagnostics.log(op,'range.sent');
+      }
       const reader=await read(entry.item,signal);
       signal.throwIfAborted();
-      return blocks(layout,entry,reader,offset,signal);
+      if(!op)return blocks(layout,entry,reader,offset,signal);
+      let first=true;
+      part.readFailed=false;
+      part.reading=false;
+      return blocks(layout,entry,async(start,end,request)=>{
+        try{
+          part.reading=true;
+          const bytes=await reader(start,end,request);
+          if(!signal.aborted)part.reading=false;
+          if(first&&!signal.aborted){
+            first=false;
+            diagnostics.log(op,'range.received');
+          }
+          return bytes;
+        }catch(error){
+          if(!signal.aborted){part.readFailed=true;part.reading=false;}
+          throw error;
+        }
+      },offset,signal);
     }
     function finished(){
       part.done=true;
@@ -983,14 +1024,21 @@ export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fai
     s.paused=false;
     s.ready=false;
     const attempt=s.attempt={};
+    const op=s.current.operation=diagnostics?.current||0;
     // Invoke resume synchronously inside the original Play gesture.
     const resumed=s.ctx.resume();
     Promise.resolve(resumed).then(()=>{
       if(live!==s||s.attempt!==attempt)return;
       s.ready=true;
       if(s.ctx.state&&s.ctx.state!=='running')return interrupted(s);
+      diagnostics?.log(op,'output.running');
       play(s);
-    }).catch(error=>{if(s.attempt===attempt)failure(s,error);});
+    }).catch(error=>{
+      if(s.attempt===attempt){
+        diagnostics?.log(op,'output.failed');
+        failure(s,error);
+      }
+    });
   }
   function start(item,seconds=0){
     stop();
@@ -998,6 +1046,7 @@ export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fai
     if(!layout)return false;
     let ctx;
     try{
+      diagnostics?.log(diagnostics.current,'output.open');
       ctx=new AudioContext({sampleRate:layout.rate});
       check(ctx.sampleRate===layout.rate);
       const output=ctx.createGain();
@@ -1022,6 +1071,7 @@ export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fai
       unlock(s);
       return true;
     }catch{
+      diagnostics?.log(diagnostics.current,'output.failed');
       if(live)stop();
       else if(ctx)release(ctx);
       return false;

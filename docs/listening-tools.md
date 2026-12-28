@@ -1,5 +1,7 @@
 # Listening tools
 
+[Diagnose a playback problem](diagnostics.md) in **Settings → Developer**. Recording starts off.
+
 Open **Settings** in the player that is producing sound. Start with a familiar
 recording at a low volume. Changes affect playback on this player. The source
 files, saved audio, tags and shared queue stay intact.
