@@ -10,6 +10,8 @@ from unittest.mock import patch
 
 from tools import check
 
+IDLE_CORES = check.idle_cores
+
 
 class Capacity(unittest.TestCase):
     def test_settings_and_bounds(self):
@@ -116,6 +118,7 @@ class NativeBuilds(unittest.TestCase):
         use(patch.object(check.os, "environ", {"MPX_NATIVE_IMPORT": "wrong", "EXTRA": "wrong"}))
         use(patch.object(check.sys, "platform", "darwin"))
         use(patch.object(check, "capacity", return_value=(10, 16384, "fixture")))
+        use(patch.object(check, "idle_cores", return_value=8))
         use(patch.object(check.shutil, "which", return_value="/fixture/rustc"))
         self.lookup = use(patch.object(check.subprocess, "check_output", return_value=str(self.work)))
         use(patch.object(check.subprocess, "run", self.run_command))
@@ -124,6 +127,9 @@ class NativeBuilds(unittest.TestCase):
 
     def run_command(self, args, *, cwd, env, **kwargs):
         self.assertEqual(cwd, self.work)
+        if args[0] == "nice":
+            self.assertEqual(tuple(args[:3]), check.GENTLY)
+            args = args[3:]
         if args[0] == "/fixture/rustc":
             self.assertTrue(kwargs["check"])
             self.assertEqual(kwargs["timeout"], 600)
@@ -205,6 +211,9 @@ class NativeBuilds(unittest.TestCase):
         demo = self.work / ".local/demo/album"
         demo.mkdir(parents=True)
         (demo / "one.flac").write_bytes(b"fixture")
+        (self.work / "tests").mkdir()
+        (self.work / "tests/test_one.py").touch()
+        (self.work / "tests/__init__.py").touch()
         calls = []
         verified = []
 
@@ -214,7 +223,7 @@ class NativeBuilds(unittest.TestCase):
                 super().check_returncode()
 
         def command(args, **kwargs):
-            if args[0] == "/fixture/rustc":
+            if "/fixture/rustc" in args:
                 return self.run_command(args, **kwargs)
             self.assertTrue(kwargs.get("check") or kwargs.get("stdout") == subprocess.PIPE)
             if args[0] == self.work / "native-tests":
@@ -243,7 +252,7 @@ class NativeBuilds(unittest.TestCase):
             ("audio_tests::verify_audio", 120), ("synthetic_100k", None),
             ("full_catalog_100k", None),
             ("mac::intake::tests::hosted_copy_through_fixture_launcher", 30),
-            ("packaging/smoke.sh", None), ("-v", None)])
+            ("packaging/smoke.sh", None), ("tests.test_one", None)])
         self.assertEqual(verified, [name for name, _ in calls[2:5]])
 
     def test_lookup_timeout_and_invalid_outputs_stop_before_testing(self):
@@ -299,3 +308,114 @@ class NativeBuilds(unittest.TestCase):
             check.native(self.work, self.env)
         self.assertEqual(self.completed, ["mpx-player"])
         self.assertFalse(self.executed)
+
+
+class Lanes(unittest.TestCase):
+    def setUp(self):
+        self.log = self.enterContext(redirect_stdout(io.StringIO()))
+        self.idle = self.enterContext(patch.object(check, "idle_cores", return_value=8))
+
+    def test_a_busy_machine_runs_one_lane_at_a_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code = ("import os,sys,time\nos.mkdir(sys.argv[1])\ntime.sleep(.3)\nos.rmdir(sys.argv[1])")
+            lanes = [[(f"alone {n}", [check.sys.executable, "-c", code, f"{tmp}/busy"], {})] for n in range(3)]
+            self.idle.return_value = 0.5
+            with patch.object(check.time, "sleep", lambda seconds, real=check.time.sleep: real(min(seconds, .05))):
+                check.run_lanes(lanes, 3)
+            self.assertEqual(self.log.getvalue().count(": passed in"), 3)
+            # The same lanes do overlap, and so collide, when processors are idle
+            # or when a lane has waited long enough.
+            for idle, clock in ((8, check.time.monotonic), (0.5, iter(range(0, 10**6, 11)).__next__)):
+                self.idle.return_value = idle
+                with patch.object(check.time, "monotonic", clock), self.assertRaises(subprocess.CalledProcessError):
+                    check.run_lanes(lanes, 3)
+
+    def test_idle_processors_are_measured(self):
+        self.enterContext(patch.object(check, "idle_cores", IDLE_CORES))
+        self.assertTrue(0 <= check.idle_cores(.05) <= (check.os.cpu_count() or 1))
+
+    def test_steps_keep_their_order_and_lanes_overlap(self):
+        # Each lane waits for the other, so they pass only when both are running.
+        with tempfile.TemporaryDirectory() as tmp:
+            code = ("import pathlib,sys,time\nmine,other=map(pathlib.Path,sys.argv[1:])\nmine.touch()\n"
+                    "end=time.monotonic()+20\nwhile not other.exists():\n assert time.monotonic()<end\n time.sleep(.01)\n"
+                    "print('met',mine.name)")
+            def step(mine, other):
+                return mine, [check.sys.executable, "-c", code, f"{tmp}/{mine}", f"{tmp}/{other}"], {}
+            check.run_lanes([[step("a1", "b1"), step("a2", "b2")], [step("b1", "a1"), step("b2", "a2")]], 2)
+        log = self.log.getvalue()
+        self.assertLess(log.index("met a1"), log.index("met a2"))
+        self.assertLess(log.index("met b1"), log.index("met b2"))
+        self.assertEqual(log.count(": passed in"), 4)
+
+    def test_failure_and_timeout_show_output_and_start_nothing_more(self):
+        for code, options, error in (("print('why',flush=True);raise SystemExit(3)", {}, subprocess.CalledProcessError),
+                                     ("import time;print('why',flush=True);time.sleep(20)", {"timeout": 1},
+                                      subprocess.TimeoutExpired)):
+            bad = ("bad", [check.sys.executable, "-c", code], options)
+            with self.assertRaises(error):
+                check.run_lanes([[bad, ("late", [check.sys.executable, "-c", "print('late')"], {})]], 1)
+            self.assertIn("== bad: FAILED", self.log.getvalue())
+            self.assertIn("why", self.log.getvalue())
+            self.assertNotIn("late", self.log.getvalue())
+            self.log.seek(0)
+            self.log.truncate()
+
+    def test_a_late_failure_is_never_lost(self):
+        good = ("good", [check.sys.executable, "-c", ""], {})
+        bad = ("bad", [check.sys.executable, "-c", "raise SystemExit(4)"], {})
+        for lanes in ([[good], [good, bad]], [[bad], [good]], [[good, good], [bad]]):
+            for workers in (1, 2):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    check.run_lanes(lanes, workers)
+
+    def test_a_helper_left_running_does_not_hold_the_gate(self):
+        code = "import subprocess,sys;subprocess.Popen([sys.executable,'-c','import time;time.sleep(20)']);print('done')"
+        started = check.time.monotonic()
+        check.run_lanes([[("leaves a helper", [check.sys.executable, "-c", code], {})]], 1)
+        self.assertLess(check.time.monotonic() - started, 10)
+        self.assertIn("done", self.log.getvalue())
+
+    def test_lanes_run_exactly_what_discovery_finds(self):
+        def names(suite):
+            for test in suite:
+                yield from names(test) if isinstance(test, unittest.TestSuite) else [test.id()]
+        load, lanes = unittest.TestLoader(), check.unit_lanes(check.ROOT, {})
+        found = names(load.discover(check.ROOT / "tests", top_level_dir=check.ROOT))
+        self.assertEqual(sorted(names(load.loadTestsFromName(args[-1]) for lane in lanes for _, args, _ in lane)), sorted(found))
+        self.assertEqual([lane[0][0] for lane in lanes[:-1]], list(check.SLOW_MODULES))
+
+    def test_tests_that_would_not_run_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tests = Path(tmp) / "tests"
+            tests.mkdir()
+            (tests / "__init__.py").touch()
+            with self.assertRaisesRegex(SystemExit, "Missing Python tests"):
+                check.unit_lanes(Path(tmp), {})
+            (tests / "test_one.py").touch()
+            self.assertEqual(len(check.unit_lanes(Path(tmp), {})), 1)
+            (tests / "__init__.py").write_text("import unittest\n")
+            with self.assertRaisesRegex(SystemExit, "would not run"):
+                check.unit_lanes(Path(tmp), {})
+            (tests / "__init__.py").write_text("")
+            (tests / "more").mkdir()
+            (tests / "more/__init__.py").touch()
+            with self.assertRaisesRegex(SystemExit, "would not run"):
+                check.unit_lanes(Path(tmp), {})
+
+    def test_worker_bounds(self):
+        for cpus, mib, setting, lanes, expected in ((10, 32768, "auto", 30, 5), (10, 32768, "1", 30, 1), (10, 32768, "3", 30, 3),
+                                                    (0, 0, "auto", 30, 1), (4, 32768, "auto", 30, 2),
+                                                    (10, 4096, "auto", 30, 3), (10, 32768, "auto", 4, 4)):
+            with patch.object(check, "capacity", return_value=(cpus, mib, "fixture")):
+                self.assertEqual(check.lane_workers(setting, lanes), expected)
+
+    def test_the_file_cache_counts_as_available_only_without_pressure(self):
+        with patch.object(check.subprocess, "check_output") as read:
+            for reply, normal in (("17179869184\n50\n", 5), ("8589934592\n40\n", 2), ("17179869184\n101\n", 1),
+                                  ("garbled", 1), (PermissionError(), 1)):
+                read.side_effect = [reply]
+                with patch.object(check, "capacity", return_value=(10, 1800, "normal")):
+                    self.assertEqual(check.lane_workers("auto", 30), normal, reply)
+                with patch.object(check, "capacity", return_value=(10, 0, "pressure")):
+                    self.assertEqual(check.lane_workers("auto", 30), 1)

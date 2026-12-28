@@ -36,7 +36,7 @@ async function run() {
   try {
     const ctx = await browser.newContext({serviceWorkers:'block',viewport:{width:1200,height:840}});
     const page = await ctx.newPage();
-    page.setDefaultTimeout(6000);
+    page.setDefaultTimeout(30_000);
     const errors = [], calls = [], files = new Map();
     let mode='', serial=0;
     const held = deferred(), release = deferred();

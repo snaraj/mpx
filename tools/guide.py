@@ -1,6 +1,7 @@
 """Capture an offline guide from the actual indexed player, using only reviewed fixtures."""
 import argparse
 from hashlib import sha256
+from html.parser import HTMLParser
 import importlib.util
 import os
 from pathlib import Path
@@ -18,7 +19,44 @@ def load(name, relative):
     return module
 
 
-def build(dest, revision, tag):
+class Captures(HTMLParser):
+    """Map the offline guide's media to the steps that use them."""
+
+    def __init__(self):
+        super().__init__()
+        self.section = None
+        self.rows = []
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if tag in ("header", "section"):
+            self.section = attributes.get("id")
+        if tag == "img":
+            self.add(attributes.get("src"), attributes.get("alt"))
+        if tag == "video":
+            self.add(attributes.get("poster"), "Tour poster")
+            self.add(attributes.get("src"), "Silent walkthrough")
+
+    def add(self, name, description):
+        if not self.section or not name or not (description or "").strip():
+            raise ValueError("Each capture needs a section, file and description")
+        self.rows.append((name, self.section, description))
+
+    def write_index(self, pages, revision):
+        self.feed((pages / "index.html").read_text(encoding="utf-8"))
+        self.close()
+        captured = {p.name for p in pages.iterdir() if p.name != "index.html"}
+        if not captured or captured != {row[0] for row in self.rows}:
+            raise ValueError("Guide references and captures differ")
+        lines = ["# Guide review", "", "Source " + revision, "",
+                 "File | Guide step | Check", "--- | --- | ---"]
+        for name, section, description in self.rows:
+            label = " ".join(description.split()).replace("|", r"\|")
+            lines.append(f"[{name}]({name}) | [{section}](index.html#{section}) | {label}")
+        (pages / "capture-index.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def build(dest, revision, tag, review=False):
     dist = load("guide_release", "tools/distribute.py")
     fixtures = load("guide_fixtures", "tests/stress.py")
     dist.clean(revision)
@@ -43,6 +81,8 @@ def build(dest, revision, tag):
         subprocess.run(["node", ROOT / "tools/guide.cjs", player, state, pages],
                        cwd=ROOT, check=True, timeout=150)
         (pages / "index.html").write_text(raw.replace("MPX_TAG", tag).replace("MPX_REV", revision))
+        if review:
+            Captures().write_index(pages, revision)
         capture = work / "guide.zip"
         with zipfile.ZipFile(capture, "x", zipfile.ZIP_DEFLATED) as archive:
             for f in sorted(pages.iterdir()):
@@ -60,8 +100,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("revision")
-    parser.add_argument("tag")
+    parser.add_argument("tag", nargs="?")
+    parser.add_argument("--review", action="store_true", help="Index local captures without a release tag")
     args = parser.parse_args()
-    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+-(alpha|nightly)\.[1-9][0-9]{0,5}", args.tag):
+    if args.review:
+        if args.tag is not None:
+            parser.error("Review copies cannot use a tag")
+        args.tag = "review-" + args.revision[:12]
+    elif not args.tag or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+-(alpha|nightly)\.[1-9][0-9]{0,5}", args.tag):
         parser.error("Pass an exact preview tag")
-    build(args.directory.absolute(), args.revision, args.tag)
+    build(args.directory.absolute(), args.revision, args.tag, args.review)

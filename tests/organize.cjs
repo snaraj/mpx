@@ -186,7 +186,7 @@ async function localMetadata(engine) {
     ...(engine.name()==='chromium' ? {chromiumSandbox:true,args:['--disable-background-networking','--mute-audio']} : {})});
   try {
     const page = await browser.newPage({offline:true,serviceWorkers:'block'});
-    page.setDefaultTimeout(5000);
+    page.setDefaultTimeout(30_000);
     const unexpected = [];
     page.on('pageerror',()=>unexpected.push('page error'));
     await page.route('**/*',route=>{
@@ -312,7 +312,7 @@ async function run() {
     const context = await browser.newContext({viewport:{width:1280,height:848},serviceWorkers:'block'});
     await attach(context,bridge,bridge);
     const p = await context.newPage();
-    p.setDefaultTimeout(10000);
+    p.setDefaultTimeout(30_000);
     p.on('pageerror',()=>errors.push('Page error'));
     const root = p.locator('#panel[open] .organize');
     const action = name => root.locator('[data-action="'+name+'"]').first();

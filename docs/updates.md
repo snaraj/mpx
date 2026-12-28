@@ -4,11 +4,11 @@ The player never polls for code. Leave the channel unset or choose `manual` to k
 
 ## Release operator
 
-On a trusted Apple Silicon builder use the [delivery environment](ci.md), a clean checkout of the signed and tested topic tip, a separate trusted SSH signer policy and a locally verified main merge. Run this step only after review, delivery, and post-merge checks pass. Do not execute a remote checkout or put operator credentials on a runner. A local merge job can call the following targets directly.
+On a trusted Apple Silicon builder use the [delivery environment](ci.md), a clean checkout of the signed and tested topic tip, a separate trusted SSH signer policy and a locally verified main merge. Run this step only after review, delivery, and post-merge checks pass. Do not execute a remote checkout or put operator credentials on a runner. Set `MPX_VERSION` to the [application version](../src/version.rs) without a leading `v` and `ALPHA_NUMBER` to the next unused alpha number for that version.
 
 ```sh
 export MPX_UPDATE_CHANNEL=alpha
-export MPX_TAG=v0.3.0-alpha.5
+export MPX_TAG="v${MPX_VERSION:?}-alpha.${ALPHA_NUMBER:?}"
 export MPX_HEAD="$(git rev-parse HEAD)"
 export MPX_MERGE="$(git rev-parse refs/remotes/origin/main)"
 export MPX_EXTRAS="$PWD/.local/release-extras"
@@ -17,7 +17,7 @@ make merge-candidate
 
 Set `MPX_SIGNERS` to the absolute trusted signer file beforehand. For the full release, start with an empty private extras directory containing only the verified ARM64 image archive named `MPX-<tag>-linux-arm64.tar`. The builder replays the GUI against approved test media and adds an offline guide with fresh screenshots and video. Omit `MPX_EXTRAS` for a player and charts only. Reject stale renders and stale images. Each run needs fresh outputs. Check the file list, notes, tag and digest using [release verification](release.md). Sign the annotated tag over the merge with the exact reviewed revision, PR number and checksum digest. Retain the tag independently. Publishing is a distinct, private operation.
 
-For a local nightly, use `nightly` and a matching tag such as `v0.3.0-nightly.1` from the same application version. Allocate a new serial per build. This selects the candidate type and does not install a timer or grant permission to publish nightlies. Never repurpose an alpha tag.
+For a local nightly, use `nightly` and a matching tag in the form `v<VERSION>-nightly.<NUMBER>` from the same application version. Allocate a new serial per build. This selects the candidate type and does not install a timer or grant permission to publish nightlies. Never repurpose an alpha tag.
 
 ## Opt in on a trusted operator machine
 

@@ -9,7 +9,9 @@
 
 Music Library Management and Streaming
 
-**[Portable](docs/portable.md)** · [Mac](docs/macos.md) · [Android](docs/android.md) · [Index a folder](#start-with-a-music-folder) · [Builds and guides](docs/release.md#choose-a-download)
+**[Portable](docs/portable.md)** · [Mac](docs/macos.md) · [Android](docs/android.md) · [Add an album](docs/project.md#add-an-album) · [Playlists](docs/project.md#make-a-playlist) · [Roadmap](#project-roadmap) · [Builds](docs/release.md#choose-a-download)
+
+[![Illustrated track controls. Choose the three dots beside a song for Add to playlist. The plus queues it.](docs/track-options.svg)](docs/project.md#make-a-playlist)
 
 </div>
 
@@ -23,9 +25,14 @@ This guide covers the development tree. Private previews vary by build.
 
 Portable starts in **Session only**. Reloading clears the selection.
 On your own device, choose **Keep offline**, then **Save on this device**.
-Wait for **Saved in this browser**. For a silent tour of the player,
-open `index.html` in your [guide ZIP](docs/release.md#optional-linux-image-and-illustrated-guide).
-The [source template](docs/guide.html) omits release captures.
+Wait for **Saved in this browser**.
+
+For screenshots and a silent tour, find `MPX-<TAG>-guide.zip` in your
+[preview’s assets](https://github.com/snaraj/mpx/releases), unzip it and open
+`index.html`. Some builds omit the guide. Read the
+[playlist walkthrough](docs/project.md#make-a-playlist) here. Screenshots
+ship in the matching ZIP. [Guide source](docs/guide.html) ·
+[Refresh the guide](docs/release.md#refresh-the-illustrated-guide)
 
 ## Start with a music folder
 
@@ -48,9 +55,9 @@ printf '%s\n' '{"op":"search","limit":1}' | .local/mpx-native serve "$PWD/.local
 ```
 
 `serve` reads and writes JSON lines over standard input and output.
-Keep responses private. Repeat the index command after changing files.
-On slow storage, append `--defer-hash` to delay full verification until
-first use.
+Keep responses private. [Rescan after adding files](docs/project.md#add-an-album).
+On slow storage, add `--defer-hash` to the end of the `index` command to
+delay full verification until first use.
 
 ## First listen in the indexed player
 
@@ -59,7 +66,9 @@ first use.
    on a sleeve to focus **Play**, then **Enter** to listen.
 2. Choose **+** beside a track and wait for **Added to queue**. Press
    **Q** outside text fields for **Up next**, then **Escape** to return.
-3. For offline playback, choose **Save offline** beside **Play**, then
+3. To keep a sequence, use **… → Add to playlist → New playlist** beside
+   a song. [Name, reorder and reopen the list](docs/project.md#make-a-playlist).
+4. For offline playback, choose **Save offline** beside **Play**, then
    **Save selected song** or **Save album**. Wait for verification to
    finish. Disconnect the source and try the recording under **Offline**
    in the same player and profile.
@@ -89,6 +98,26 @@ Keep the originals backed up.
 [Playlist sync and handoff](docs/alpha.md) · [Restore an index](docs/recovery.md) ·
 [Playback checks](docs/playback-validation.md) · [Library benchmarks](docs/scale.md)
 
+<a id="project-boundaries"></a>
+
+## Project roadmap
+
+MPX is in private preview. You can [index albums and make playlists](docs/project.md)
+or [play local files](docs/portable.md). No complete playback path is fully
+supported yet. Recognizing a file, decoding it and measuring sound at a
+[physical output](docs/playback-validation.md#physical-device-checklist) are separate tests.
+
+| Status | What you can expect |
+| --- | --- |
+| Verified on emulators | [Android](docs/android.md) opened the local player on cold start and after a forced stop on four ARM64 images with [WebView 124](https://github.com/snaraj/mpx/issues/146#issuecomment-8138687643) and [149](https://github.com/snaraj/mpx/issues/146#issuecomment-8139314083) at `cee7299`. Both starts passed on all four images. |
+| Tested on one phone | [MPX Client](https://github.com/snaraj/mpx-client) build 12 showed a tappable album [1.405 s after the request to reopen it on an iPhone](https://github.com/snaraj/mpx-client/issues/102#issuecomment-8147652669). The return test included automation time and used an existing pairing. It did not play audio. |
+| In progress | [Cover previews and performer credits](https://github.com/snaraj/mpx/issues/118) for the phone library. [Independent phone streaming](https://github.com/snaraj/mpx/issues/37) is still blocked. |
+| Planned | [Pair a new desktop library over Wi-Fi](https://github.com/snaraj/mpx/issues/148), then [reconnect across networks](https://github.com/snaraj/mpx/issues/149). |
+| Deferred | [Automatic backup recovery](https://github.com/snaraj/mpx/issues/68) and [uninterrupted playback during rescans](https://github.com/snaraj/mpx/issues/69) are outside this alpha. |
+| Unsupported | Public sharing links. Hosted libraries require authorized access. |
+
+See the [live roadmap](https://github.com/snaraj/mpx/issues/61) for changes since this revision.
+
 ## Release versions
 
 [Updates](docs/updates.md) follow the [application version](src/version.rs).
@@ -103,12 +132,7 @@ For `make integration`, use the eight synthetic tracks from the
 [Weft Editions demo](tools/demo.py) in `.local/demo`. Keep personal music
 out of test runs.
 
-## Project boundaries
-
-Codec recognition, decoding and physical playback need separate checks.
-The hosted player uses an authorized channel without a public sharing link.
-[Android](docs/android.md) plays local files. [MPX Client](https://github.com/snaraj/mpx-client)
-has its own native and browser players.
+## Technical references
 
 [Architecture](docs/architecture.md) · [Local listener](docs/listener.md) ·
 [Hosting](docs/cluster.md) · [Container](docs/container.md) · [Storage](docs/storage.md) ·

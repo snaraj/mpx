@@ -1,6 +1,7 @@
 """Offline checks for a trusted local MPX checkout."""
 
 import argparse
+import ctypes
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -24,7 +26,7 @@ PUBLIC = {
          ".gitignore", ".gitattributes"),
     ".github": ("pull_request_template.md",),
     ".github/ISSUE_TEMPLATE": ("work-item.md",),
-    "docs": ("icon.md", "listener.md", "guide.html", "updates.md", "project.md", "history.md", "scale.md", "media-controls.md", "listening-tools.md", "android.md", "release.md", "alpha.md", "recovery.md", "offline.md", "gapless.md", "continuity.md", "continuous.md", "device.md", "flux.md", "playback-validation.md", "gallery.md",
+    "docs": ("track-options.svg", "icon.md", "listener.md", "guide.html", "updates.md", "project.md", "history.md", "scale.md", "media-controls.md", "listening-tools.md", "android.md", "release.md", "alpha.md", "recovery.md", "offline.md", "gapless.md", "continuity.md", "continuous.md", "device.md", "flux.md", "playback-validation.md", "gallery.md",
              "architecture.md", "organizing.md", "portable.md", "storage.md", "ci.md", "listening-research.md",
              "macos.md", "ownership.md", "transfer.md", "verification.md", "cluster.md", "container.md", "threat-model.md"),
     "docs/icon": ("colors.tokens.json", "wizard.txt", "six.png", "wizard-day.png", "wizard-night.png",
@@ -57,6 +59,10 @@ PUBLIC = {
     "deploy/mpx/templates": ("_helpers.tpl", "deployment.yaml", "networkpolicy.yaml"),
     "web": ("favicon.svg", "wizard.png", "insights.css", "history.js", "insights.js", "sound.js", "guide.js", "icons.js", "sound.css", "dsp.js", "profiles.js", "intake.js", "intake.css", "gapless.js", "app.js", "visual.js", "organize.js", "organize.css", "lists.js", "lists.css", "explore.js", "explore.css", "sources.js", "portable.js", "index.html", "local.js", "style.css"),
 }
+
+
+# These take longest, so each has its own lane. The others share one.
+SLOW_MODULES = ("test_intake_transfer", "test_runtime", "test_transfer")
 
 
 def snapshot(dest):
@@ -179,6 +185,11 @@ def build_workers(setting, targets):
     return workers
 
 
+# Compilers use every processor. Other gates on this machine may be running
+# tests that must keep time, so builds only take what those leave.
+GENTLY = ("nice", "-n", "10")
+
+
 def compile_batch(work, compiler, env, targets, workers, *, publish):
     started = time.monotonic()
     with tempfile.TemporaryDirectory(dir=work) as tmp:
@@ -192,7 +203,7 @@ def compile_batch(work, compiler, env, targets, workers, *, publish):
                 build_env["MPX_NATIVE_IMPORT"] = str(work / "mpx-fixture-launcher")
             start = time.monotonic()
             try:
-                subprocess.run([compiler, "--edition=2021", *targets[name], "src/main.rs",
+                subprocess.run([*GENTLY, compiler, "--edition=2021", *targets[name], "src/main.rs",
                                 "-o", directory / name], cwd=work, env=build_env,
                                stdin=subprocess.DEVNULL, check=True, timeout=600)
                 info = (directory / name).lstat()
@@ -214,6 +225,98 @@ def compile_batch(work, compiler, env, targets, workers, *, publish):
                 (Path(tmp) / name / name).replace(work / name)
             print(f"Native build: {name} seconds={elapsed:.3f}", flush=True)
     print(f"Native batch: workers={workers} seconds={time.monotonic() - started:.3f}", flush=True)
+
+
+def reclaimable():
+    """MiB that macOS can hand out now, by the kernel's own percentage. Free pages
+    alone leave out the file cache, which can be most of an idle Mac's memory."""
+    try:
+        size, level = map(int, subprocess.check_output(
+            ["/usr/sbin/sysctl", "-n", "hw.memsize", "kern.memorystatus_level"], text=True, timeout=3,
+            env={"LC_ALL": "C"}, stderr=subprocess.DEVNULL).split())
+        return (size * level // 100 >> 20) if 0 <= level <= 100 else 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
+def lane_workers(setting, lanes):
+    """Browser and unit test lanes average under one core and 1 GiB each."""
+    cpus, mib, status = capacity()
+    if status == "normal":
+        mib = max(mib, reclaimable())
+    limit = lanes if setting == "auto" else int(setting)
+    workers = max(1, min(limit, lanes, cpus // 2, (mib - 1024) // 1024))
+    print(f"Test lanes: requested={setting} capacity={status} lanes={lanes} workers={workers}", flush=True)
+    return workers
+
+
+def idle_cores(sample=0.2):
+    """Processors that were idle just now. Other systems report all of them."""
+    count = os.cpu_count() or 1
+    if sys.platform != "darwin":
+        return count
+    system = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    system.mach_host_self.restype = ctypes.c_uint32
+
+    def ticks():  # user, system, idle, nice
+        values, size = (ctypes.c_uint32 * 4)(), ctypes.c_uint32(4)
+        if system.host_statistics(system.mach_host_self(), 3, values, ctypes.byref(size)):
+            raise OSError("CPU counters unavailable")
+        return list(values)
+
+    before = ticks()
+    time.sleep(sample)
+    spent = [(after - start) % (1 << 32) for start, after in zip(before, ticks())]
+    return count * spent[2] / max(1, sum(spent))
+
+
+def run_lanes(lanes, workers):
+    """Run independent lanes side by side. Steps in a lane keep their order.
+
+    One lane at a time is let in: when three processors are idle, when no other
+    lane is running or ten seconds after the one before it. A busy machine so
+    spreads the starts, which keeps the sound tests on time.
+
+    A step is (label, command, options). It prints its own output in one piece,
+    also when it fails or times out. After a failure no further step starts, and
+    running ones are joined. Output goes through a file, so a helper process that
+    outlives its step cannot hold the gate open.
+    """
+    printing, failed = threading.Lock(), threading.Event()
+    door, running = threading.Lock(), []
+
+    def lane(steps):
+        with door:
+            patience = time.monotonic() + 10
+            while running and not failed.is_set() and idle_cores() < 3 and time.monotonic() < patience:
+                time.sleep(0.5)
+            running.append(steps)
+        try:
+            run(steps)
+        finally:
+            running.remove(steps)
+
+    def run(steps):
+        for label, args, options in steps:
+            if failed.is_set():
+                return
+            started, result = time.monotonic(), "FAILED"
+            with tempfile.TemporaryFile() as log:
+                try:
+                    subprocess.run(args, check=True, stdout=log, stderr=subprocess.STDOUT, **options)
+                    result = "passed"
+                finally:
+                    if result == "FAILED":
+                        failed.set()
+                    log.seek(0)
+                    with printing:
+                        print(f"== {label}: {result} in {time.monotonic() - started:.1f}s", flush=True)
+                        sys.stdout.write(log.read().decode("utf-8", "replace"))
+                        sys.stdout.flush()
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for result in [pool.submit(lane, steps) for steps in lanes]:
+            result.result()
 
 
 def native(work, env, *, test=False, jobs="auto", timing=None):
@@ -311,7 +414,7 @@ def check_hosted_import(work, env, tests, player):
         raise SystemExit("Mac confirmed import did not reach the test receiver")
 
 
-def run_gate(work, env, jobs, timing=None):
+def run_gate(work, env, jobs, timing=None, extra=lambda player: []):
     paths = snapshot(work)
     if (ROOT / ".git").exists():
         files = subprocess.check_output(["git", "ls-files", "--cached", "-z"],
@@ -335,20 +438,35 @@ def run_gate(work, env, jobs, timing=None):
     actual = subprocess.check_output([env["MPX_TEST_BINARY"], "--version"], env=env, text=True)
     if actual != f"MPX {release}\n":
         sys.exit("Native release metadata drift")
+    syntax = []
     for rel in paths:
         if rel.suffix == ".py":
             compile((work / rel).read_bytes(), str(rel), "exec", dont_inherit=True)
         elif rel.suffix in {".js", ".mjs", ".cjs"}:
             mode = "commonjs" if rel.suffix == ".cjs" else "module"
-            print(f"Checking {rel}", flush=True)
-            subprocess.run(["node", "--check", f"--input-type={mode}"],
-                           input=(work / rel).read_bytes(), cwd=work, env=env, check=True)
+            syntax.append((f"syntax {rel}", ["node", "--check", f"--input-type={mode}"],
+                           dict(input=(work / rel).read_bytes(), cwd=work, env=env)))
     subprocess.run(["shellcheck", "--norc", "MPX.command", "packaging/macos/build.sh", "packaging/macos/native.sh", "deploy/verify-storage.sh", "tools/play", "tools/play-cluster", "deploy/verify.sh", "tools/delivery.sh", "packaging/smoke.sh"], cwd=work, env=env, check=True)
-    subprocess.run([sys.executable, "-B", "-m", "unittest", "discover",
-                    "-s", "tests", "-t", ".", "-v"], cwd=work, env=env, check=True)
+    lanes = [*unit_lanes(work, env), syntax, *extra(player)]
+    run_lanes(lanes, lane_workers(jobs, len(lanes)))
 
 
-def integration(work, env):
+def unit_lanes(work, env):
+    """One process per test module. Every module that discovery would load runs."""
+    tests = work / "tests"
+    modules = sorted(path.stem for path in tests.glob("test*.py"))
+    if not modules:
+        raise SystemExit("Missing Python tests")
+    if (tests / "__init__.py").read_bytes().strip() or list(tests.glob("*/__init__.py")):
+        raise SystemExit("Keep tests in tests/test*.py. Tests in a package would not run.")
+    steps = {name: (name, [sys.executable, "-B", "-m", "unittest", "-v", f"tests.{name}"], dict(cwd=work, env=env))
+             for name in modules}
+    slow = [[steps.pop(name)] for name in SLOW_MODULES if name in steps]
+    return [*slow, list(steps.values())]
+
+
+def integration(work, env, player=None):
+    """Lanes for the player suite. Builds the player unless the gate just did."""
     demo = ROOT / ".local" / "demo"
     if (demo.parent.is_symlink() or demo.is_symlink() or not demo.is_dir()
             or not any(demo.iterdir())):
@@ -357,60 +475,56 @@ def integration(work, env):
         if not shutil.which(exe):
             raise SystemExit(f"Missing local prerequisite: {exe}")
     # The player reads its reference FLAC relative to cwd and writes screenshots
-    # there. Both stdio servers must share the disposable index and queue.
+    # there. Every lane has its own index and queue in the disposable folder.
     local = work / ".local"
     local.mkdir()
     (local / "demo").symlink_to(demo, target_is_directory=True)
     subprocess.run([sys.executable, "-IB", "tools/bundle.py"], cwd=ROOT, env=env, check=True)
-    subprocess.run(["node", "tests/weight.cjs"], cwd=ROOT, env=env, check=True, timeout=30)
-    subprocess.run(["node", "tests/profiles.cjs"], cwd=ROOT, env=env, check=True, timeout=30)
-    subprocess.run(["node", "tests/sound-check.cjs"], cwd=ROOT, env=env, check=True, timeout=120)
-    subprocess.run(["node", "tests/portable.cjs"], cwd=ROOT, env=env, check=True, timeout=120)
-    subprocess.run(["node", "tests/gapless.cjs", "--browser"], cwd=ROOT, env=env, check=True, timeout=120)
-    for test in ("insights", "history", "intake", "blocks", "rolling", "automatic", "queue-store"):
-        subprocess.run(["node", f"tests/{test}.cjs"], cwd=ROOT, env=env, check=True, timeout=120)
     snapshot(work)
-    binary = native(work, env)
-    for test in ("join", "stress"):
-        subprocess.run([sys.executable, "-IB", f"tests/{test}.py", binary, demo],
-                       cwd=work, env=env, check=True, timeout=100)
-    subprocess.run([sys.executable, "-IB", "tools/rehearse.py", binary, demo],
-                   cwd=ROOT, env=env, check=True, timeout=100)
+    binary = player or native(work, env)
+
+    def python(name, *args, cwd=work):
+        return name, [sys.executable, "-IB", name, *args], dict(cwd=cwd, env=env, timeout=100)
+
+    def page(name, *args, cwd=ROOT, timeout=120):
+        label = " ".join([name, *(arg for arg in args if arg in ("--webkit", "webkit", "chromium"))])
+        return label, ["node", ROOT / f"tests/{name}.cjs", *args], dict(cwd=cwd, env=env, timeout=timeout)
+
+    def played(name, *args, timeout):
+        return page(name, *args, cwd=work, timeout=timeout)
+
     def new(name, deferred=False):
         dst = local / name
-        subprocess.run([binary,"index",demo,dst,*(["--defer-hash"] if deferred else [])],
-                       cwd=work,env=env,check=True)
-        return [binary,"serve",dst]
-    server, folder = new("server"), new("folder", True)
-    queue, slow = new("queue"), new("slow", True)
-    if sys.platform == "darwin":
-        subprocess.run(["node", ROOT / "tests/toolbar.cjs", *new("toolbar")],
-                       cwd=work, env=env, check=True, timeout=90)
-    subprocess.run(["node", ROOT / "tests/queue-player.cjs", *new("saturated", True)],
-                   cwd=work,env=env,check=True,timeout=90)
-    subprocess.run(["node", ROOT / "tests/normal-play.cjs", *new("normal-play")],
-                   cwd=work, env=env, check=True, timeout=120)
-    subprocess.run(["node", ROOT / "tests/large.cjs"], cwd=work,env=env,check=True,timeout=150)
-    subprocess.run(["node", ROOT / "tests/organize.cjs", *new("organizer")],
-                   cwd=work,env=env,check=True,timeout=90)
-    subprocess.run(["node", ROOT / "tests/collection.cjs", *folder, "--hosted",
-                    *server, "--queue", *queue, "--slow", *slow],
-                   cwd=work, env=env, check=True, timeout=100)
-    subprocess.run(["node", ROOT / "tests/offline.cjs", *new("offline")],
-                   cwd=work, env=env, check=True, timeout=150)
-    subprocess.run(["node", ROOT / "tests/copy-isolation.cjs", *new("isolation")],
-                   cwd=work, env=env, check=True, timeout=150)
-    if sys.platform == "darwin":
-        subprocess.run(["node", ROOT / "tests/copy-isolation.cjs", "--webkit", *new("webkit-isolation")],
-                       cwd=work, env=env, check=True, timeout=150)
-    subprocess.run(["node", ROOT / "tests/player.cjs", *server],
-                   cwd=work, env=env, check=True, timeout=120)
+        subprocess.run([binary, "index", demo, dst, *(["--defer-hash"] if deferred else [])],
+                       cwd=work, env=env, check=True)
+        return [binary, "serve", dst]
+
+    mac = sys.platform == "darwin"
+    return [
+        [played("player", *new("player"), timeout=120)],
+        [played("collection", *new("folder", True), "--hosted", *new("server"),
+                "--queue", *new("queue"), "--slow", *new("slow", True), timeout=100)],
+        [page("sound-check", "webkit")],
+        [page("sound-check", "chromium")],
+        *([[played("toolbar", *new("toolbar"), timeout=90)]] if mac else []),
+        [played("queue-player", *new("saturated", True), timeout=90)],
+        [page("portable"), page("gapless", "--browser")],
+        [played("large", timeout=150), played("normal-play", *new("normal-play"), timeout=120)],
+        [played("offline", *new("offline"), timeout=150), played("organize", *new("organizer"), timeout=90)],
+        [played("copy-isolation", *new("isolation"), timeout=150),
+         *([played("copy-isolation", "--webkit", *new("webkit-isolation"), timeout=150)] if mac else [])],
+        [page("weight", timeout=30), page("profiles", timeout=30),
+         *(page(name) for name in ("insights", "history", "intake", "blocks", "rolling", "automatic", "queue-store"))],
+        [python("tests/join.py", binary, demo), python("tests/stress.py", binary, demo),
+         python("tools/rehearse.py", binary, demo, cwd=ROOT)],
+    ]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--integration", action="store_true")
+    mode.add_argument("--ci", action="store_true", help="source checks, chart and player integration together")
     mode.add_argument("--time-native", choices=("serial-first", "serial-last"),
                       help="time two native builds on one audited snapshot without running the gate")
     args = parser.parse_args()
@@ -421,17 +535,28 @@ def main():
         work = Path(tmp).resolve()
         env = dict(PATH=os.environ["PATH"], HOME=str(work), RUSTUP_AUTO_INSTALL="0", PYTHONNOUSERSITE="1",
                    PYTHONDONTWRITEBYTECODE="1", TZ="UTC")
+        browser = {**env, **{key: os.environ[key] for key in (
+            "HOME", "NODE_PATH", "PLAYWRIGHT_BROWSERS_PATH", "XDG_CACHE_HOME") if key in os.environ}}
+        jobs = job_limit()
         if args.integration:
-            for key in ("HOME", "NODE_PATH", "PLAYWRIGHT_BROWSERS_PATH", "XDG_CACHE_HOME"):
-                if key in os.environ:
-                    env[key] = os.environ[key]
-            integration(work, env)
+            lanes = integration(work, browser)
+            run_lanes(lanes, lane_workers(jobs, len(lanes)))
+        elif args.ci:
+            source, suite = (Path(tempfile.mkdtemp(prefix="mpx-check-", dir=work)) for _ in range(2))
+            # A chart failure counts even if someone asked the outer make to ignore errors.
+            chart = [("chart", ["make", "chart"], dict(cwd=ROOT, env={
+                key: value for key, value in os.environ.items() if key not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL")}))]
+            run_gate(source, {**env, "HOME": str(source)}, jobs, extra=lambda player: [
+                *integration(suite, browser, shutil.copy2(player, suite / "mpx-player")), chart])
         else:
-            run_gate(work, env, job_limit(), args.time_native)
+            run_gate(work, env, jobs, args.time_native)
     if args.time_native:
         print("Native timing only. No test results.")
         return
-    print("MPX player integration passed" if args.integration else "MPX local checks passed")
+    if not args.integration:
+        print("MPX local checks passed")
+    if args.integration or args.ci:
+        print("MPX player integration passed")
 
 
 if __name__ == "__main__":

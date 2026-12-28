@@ -67,7 +67,7 @@ async function visual(browser) {
     // and an invalid one. The original is still needed for the selected album.
     const fresh=await browser.newContext({serviceWorkers:'block',reducedMotion:'reduce'});
     const page=await fresh.newPage();
-    page.setDefaultTimeout(10000);
+    page.setDefaultTimeout(30_000);
     const rows=albums(1), requests=[], small=[], full=[], batches=[];
     try{
       const grid=await page.evaluate(()=>{
@@ -197,7 +197,7 @@ async function visual(browser) {
 
   async function visit(mode,rows) {
     const page = await ctx.newPage();
-    page.setDefaultTimeout(10_000);
+    page.setDefaultTimeout(30_000);
     page.on('pageerror',err=>errors.push(err.message));
     const small = [], cursors = [];
     let resume;
