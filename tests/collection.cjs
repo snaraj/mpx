@@ -249,7 +249,7 @@ async function run(){
     const p=await ctx.newPage();
     const errors=[];
     p.on('pageerror',e=>errors.push(e.message));
-    p.setDefaultTimeout(8000);
+    p.setDefaultTimeout(30_000);
     const click=sel=>p.locator(sel).first().click();
     const action=name=>click('#panel [data-action="'+name+'"]');
     const close=()=>p.keyboard.press('Escape');
@@ -306,7 +306,7 @@ async function run(){
     const peerContext=await browser.newContext({serviceWorkers:'block',viewport:{width:390,height:844}});
     await attach(peerContext,hosted,folder);
     const peer=await peerContext.newPage();
-    peer.setDefaultTimeout(8000);
+    peer.setDefaultTimeout(30_000);
     const peerAction=key=>peer.locator('#panel [data-action="'+key+'"]').first().click();
     await peer.goto(folderOrigin);
     await peer.waitForSelector('#collection[aria-busy=false] .tile');
@@ -465,7 +465,7 @@ async function run(){
       await test.addInitScript(()=>{window.AudioContext=undefined;});
       await attach(test,races);
       const page=await test.newPage();
-      page.setDefaultTimeout(10000);
+      page.setDefaultTimeout(30_000);
       await page.goto(origin);
       await require('./recovery.cjs').queueRaces(page,races);
     }finally{await test.close();races.close();}

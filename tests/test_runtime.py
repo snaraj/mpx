@@ -585,7 +585,8 @@ class PrivateDaemon(unittest.TestCase):
             try:
                 first = self.enterContext(runtime._client(self.root, 2))
                 break
-            except (FileNotFoundError, ConnectionRefusedError):
+            except (FileNotFoundError, ConnectionRefusedError, PermissionError):
+                # The socket exists for a moment before it becomes private.
                 if self.process.poll() is not None or time.monotonic() >= deadline:
                     self.fail('Daemon did not accept the first client')
                 time.sleep(0.01)

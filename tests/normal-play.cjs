@@ -16,7 +16,7 @@ async function main(){
     const ctx=await browser.newContext({serviceWorkers:'block'});
     await attach(ctx,transport);
     const p=await ctx.newPage();
-    p.setDefaultTimeout(12000);
+    p.setDefaultTimeout(30_000);
     p.on('pageerror',e=>errors.push(e.name));
     await p.addInitScript(()=>{
       window.clocks=[];

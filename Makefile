@@ -3,7 +3,8 @@
 check:
 	python3 -IB tools/check.py
 
-ci: check chart integration
+ci:
+	python3 -IB tools/check.py --ci
 
 chart:
 	deploy/verify.sh

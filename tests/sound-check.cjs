@@ -1,4 +1,5 @@
 'use strict';
+const assert=require('node:assert/strict');
 const {chromium,webkit}=require('playwright');
 const {childEnv}=require('../tools/client.cjs');
 async function check(engine){
@@ -13,6 +14,9 @@ async function check(engine){
     }
   }finally{await browser.close();}
 }
-(async()=>{for(const engine of [chromium,webkit])await check(engine);})().catch(e=>{
+// Name one engine to run it alone, so both can run side by side.
+const engines=[chromium,webkit].filter(e=>process.argv.length<3||process.argv.includes(e.name()));
+assert.ok(engines.length,'Unknown browser engine');
+(async()=>{for(const engine of engines)await check(engine);})().catch(e=>{
   console.error(e);process.exitCode=1;
 });

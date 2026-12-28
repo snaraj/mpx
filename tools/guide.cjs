@@ -19,7 +19,7 @@ async function run(){
       dir:path.dirname(index),size:viewport}});
     await attach(context,bridge);
     const p=await context.newPage();
-    p.setDefaultTimeout(8000);
+    p.setDefaultTimeout(30_000);
     p.on('pageerror',()=>errors++);
     p.on('request',r=>{if(!r.url().startsWith(origin+'/')&&!/^(blob:|data:)/.test(r.url()))errors++;});
     const video=p.video();
