@@ -18,6 +18,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+pub mod display;
 const MAX_ART: usize = 8 << 20;
 const MAX_ROW: usize = 4 << 20;
 const MAGIC: &[u8] = b"MPXIDX02";
