@@ -11,7 +11,8 @@ Its package name is `local.mpx.portable`. The launcher shows the standard
 1. Install a signed APK from a trusted build. Open **MPX** and tap **Choose files**.
 2. Use the system document picker to select local tracks. Long-press to select
    several files, including optional JPEG, PNG or WebP covers. Choose up to
-   1,024 files per selection. This picker does not import folders or retain
+   1,024 files per selection. Drag and drop is unavailable in the Android app.
+   This picker does not import folders or retain
    relative folder paths. File availability depends on the provider's MIME types.
 3. Tap a track to start. Use **+** to queue another. WebView and device codec
    support determine which formats work. Keep the app in the foreground.
