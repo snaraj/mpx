@@ -422,7 +422,8 @@ function mediaControls(){
   window.addEventListener('pagehide',()=>{
     away=true;
     clear();
-    if(nativeAttempt?.timer!=null)pause();
+    // A timer can already have fired while play() is still unsettled.
+    if(nativeAttempt)pause();
   });
   window.addEventListener('pageshow',()=>{away=false;preference();});
   audio.addEventListener('ratechange',()=>{if(mediaURL)sync();});
@@ -495,12 +496,15 @@ function playNative(){
     attempt.timer=null;
     sound.media();
     audio.play().then(()=>{
-      if(attempt===nativeAttempt&&!audio.paused&&!audio.ended&&!audio.error)platform.sync(true);
+      if(attempt!==nativeAttempt)return;
+      nativeAttempt=null;
+      if(!audio.paused&&!audio.ended&&!audio.error)platform.sync(true);
     },error=>{
       // Even on the same URL a newer play may already have succeeded.
-      if(attempt!==nativeAttempt||error.name==='AbortError')return;
+      if(attempt!==nativeAttempt)return;
       retireNative();
       playRequested=false;
+      if(error.name==='AbortError')return;
       platform.reset();
       controls();
       notify(error.name==='NotAllowedError'?'Press Play to begin.':'This browser could not play the file. Check the format or reopen your music.');
@@ -533,7 +537,7 @@ function start(t,sequence=t.release.tracks,restoreAt=null){
   controls();
 }
 function pause(){
-  if(!wantsPlay())return;
+  if(paused()&&!nativeAttempt)return;
   platform.sync();
   playRequested=false;
   if(engine.active){
@@ -542,9 +546,10 @@ function pause(){
     controls();
     checkpointPlayback();
   }else{
+    const queued=nativeAttempt?.timer!=null;
     retireNative();
     pausedAt=performance.now();
-    if(!audio.paused)sound.pause();
+    if(!queued)sound.pause();
     controls();
     platform.sync();
   }

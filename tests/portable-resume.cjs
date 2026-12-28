@@ -121,6 +121,21 @@ async function interruptions(page){
     expect(session.metadata?.title==='First'&&session.playbackState==='playing'&&
       document.querySelector('#notice').hidden,'Stale rejection reset a newer play');
 
+    dispatchEvent(new Event('pagehide'));
+    dispatchEvent(new Event('pageshow'));
+    expect(!paused,'Page departure interrupted settled playback');
+    pending();
+    timers.at(-1).fn();
+    expect(!paused,'Queued resume never began');
+    dispatchEvent(new Event('pagehide'));
+    const stopped=paused;
+    calls.at(-1).reject({name:'NotAllowedError'});
+    await Promise.resolve();
+    dispatchEvent(new Event('pageshow'));
+    expect(stopped&&paused,'Unsettled resume survived page departure');
+    expect(document.querySelector('#notice').hidden,'Late departure error was shown');
+    now+=500;
+    toggle();
     let late=pending();
     session.actions.play();
     expect(!timers.at(-1).cancelled&&paused&&session.playbackState==='paused','Repeated Play changed intent');
@@ -138,6 +153,15 @@ async function interruptions(page){
     expect(document.querySelector('#notice').textContent==='Press Play to begin.','Missing retry prompt');
     toggle();
     expect(!paused,'Retry lost its gesture');
+    const retry=calls.at(-1);
+    dispatchEvent(new Event('pagehide'));
+    dispatchEvent(new Event('pageshow'));
+    expect(paused,'Unsettled first play survived page departure');
+    now+=500;
+    toggle();
+    retry.resolve();
+    await Promise.resolve();
+    expect(!session.metadata&&!paused,'Departed play published metadata for a newer request');
     late=pending();
     toggle();
     late();
