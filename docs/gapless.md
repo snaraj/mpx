@@ -51,6 +51,26 @@ Scheduling uses a rolling six-second PCM window plus a decoded block.
 At stereo 192 kHz, six seconds of Float32 samples take about 8.8 MiB.
 Compressed data, browser and decoder overhead are additional.
 
+## Rendering on an offline audio clock
+
+An accelerated Web Audio render can finish while the decoder is still
+refilling the six-second window. In WebKit, keeping a buffer source or its
+completion listener alive in JavaScript can also insert silent blocks in
+one stream while another on the same clock remains exact.
+
+With an `OfflineAudioContext`, MPX pauses the render at the beginning of
+the quantum containing a block's first frame. It submits the buffer with
+its original start time and offset, then lets the graph own the source.
+At the first boundary after the last sample, MPX releases the queued frames
+and waits for any refill before resuming. A final partial quantum uses the
+context's completion event. Cancellation removes pending work and
+disconnects the active output. These pauses cost render time without
+adding frames to the signal.
+
+Ordinary playback, including playback from saved files, uses a running
+`AudioContext`. It keeps native stop and completion handlers. Accelerated
+renders cannot establish what a physical audio device played.
+
 ## Reproduce the checks
 
 Run `make integration` with the [test prerequisites](ci.md). The suite uses
@@ -61,7 +81,12 @@ existing recordings, isolated browser storage and silent or muted rendering.
   edits, late reads, cancellations, interruptions and lease expiry.
 - `tests/queue-store.cjs` checks transient reuse and persistent copy isolation.
 - `tests/gapless.cjs` and `tests/queue-player.cjs` check joins against
-  independently decoded PCM through the graphical player.
+  independently decoded PCM through the graphical player. Run
+  `node tests/gapless.cjs --browser` for the focused offline regression
+  in Chromium and, on macOS, WebKit. It compares both channels at the
+  original frame indices, including sparse markers, dense audio, a slow
+  refill and a cancelled read. A deliberate 128-frame delay must fail the
+  sample comparison.
 - `tests/normal-play.cjs` checks ordinary playback, remote controls, handoff
   and disconnected playback against a disposable Rust catalog.
 - `tests/portable.cjs` checks the standalone player, including its queue.

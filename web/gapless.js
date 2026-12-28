@@ -354,9 +354,89 @@ export async function prepare(context,tracks,read,signal){
   return {...layout,buffer};
 }
 
+// Offline rendering can outrun ended events. Stop the offline clock at a
+// render boundary and run all the jobs for that quantum together. Adjacent
+// blocks (especially short tails) can share a boundary across occurrences.
+const offlineJobs=new WeakMap();
+function offlineAt(ctx,frame,callback,fail){
+  let jobs=offlineJobs.get(ctx);
+  if(!jobs)offlineJobs.set(ctx,jobs=new Map());
+  const last=frame>=ctx.length;
+  if(last)frame=ctx.length;
+  let batch=jobs.get(frame);
+  if(!batch){
+    batch=new Set();
+    jobs.set(frame,batch);
+    // Only one suspension can be reserved per quantum. The last partial
+    // quantum cannot be suspended, so use the context's completion event.
+    const ready=last?new Promise(resolve=>ctx.addEventListener('complete',resolve,{once:true})):
+      ctx.suspend(frame/ctx.sampleRate);
+    ready.then(async()=>{
+      jobs.delete(frame);
+      try{
+        // Release every block due here before waiting on a shared refill.
+        const pending=[];
+        for(const job of batch){
+          try{pending.push(job.callback());}catch(error){job.fail(error);}
+        }
+        await Promise.all(pending);
+      }finally{
+        if(!last)await ctx.resume();
+      }
+    }).catch(error=>{
+      jobs.delete(frame);
+      for(const job of batch)job.fail(error);
+    });
+  }
+  const job={callback,fail};
+  batch.add(job);
+  return ()=>batch.delete(job);
+}
+
+// In WebKit an offline buffer source with a JS handle or ended listener
+// can emit whole silent quanta. Let the graph own its PCM and keep only
+// a cancellable output. A cancelled future block never enters the graph.
+function submitOffline(ctx,buffer,output,at,offset){
+  const pcm=ctx.createBufferSource();
+  pcm.buffer=buffer;
+  pcm.connect(output);
+  pcm.start(at,offset);
+}
+function playbackSource(ctx,buffer,fail){
+  if(typeof ctx.startRendering!=='function'){
+    const node=ctx.createBufferSource();
+    node.buffer=buffer;
+    return node;
+  }
+  const quantum=ctx.renderQuantumSize||128;
+  const output=ctx.createGain();
+  let cancelStart,cancelEnd;
+  function disconnect(){
+    cancelStart?.();
+    cancelEnd?.();
+    output.disconnect();
+  }
+  // Round only the control boundaries. Keep the original sample-accurate
+  // start and offset inside the quantum, even across a short final block.
+  const control={
+    connect(target){output.connect(target);},
+    disconnect,stop:disconnect,
+    start(at,offset=0){
+      const rate=ctx.sampleRate,first=Math.round(at*rate);
+      const end=first+buffer.length-Math.round(offset*rate);
+      if(first>=ctx.length)return;
+      cancelStart=offlineAt(ctx,Math.floor(first/quantum)*quantum,
+        ()=>submitOffline(ctx,buffer,output,at,offset),fail);
+      if(end<=ctx.length)cancelEnd=offlineAt(ctx,Math.ceil(end/quantum)*quantum,
+        ()=>control.onended?.(),fail);
+    }
+  };
+  return control;
+}
+
 // The UI clock is derived from the audio clock, never the reverse. Replace
 // sources only on a manual seek or resume. A stale ended event has no authority.
-export function timeline(context,program,target,ended){
+export function timeline(context,program,target,ended,failed=error=>{throw error;}){
   const {rate,frames,entries,buffer}=program;
   let source=null,base=0,when=0,closed=false;
   function position(){
@@ -381,8 +461,11 @@ export function timeline(context,program,target,ended){
   }
   function play(at=context.currentTime+0.025){
     if(closed||source)return;
-    const node=context.createBufferSource();
-    node.buffer=buffer;
+    const node=playbackSource(context,buffer,error=>{
+      if(node!==source||closed)return;
+      pause();
+      failed(error);
+    });
     node.connect(target);
     node.onended=()=>{
       if(node!==source||closed)return;
@@ -504,6 +587,7 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
     base=position();
     run=null;
     old.abort.abort();
+    old.refilled?.();
     budget.queued-=old.queued;
     budget.wake?.();
     for(const node of old.nodes){
@@ -541,15 +625,19 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
   function schedule(r,{planes,frames:count}){
     const buffer=context.createBuffer(channels,count,rate);
     for(let c=0;c<channels;c++)buffer.getChannelData(c).set(planes[c].subarray(0,count));
-    const node=context.createBufferSource();
-    node.buffer=buffer;
+    const node=playbackSource(context,buffer,error=>{
+      if(run!==r)return;
+      closed=true;
+      pause();
+      failed(error);
+    });
     const through=r.tail+count;
     node.onended=()=>{
       if(run!==r||!r.nodes.delete(node))return;
       try{node.disconnect();}catch{}
       r.queued-=count;
       budget.queued-=count;
-      budget.wake?.();
+      const refill=budget.wake?.();
       // Settle the budget before a drain can stop this run. A source can
       // finish before currentTime catches up. Keep the earliest completion
       // bound until its prefix has been fully observed.
@@ -558,11 +646,12 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
         const at=performance.now();
         const pending=part=>part&&Math.min(part.tail,prior)>(part.seen??part.origin);
         if(pending(r)||pending(r.previous))link.drain();
-        if(run!==r)return;
+        if(run!==r)return refill;
         if(!pending(r)&&!pending(r.previous))r.endedAt=at;
       }
       r.completed=Math.max(r.completed??0,through);
       finish(r);
+      return refill;
     };
 
     node.connect(target);
@@ -606,9 +695,18 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
         // Hold at most one decoded block beyond the scheduled window.
         // Completion frees space; it never selects or starts a track.
         while(budget.queued+count>limit){
-          await new Promise(resolve=>{budget.wake=resolve;});
+          r.refilled?.();
+          await new Promise(resolve=>{
+            budget.wake=()=>{
+              budget.wake=null;
+              resolve();
+              // A running clock never waits for decoding. An offline clock
+              // can wait for the next full window, EOF, failure or pause.
+              if(run===r&&typeof context.startRendering==='function')
+                return new Promise(done=>{r.refilled=done;});
+            };
+          });
           if(run!==r)return;
-          budget.wake=null;
         }
         schedule(r,block);
         if(run!==r)return;
@@ -630,7 +728,7 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
       // Let verified sources drain. Pause or skip discards this run's error.
       r.failure={error};
       finish(r);
-    });
+    }).finally(()=>r.refilled?.());
   }
   function jump(frame){
     if(closed||!Number.isFinite(frame))return;
