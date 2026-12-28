@@ -539,7 +539,7 @@ async function withPlayer(browser,bridge,exercise){
   try{
     await attach(ctx,bridge);
     const page=await ctx.newPage(),errors=[];
-    page.setDefaultTimeout(12000);
+    page.setDefaultTimeout(30_000);
     page.on('pageerror',e=>errors.push(e.name));
     await page.addInitScript(silentOutput);
     await page.goto(origin);

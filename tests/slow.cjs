@@ -16,7 +16,7 @@ async function slowReader(browser,args){
   try{
     await attach(ctx,bridge);
     const p=await ctx.newPage();
-    p.setDefaultTimeout(8000);
+    p.setDefaultTimeout(30_000);
     const errors=[];
     p.on('pageerror',e=>errors.push(e.message));
     await p.goto(origin);await p.waitForSelector('.tile');

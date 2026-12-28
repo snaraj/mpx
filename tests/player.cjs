@@ -40,7 +40,7 @@ async function exercise() {
       const reason=req.failure()?.errorText;
       if(reason!=='net::ERR_ABORTED'&&!bridge.offline)errors.push([url.protocol,url.host,url.pathname.split('/')[1],reason]);
     });
-    page.setDefaultTimeout(18000);
+    page.setDefaultTimeout(30_000);
   };
   try{
     await require('./visual.cjs').visual(browser);

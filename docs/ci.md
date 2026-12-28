@@ -91,7 +91,9 @@ After the native tests, the gate runs one process per Python test module. In
 index, queue and browser. Steps that depend on each other share a lane and keep
 their order. Every step prints its name, result, time and complete output in one
 piece. The first failure stops further steps and fails the gate after the
-running ones end. Steps keep their deadlines. The two browser engines of the
+running ones end. Steps keep their deadlines. In the browser suites a page load,
+click or wait counts as a hang after 30 seconds. Limits that are part of a check,
+such as an expiring lease, are set where they are checked. The two browser engines of the
 sound suite now have two minutes each instead of two minutes together.
 
 A lane needs about one processor and 1 GiB. The gate starts at most one lane

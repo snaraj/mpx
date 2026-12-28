@@ -60,7 +60,7 @@ async function touchGuide(browser){
     await attach(ctx,bridge);
     await ctx.addInitScript(guardOutput);
     const page=await ctx.newPage();
-    page.setDefaultTimeout(5000);
+    page.setDefaultTimeout(30_000);
     await page.goto(origin);
     await page.tap('#settings');
     const initial=await page.evaluate(()=>localStorage.getItem('mpx.sound.v1'));
@@ -100,7 +100,7 @@ async function collectionScope(browser){
     await attach(ctx,bridge);
     await ctx.addInitScript(guardOutput);
     const page=await ctx.newPage();
-    page.setDefaultTimeout(10000);
+    page.setDefaultTimeout(30_000);
     const sheet=page.locator('#soundSheet'),keep=sheet.locator('#historyKeep');
     const button=name=>sheet.getByRole('button',{name,exact:true});
     async function open(scope){
@@ -260,7 +260,7 @@ async function run(browser){
     });
     await context.addInitScript(guardOutput);
     const page=await context.newPage();
-    page.setDefaultTimeout(10000);
+    page.setDefaultTimeout(30_000);
     page.on('pageerror',e=>errors.push(e.name));
     const settings=page.locator('button#settings');
     const sheet=page.locator('dialog#soundSheet');
