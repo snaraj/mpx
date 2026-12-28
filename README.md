@@ -1,14 +1,19 @@
-# MPX 0.4.0
-
-MPX plays music you own. Browse by sleeve, compare editions, follow the
-credits and keep a verified copy for a trip. This guide covers the
-development tree. Private preview builds vary. Check
-[what your build includes](docs/release.md#choose-a-download).
+<div align="center">
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/icon/wizard-night.gif">
-  <img src="docs/icon/wizard-day.gif" width="128" height="128" alt="The MPX wizard with musical notes drifting from his pipe.">
+  <img src="docs/icon/wizard-day.gif" width="96" height="96" alt="The MPX wizard with musical notes drifting from his pipe.">
 </picture>
+
+# MPX 0.4.0
+
+Browse your music by sleeve, compare editions and keep verified copies offline.
+
+**[Portable](docs/portable.md)** · [Mac](docs/macos.md) · [Android](docs/android.md) · [Index a folder](#start-with-a-music-folder) · [Builds and guides](docs/release.md#choose-a-download)
+
+</div>
+
+This guide covers the development tree. Private previews vary by build.
 
 | Where is your music? | Start here |
 | --- | --- |
@@ -18,8 +23,8 @@ development tree. Private preview builds vary. Check
 
 Portable starts in **Session only**. Reloading clears the selection.
 On your own device, choose **Keep offline**, then **Save on this device**.
-Wait for **Saved in this browser**. For screenshots and the silent
-walkthrough, open `index.html` in your [guide ZIP](docs/release.md#optional-linux-image-and-illustrated-guide).
+Wait for **Saved in this browser**. For a silent tour of the player,
+open `index.html` in your [guide ZIP](docs/release.md#optional-linux-image-and-illustrated-guide).
 The [source template](docs/guide.html) omits release captures.
 
 ## Start with a music folder
