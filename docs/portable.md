@@ -20,9 +20,11 @@ This build delivers a standalone HTML file. The [Android build](android.md) is a
    Use **+** beside any song to queue it, including repeats. In **Up next**,
    tap the arrows to reorder, **×** to remove or a title to play it now.
    Queued songs take priority over normal track order.
-4. Browsers with Media Session support can show the title, artist and cover
-   on the lock screen. Supported actions include play, pause, stop, skip and
-   seek. The phone controls which actions appear and when to suspend playback.
+4. For headset or lock-screen controls, turn on **Settings → Devices →
+   System playback controls** and start playback. This is off by default.
+   [Track details](media-controls.md#privacy) such as title, artist and album
+   may be visible to others. MPX sends no artwork. Available controls vary
+   by browser and device.
 
 ### Keep an offline copy
 
