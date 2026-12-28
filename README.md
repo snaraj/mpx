@@ -19,7 +19,7 @@ This guide covers the development tree. Private previews vary by build.
 
 | Where is your music? | Start here |
 | --- | --- |
-| Files on this device | Open [MPX Portable](docs/portable.md) in a browser, select **Choose files**, then a track and **Play**. |
+| Files on this device | Open [MPX Portable](docs/portable.md) in a browser. Use **Choose files**, then tap a track to play it. |
 | A folder on a Mac | Open the [standalone app](docs/macos.md#start-without-private-configuration) and select the folder. A configured app opens its existing library. |
 | An indexed collection | [Build an index](#start-with-a-music-folder) or use an existing [private library](docs/project.md). |
 
@@ -78,11 +78,13 @@ $index = Join-Path $env:LOCALAPPDATA "MPX-library"
 Run the same index command after adding music. Keep both folders local.
 MPX refuses network shares, junctions, linked recordings and state shared
 with other users. If a reader holds a file open and the rescan fails, close
-that reader and repeat the scan. The host uses private pipes. It starts no
-network service. See the [native folder test](docs/ci.md#native-folder-host)
-for a playback check with synthetic data.
+that reader and repeat the scan. The host opens no player or
+network service. The [native folder test](docs/ci.md#native-folder-host)
+checks rescans and reads synthetic recordings over private pipes.
 
 ## First listen in the indexed player
+
+Open the [Mac app](docs/macos.md) or a [private library](docs/project.md).
 
 1. Choose an album and **Play**. By keyboard, press **Tab** to reveal
    **Skip to results**, then **Enter**. Tab between sleeves. Press **Enter**
@@ -134,9 +136,9 @@ supported yet. Recognizing a file, decoding it and measuring sound at a
 | --- | --- |
 | Verified on emulators | [Android](docs/android.md) opened the local player on cold start and after a forced stop on four ARM64 images with [WebView 124](https://github.com/snaraj/mpx/issues/146#issuecomment-8138687643) and [149](https://github.com/snaraj/mpx/issues/146#issuecomment-8139314083) at `cee7299`. Both starts passed on all four images. |
 | Tested on one phone | [MPX Client](https://github.com/snaraj/mpx-client) build 12 showed a tappable album [1.405 s after the request to reopen it on an iPhone](https://github.com/snaraj/mpx-client/issues/102#issuecomment-8147652669). The return test included automation time and used an existing pairing. It did not play audio. |
-| In progress | [Cover previews and performer credits](https://github.com/snaraj/mpx/issues/118) for the phone library. [Independent phone streaming](https://github.com/snaraj/mpx/issues/37) is still blocked. |
-| Planned | [Pair a new desktop library over Wi-Fi](https://github.com/snaraj/mpx/issues/148), then [reconnect across networks](https://github.com/snaraj/mpx/issues/149). |
-| Deferred | [Automatic backup recovery](https://github.com/snaraj/mpx/issues/68) and [uninterrupted playback during rescans](https://github.com/snaraj/mpx/issues/69) are outside this alpha. |
+| In progress | [Phone cover previews and performer credits](https://github.com/snaraj/mpx/issues/118), [first pairing over Wi-Fi](https://github.com/snaraj/mpx/issues/148) and [keeping playback responsive during rescans](https://github.com/snaraj/mpx/issues/69). |
+| Planned | [Reconnect across networks](https://github.com/snaraj/mpx/issues/149). [Independent phone streaming](https://github.com/snaraj/mpx/issues/37) remains blocked. |
+| Deferred | [Recurring backup checks and restore tests](https://github.com/snaraj/mpx/issues/68) are outside this alpha. |
 | Unsupported | Public sharing links. Hosted libraries require authorized access. |
 
 See the [live roadmap](https://github.com/snaraj/mpx/issues/61) for changes since this revision.
