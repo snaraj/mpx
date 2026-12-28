@@ -38,6 +38,8 @@ def room(path):
 
 def _decode_room(data):
     payload = json.loads(data)
+    # A restored transport database cannot attest a collection.
+    payload.pop('collection', None)
     payload.setdefault('occurrence', 0)  # Rooms saved before occurrence tracking.
     return payload
 
@@ -330,7 +332,7 @@ def _observe(observer, request, error, result, response_bytes):
     observer(op, action, error, read_bytes, response_bytes)
 
 
-def serve(db, channel, source=sys.stdin.buffer, output=sys.stdout, *, observer=None):
+def serve(db, channel, source=sys.stdin.buffer, output=sys.stdout, *, observer=None, collection=None):
     while True:
         line = source.readline(65537)
         if not line:
@@ -341,6 +343,13 @@ def serve(db, channel, source=sys.stdin.buffer, output=sys.stdout, *, observer=N
                 raise ValueError
             request = json.loads(line)
             result = handle(db, channel, request)
+            # Only the desktop launcher can attest its private snapshot. Never
+            # infer a scope from caller data, a regular connection or a backup.
+            if (collection is not None and request.get('collection') is True
+                    and request['op'] in ('search', 'detail', 'state')):
+                label = collection()
+                if label:
+                    result['collection'] = label
             encoded = json.dumps({'ok':True,'result':result},allow_nan=False,separators=(',',':'))
         except (TypeError,ValueError,KeyError,OverflowError,RecursionError,sqlite3.ProgrammingError):
             error = 'invalid'

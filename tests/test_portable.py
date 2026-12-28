@@ -1,5 +1,7 @@
 """Exercise a disposable MPX folder, with header-only fixtures and no network."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import importlib.util
 import json
 import os
@@ -95,6 +97,170 @@ class PortableTests(unittest.TestCase):
             self.assertEqual(marker.read_bytes(), b'preserve')
         self.assertEqual(len(list((private / 'profiles').iterdir())), 2)
         self.assertEqual(len(list((private / 'portable').iterdir())), 2)
+
+    def request(self, op='search', **options):
+        line = json.dumps(dict(op=op, collection=True, **options)).encode() + b'\n'
+        reply = self.run_cli('--serve', '--', self.music, stdin=line)
+        return json.loads(reply.stdout)['result']
+
+    def index(self):
+        self.run_cli('--index-only', self.music)
+        return next((self.app / '.local/portable').glob('*/catalog.sqlite'))
+
+    def test_record_only_from_verified_generation(self):
+        db = self.index()
+        first = self.request()
+        if sys.platform != 'darwin' or not hasattr(sqlite3.Connection, 'deserialize'):
+            self.assertNotIn('collection', first)
+            return
+        label = first['collection']
+        self.assertRegex(label, '^[0-9a-f]{64}$')
+        track = first['items'][0]['id']
+        self.assertEqual(self.request('detail', track=track, prepare=True)['collection'], label)
+        self.assertEqual(self.request('state')['collection'], label)
+        self.assertNotIn('collection', json.loads(self.run_cli('--serve', self.music,
+                         stdin=b'{"op":"search"}\n').stdout)['result'])
+        old = db.read_bytes()
+        old_marker = portable.marker_for(db).read_bytes()
+        (self.music / 'new.wav').write_bytes(HEADER)
+        self.index()
+        self.assertEqual(self.request()['collection'], label)
+        self.assertEqual(len(self.request()['items']), 2)
+
+        # Restore the old image in place. Even writing back both old file
+        # contents cannot recreate the previous marker's file identity.
+        db.write_bytes(old)
+        self.assertNotIn('collection', self.request())
+        portable.marker_for(db).write_bytes(old_marker)
+        self.assertNotIn('collection', self.request())
+        self.index()
+        fresh = self.request()['collection']
+        self.assertNotEqual(fresh, label)
+        self.index()
+        self.assertEqual(self.request()['collection'], fresh)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and hasattr(sqlite3.Connection, 'deserialize'),
+                         'macOS snapshot reader')
+    def test_replaced_database_and_marker_never_transfer_consent(self):
+        db = self.index()
+        for path in (db, portable.marker_for(db)):
+            prior = self.request()['collection']
+            replacement = db.with_name('same-bytes')
+            shutil.copy2(path, replacement)
+            replacement.replace(path)
+            self.assertNotIn('collection', self.request())
+            self.index()
+            self.assertNotEqual(self.request()['collection'], prior)
+        backup = db.with_name('backup')
+        with closing(sqlite3.connect(db)) as source, closing(sqlite3.connect(backup)) as dest:
+            source.backup(dest)
+        backup.replace(db)
+        self.assertNotIn('collection', self.request())
+
+    @unittest.skipUnless(sys.platform == 'darwin' and hasattr(sqlite3.Connection, 'deserialize'),
+                         'macOS snapshot reader')
+    def test_swap_back_invalidates_open_snapshot_permanently(self):
+        from mpx import catalog
+        db = self.index()
+        other = db.with_name('replacement')
+        shutil.copy2(db, other)
+        with portable.reader(catalog, db, self.music, locked=True) as (view, current):
+            self.assertIsNotNone(current())
+            before = catalog.lookup(view)
+            parked = db.with_name('parked')
+            db.rename(parked)
+            other.rename(db)
+            db.rename(other)
+            parked.rename(db)
+            self.assertEqual(catalog.lookup(view), before)
+            self.assertIsNone(current())
+            self.assertIsNone(current())
+
+    @unittest.skipUnless(sys.platform == 'darwin' and hasattr(sqlite3.Connection, 'deserialize'),
+                         'macOS snapshot reader')
+    def test_restore_at_marker_publication_cannot_inherit_consent(self):
+        from mpx import catalog
+        db = self.index()
+        old = self.request()['collection']
+        replacement = db.with_name('copy')
+        shutil.copy2(db, replacement)
+        publish = portable.publish
+
+        def restore(*args):
+            replacement.replace(db)
+            publish(*args)
+
+        with mock.patch.object(portable, 'publish', restore), portable.opening(db) as directory:
+            portable.scan_index(catalog, db, self.music, directory)
+        self.assertNotIn('collection', self.request())
+        self.index()
+        self.assertNotEqual(self.request()['collection'], old)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and hasattr(sqlite3.Connection, 'deserialize'),
+                         'macOS snapshot reader')
+    def test_restore_during_response_and_first_snapshot_open(self):
+        from io import BytesIO, StringIO
+        from mpx import catalog, service
+        db = self.index()
+        replacement = db.with_name('copy')
+        parked = db.with_name('previous')
+        shutil.copy2(db, replacement)
+
+        def swap_back():
+            db.rename(parked)
+            replacement.rename(db)
+            db.rename(replacement)
+            parked.rename(db)
+
+        connect = sqlite3.connect
+
+        def swap_while_opening(*args, **kwargs):
+            if args[0] == ':memory:':
+                swap_back()
+            return connect(*args, **kwargs)
+
+        with mock.patch.object(sqlite3, 'connect', swap_while_opening):
+            with portable.reader(catalog, db, self.music, locked=True) as (_, current):
+                self.assertIsNone(current)
+        lookup = catalog.lookup
+
+        def replace_after_lookup(*args):
+            page = lookup(*args)
+            swap_back()
+            return page
+
+        with portable.reader(catalog, db, self.music, locked=True) as (view, current):
+            self.assertTrue(current())
+            output = StringIO()
+            with mock.patch.object(catalog, 'lookup', replace_after_lookup):
+                service.serve(view, None, BytesIO(b'{"op":"search","collection":true}\n'),
+                              output, collection=current)
+            result = json.loads(output.getvalue())['result']
+            self.assertEqual(len(result['items']), 1)
+            self.assertNotIn('collection', result)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and hasattr(sqlite3.Connection, 'deserialize'),
+                         'macOS snapshot reader')
+    def test_concurrent_initial_scan_and_fail_closed_readers(self):
+        from mpx import catalog
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            indices = list(pool.map(lambda _: self.index(), range(4)))
+        self.assertEqual(len(set(indices)), 1)
+        db = indices[0]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            labels = list(pool.map(lambda _: self.request()['collection'], range(4)))
+        self.assertEqual(len(set(labels)), 1)
+        for disabled in (mock.patch.object(portable, 'MAX_IMAGE', 1),
+                         mock.patch.object(portable.sys, 'platform', 'linux'),
+                         mock.patch.object(portable.select, 'kqueue', side_effect=OSError)):
+            with disabled, portable.reader(catalog, db, self.music, locked=True) as (view, current):
+                self.assertIsNone(current)
+                self.assertEqual(len(catalog.lookup(view)['items']), 1)
+        marker = portable.marker_for(db)
+        marker.write_bytes(b'not an MPX file')
+        self.index()
+        self.assertEqual(marker.read_bytes(), b'not an MPX file')
+        self.assertNotIn('collection', self.request())
 
     def test_missing_cancelled_broad_and_unexpected_arguments(self):
         for root in ('', '.', self.music.anchor, self.work, self.app, self.track, self.work / 'missing'):

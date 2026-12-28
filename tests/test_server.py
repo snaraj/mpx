@@ -196,6 +196,11 @@ class ServerTests(TestCase):
     def call(self, op, **params):
         return service.handle(self.db, self.channel, dict(op=op, **params))
 
+    def test_transport_cannot_supply_a_collection_label(self):
+        with self.channel:
+            self.channel.execute("UPDATE transport SET state=json_set(state,'$.collection',?)", ('a'*64,))
+        self.assertNotIn('collection', self.call('state', collection=True))
+
     def test_legacy_restore_never_attaches_consent_to_rows(self):
         self.assertNotIn('collection', self.call('search', collection=True))
         incoming = catalog.connect(self.root.parent/'replacement.sqlite')
