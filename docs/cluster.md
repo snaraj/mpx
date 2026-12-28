@@ -135,6 +135,10 @@ kubectl -n "$NAMESPACE" exec deployment/trial-mpx -c mpx -- \
   /app/mpx scan
 ```
 
+With a changed library the command also waits until the running server has loaded
+the new catalog, about 6 seconds for 100,000 recordings at the default limits.
+Playback and controls continue meanwhile.
+
 Use this playback transport from the existing trusted host. Each client runs
 `proxy` to reach the server managed by PID 1. Pass stdin without a TTY to
 preserve newline-delimited JSON.

@@ -38,6 +38,7 @@ pub fn run(action: &str, dir: &Path) -> Result<()> {
         "serve" => {
             // Standalone catalogs can refer to a media root outside the volume.
             let engine = open(dir)?;
+            engine.stay_ready();
             frames(
                 io::stdin().lock(),
                 io::stdout().lock(),

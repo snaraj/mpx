@@ -11,6 +11,8 @@ use crate::{
 };
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
@@ -21,6 +23,7 @@ use std::{
 const MAX_ART: usize = 8 << 20;
 const MAX_ROW: usize = 4 << 20;
 const MAGIC: &[u8] = b"MPXIDX02";
+const CATALOG: &str = "library.mpx";
 const BAD: &str = "invalid";
 pub fn string<'a>(v: &'a V, k: &str) -> Result<&'a str> {
     v.get(k).and_then(V::as_str).ok_or(BAD)
@@ -674,10 +677,11 @@ impl Index {
 impl Snapshot {
     fn read(
         dir: &Path,
+        name: &str,
         expected: Option<&str>,
         mut visit: impl FnMut(u64, usize, Arc<str>, &V, &V) -> Result<()>,
     ) -> Result<Self> {
-        let file = private_file(&dir.join("library.mpx"))?;
+        let file = private_file(&dir.join(name))?;
         let m = file.metadata().map_err(|_| IO)?;
         #[cfg(unix)]
         let initial = signature(&m);
@@ -784,9 +788,18 @@ impl Index {
         self.file.reader(&self.stamp)
     }
     fn read(dir: &Path, expected: Option<&str>) -> Result<Self> {
+        Self::load(dir, CATALOG, expected, || {})
+    }
+    fn load(
+        dir: &Path,
+        name: &str,
+        expected: Option<&str>,
+        mut pause: impl FnMut(),
+    ) -> Result<Self> {
         let mut rows = Vec::new();
         let mut vocab = Vocabulary::default();
-        let mut snapshot = Snapshot::read(dir, expected, |offset, seq, id, item, data| {
+        let mut snapshot = Snapshot::read(dir, name, expected, |offset, seq, id, item, data| {
+            pause();
             // Never consult a writable digest cache or prepare a missing
             // hash in a publisher-owned view.
             if expected.is_some() && !hex(string(data, "sha256")?, 64) {
@@ -1671,7 +1684,7 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
     let mut folders = Vocabulary::default();
     let mut sidecars = HashMap::new();
     let mut high = 0;
-    let old = match Snapshot::read(dir, None, |offset, seq, id, item, data| {
+    let old = match Snapshot::read(dir, CATALOG, None, |offset, seq, id, item, data| {
         // Require the same projection fields as the reader, even on a no-op.
         string(item, "words")?;
         for field in SEARCH[..6].iter().copied().chain(["release"]) {
@@ -1815,6 +1828,11 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
         out.seek(SeekFrom::Start(pos)).map_err(|_| IO)?;
         out.write_all(&(scanner.count as u64).to_le_bytes())
             .map_err(|_| IO)?;
+        // Readers now load this catalog next to their old one, perhaps in the
+        // same container. Do not hold the lookups of this scan meanwhile.
+        scanner.paths = HashMap::new();
+        scanner.sidecars = HashMap::new();
+        scanner.absent = HashMap::new();
         Ok(())
     })?;
     eprintln!(
@@ -1828,6 +1846,100 @@ pub struct Engine {
     dir: PathBuf,
     current: Mutex<Arc<Index>>,
     loading: Mutex<()>,
+    #[cfg(unix)]
+    ahead: Arc<Ahead>,
+}
+/// Loads a waiting catalog while requests still use the published one.
+#[cfg(unix)]
+#[derive(Default)]
+struct Ahead {
+    next: Mutex<Option<Index>>,
+    retired: Mutex<Vec<Arc<Index>>>,
+}
+#[cfg(unix)]
+impl Ahead {
+    fn watch(ahead: &std::sync::Weak<Self>, dir: &Path) {
+        let mut lock = None;
+        let mut tried: Option<(String, Instant)> = None;
+        while let Some(ahead) = ahead.upgrade() {
+            // The last holder of an index pays for freeing it, about 100 ms for
+            // 100,000 rows on a small server. Never leave that to a request.
+            let unused = ahead.retired.lock().map(|mut all| {
+                let (unused, used) = std::mem::take(&mut *all)
+                    .into_iter()
+                    .partition::<Vec<_>, _>(|i| Arc::strong_count(i) == 1);
+                *all = used;
+                unused
+            });
+            for index in unused.into_iter().flatten().filter_map(Arc::into_inner) {
+                index.free();
+            }
+            let waiting = private_file(&dir.join(NEXT)).and_then(|f| stamp(&f)).ok();
+            match (waiting, &tried) {
+                (Some(new), last) if last.as_ref().is_none_or(|(old, _)| *old != new) => {
+                    // An invalid candidate is refused again once published.
+                    ahead.keep(Index::load(dir, NEXT, None, pace()).ok());
+                    tried = Some((new, Instant::now()));
+                    lock = None;
+                }
+                // The scan was interrupted. Do not hold a second index for it.
+                (Some(_), Some((_, since))) if since.elapsed() > READERS => ahead.keep(None),
+                (Some(_), _) => {}
+                (None, _) => {
+                    let now = catalog_stamp(dir);
+                    if tried.take().is_some() && !ahead.waits_for(&now) {
+                        ahead.keep(None);
+                    }
+                    if lock.is_none() {
+                        lock = crate::storage::reading(dir).ok();
+                    }
+                }
+            }
+            drop(ahead);
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    fn waits_for(&self, catalog: &Result<String>) -> bool {
+        self.next.lock().is_ok_and(|next| {
+            next.as_ref()
+                .is_some_and(|i| catalog.is_ok() && stamp(&i.file) == *catalog)
+        })
+    }
+    fn keep(&self, index: Option<Index>) {
+        let old = self
+            .next
+            .lock()
+            .map(|mut next| std::mem::replace(&mut *next, index));
+        drop(old);
+    }
+}
+#[cfg(unix)]
+impl Index {
+    fn free(self) {
+        let mut pause = pace();
+        self.rows.into_iter().for_each(|row| {
+            drop(row);
+            pause();
+        });
+        self.ids.into_iter().for_each(|id| {
+            drop(id);
+            pause();
+        });
+    }
+}
+/// Use at most a third of one processor. A container can have a small limit
+/// that its audio requests share with this work. Pauses are few, because a
+/// system can stretch each one for a process in the background.
+#[cfg(unix)]
+fn pace() -> impl FnMut() {
+    let mut since = Instant::now();
+    move || {
+        let busy = since.elapsed();
+        if busy >= Duration::from_millis(8) {
+            std::thread::sleep(busy * 2);
+            since = Instant::now();
+        }
+    }
 }
 impl Engine {
     pub fn open(dir: &Path) -> Result<Self> {
@@ -1842,7 +1954,55 @@ impl Engine {
             dir: dir.into(),
             current: Mutex::new(Arc::new(index)),
             loading: Mutex::new(()),
+            #[cfg(unix)]
+            ahead: Arc::default(),
         })
+    }
+    /// For a process that keeps serving. Scans wait for it to load a new
+    /// catalog before they publish it. Without this, or on Windows, the first
+    /// request after a scan loads the catalog.
+    pub fn stay_ready(&self) {
+        #[cfg(unix)]
+        {
+            let (ahead, dir) = (Arc::downgrade(&self.ahead), self.dir.clone());
+            let _ = std::thread::Builder::new()
+                .name("catalog".into())
+                .spawn(move || Ahead::watch(&ahead, &dir));
+        }
+    }
+    /// Take the index that was loaded and checked before this publication.
+    /// Its open file keeps the inode in use, and renaming a file changes only
+    /// its change time, the last part of a stamp. Any other difference needs a
+    /// complete load.
+    #[cfg(unix)]
+    fn adopt(&self, old: &Index, seen: &str) -> Result<Option<Arc<Index>>> {
+        let unchanged =
+            |a: &str| a.rsplit_once('/').map(|v| v.0) == seen.rsplit_once('/').map(|v| v.0);
+        // Without the background work a request can still load the catalog.
+        let Ok(mut slot) = self.ahead.next.lock() else {
+            return Ok(None);
+        };
+        // Another request may have taken it while this one waited.
+        let current = Arc::clone(&*self.current.lock().map_err(|_| IO)?);
+        if current.stamp == seen {
+            return Ok(Some(current));
+        }
+        let Some(mut next) = slot.take_if(|next| {
+            unchanged(&next.stamp) && next.root == old.root && next.identity == old.identity
+        }) else {
+            return Ok(None);
+        };
+        next.stamp = seen.into();
+        next.collection = crate::runtime::collection_label(&self.dir, seen, &next.identity).ok();
+        let next = Arc::new(next);
+        let old = std::mem::replace(
+            &mut *self.current.lock().map_err(|_| IO)?,
+            Arc::clone(&next),
+        );
+        if let Ok(mut retired) = self.ahead.retired.lock() {
+            retired.push(old);
+        }
+        Ok(Some(next))
     }
     fn index(&self) -> Result<Arc<Index>> {
         self.active(false)
@@ -1851,11 +2011,16 @@ impl Engine {
         let stamp = || catalog_stamp(&self.dir);
         let current = || self.current.lock().map(|i| Arc::clone(&*i)).map_err(|_| IO);
         let active = current()?;
-        if stamp()? == active.stamp {
+        let seen = stamp()?;
+        if seen == active.stamp {
             return Ok(active);
         }
         if active.published {
             return Err(CHANGED);
+        }
+        #[cfg(unix)]
+        if let Some(next) = self.adopt(&active, &seen)? {
+            return Ok(next);
         }
         // A new request has already seen a different publication. The old
         // snapshot can still name removed recordings, even with a valid hash.
@@ -2256,6 +2421,13 @@ impl Engine {
             .as_ref()
             .map(|_| ())
             .map_err(|e| *e)
+    }
+
+    // (a catalog is loaded ahead, replaced indexes that are not freed yet)
+    #[cfg(unix)]
+    pub(crate) fn ahead(&self) -> (bool, usize) {
+        let next = self.ahead.next.lock().unwrap().is_some();
+        (next, self.ahead.retired.lock().unwrap().len())
     }
 
     // Model a second reader validating a replacement. Release the loader

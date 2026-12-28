@@ -59,6 +59,30 @@ The [baseline issue](https://github.com/snaraj/mpx/issues/33) records measured
 runs and limits. Synthetic engine times exclude real folder scans, metadata
 decoding, file transfers, artwork, client rendering and playback.
 
+## Replacing the catalog during playback
+
+A running server loads a new catalog [before it is published](architecture.md#storage-and-search).
+To check that, a client read 10 ms of a WAV file every 10 ms from `mpx serve`
+while a separate `mpx index` published one more recording. The library had
+100,000 recordings. The table shows the longest time without new audio, as the
+median and range of the runs.
+
+| System | Loaded by the first request | Loaded before publication | Scan without a change |
+| --- | --- | --- | --- |
+| Apple M1 Max | 617 ms (607 to 2,195), 5 runs | 20 ms (13 to 206), 5 runs | 14 ms (12 to 44), 5 runs |
+| Four-core ARM64 Linux, server and scan limited to half a processor and 256 MiB | 3,206 ms (3,114 to 3,232), 3 runs | 63 ms (61 to 65), 6 runs | 62 ms (55 to 63), 4 runs |
+
+The Mac also did other work, which explains its slowest runs. Every byte was
+compared with the file. The scan took 2 seconds longer on the Mac and 6 seconds
+longer on the Linux server. Server memory stayed at 84 MiB, because it held two
+indexes for a moment before too. Server and scan together peaked at 103 MiB on
+Linux.
+
+The web player already holds the current song and the next one. It played on
+without a gap in both cases, also with 1,000,000 recordings. The difference is
+in what it still has to ask for: playing another song, seeking, searching and
+controls, and in clients that read a song while they play it.
+
 ## First filter
 
 The first filter builds the metadata index on demand. On Apple silicon Macs

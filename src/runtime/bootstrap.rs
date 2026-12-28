@@ -268,7 +268,7 @@ pub(crate) fn publish_catalog(
         check(state.is_none() && exists(dir, CATALOG)?)?;
         // Scanning and syncing the candidate leave playback controls free.
         // Serialize only its rename against admission and the room commit.
-        return storage::publish_checked(&dir.join(CATALOG), fill, |parent| {
+        return storage::publish_catalog(&dir.join(CATALOG), fill, |parent| {
             // Lock the directory renameat will use, even if its name changed
             // during the scan. Never acquire a lock in a replacement library.
             let lock = Initialization::lock_parent(parent)?;
