@@ -24,6 +24,16 @@ For a local nightly, use `nightly` and a matching tag in the form `v<VERSION>-ni
 Use the same signed checkout, merge, trusted policy, tag and channel. Ensure the signed annotated tag and verified candidate directory are present. The selector rejects stale main references and mismatched channels.
 
 - **Mac** — Set `MPX_MAC_PREFIX` to an absolute, dedicated, owner-only directory (mode 0700). Run `make update-mac` and reopen the MPX.app link there. The previous build stays alongside it. A configured MPX.app is never replaced. Choose an earlier verified build directly to roll back.
+
+  If the updater stops before selecting the new app, the previous link still
+  works. Rerun the same verified update. A complete build appears in its final
+  directory in one step. A retry checks its signature and contents before
+  reusing it. An interrupted run can leave private temporary files.
+
+  If a previous installer left an empty build directory or an installed copy
+  has changed, the updater refuses to replace it. Keep the original directory
+  for recovery and use a fresh private installation directory for the retry.
+
 - **Server** — Follow the [operator guide](cluster.md) for transport, storage and rollback. Set `MPX_PREVIOUS` to the full revision of the previously approved pin. Run `make update-server` only with a recent recovery proof. It validates the signed pin, checks ancestry and previous image, verifies image staging and applies through the existing restricted operator. Keep the operator pointed at the selected revision after a successful rollout. Stop competing reconciliation before any rollback. Never substitute a moving image tag.
 - **Disable** — Set `MPX_UPDATE_CHANNEL=manual` or remove the invocation from your scheduler. The selected app and the last deployed pin remain active. Reconciliation of that pin is separate from selecting a new release.
 

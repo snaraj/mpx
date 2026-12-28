@@ -97,6 +97,17 @@ def package(meta, number, channel, folder, merge, extras):
     print("Verified package and release notes", meta["tag"], receipt[0])
 
 
+def publish_mac_build(staged, target):
+    """Make the complete version visible at once, never replacing a racing build."""
+    import ctypes
+    rename = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True).renamex_np
+    rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    # Darwin RENAME_EXCL also refuses an empty destination directory.
+    if rename(os.fsencode(staged), os.fsencode(target), 0x00000004):
+        raise OSError(ctypes.get_errno(), "Could not publish the verified Mac build")
+
+
 def install_mac(folder, meta, dest, digest):
     # No system locations or existing MPX.app are overwritten. The selected
     # app is a symlink in the operator's private, dedicated preview directory.
@@ -112,7 +123,9 @@ def install_mac(folder, meta, dest, digest):
         require(re.fullmatch(r"build-[a-f0-9]{64}/MPX\.app", old), "Unknown installation")
     with tempfile.TemporaryDirectory(dir=dest) as tmp:
         tmp = Path(tmp)
-        app = tmp / "MPX.app"
+        staged = tmp / "build"
+        staged.mkdir(mode=0o700)
+        app = staged / "MPX.app"
         # Read only the exact paths verified by the release tool.
         with zipfile.ZipFile(folder / dist.mac_name(meta)) as archive:
             for path in dist.MAC_FILES:
@@ -131,8 +144,7 @@ def install_mac(folder, meta, dest, digest):
                 require((target / "MPX.app" / path).read_bytes() == (app / path).read_bytes(),
                         "Installed release changed")
         else:
-            target.mkdir(mode=0o700)
-            app.rename(target / "MPX.app")
+            publish_mac_build(staged, target)
         pointer = tmp / "selected"
         pointer.symlink_to(name + "/MPX.app")
         os.replace(pointer, link)
