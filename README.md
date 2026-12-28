@@ -1,75 +1,117 @@
-# MPX 0.4.0
+<div align="center">
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/icon/wizard-night.gif">
-  <img src="docs/icon/wizard-day.gif" width="256" height="256" alt="A pixel art wizard in a tall hat. Quavers rise from his pipe, grow and drift apart like smoke.">
+  <img src="docs/icon/wizard-day.gif" width="96" height="96" alt="The MPX wizard with musical notes drifting from his pipe.">
 </picture>
 
-[Five-minute start and illustrated guide](docs/guide.html) · [Updates](docs/updates.md) · [Session CLI](docs/continuity.md#agent-cli) · [Local listener](docs/listener.md) · [Playback options](docs/project.md) · [The wizard](docs/icon.md)
+# MPX 0.4.0
 
-For screenshots and the silent walkthrough, unpack the matching guide ZIP and open index.html. The source template references captures generated at release time.
+Music Library Management and Streaming
 
-MPX is a private music player for collections you own. Pick a sleeve, compare editions, follow the credits, build a playlist or take a verified copy offline. The same Rust program indexes a local folder and serves a private hosted library.
+**[Portable](docs/portable.md)** · [Mac](docs/macos.md) · [Android](docs/android.md) · [Index a folder](#start-with-a-music-folder) · [Builds and guides](docs/release.md#choose-a-download)
 
-To play local files on a phone or computer, open [MPX Portable](docs/portable.md) and select **Choose files**. The [standalone Mac preview](docs/macos.md#start-without-private-configuration) asks for a music folder at first launch. A configured Mac app opens its existing library.
+</div>
 
-Open [Settings](docs/listening-tools.md) to tune this player. Try Warm, compare A and B, or adjust the 31 bands and individual filters. Processing starts off and never edits your recordings.
+This guide covers the development tree. Private previews vary by build.
 
-[Match the level of two profiles](docs/listening-tools.md#compare-the-same-passage), enable [system and headset controls](docs/media-controls.md), or [benchmark your hardware](docs/scale.md) with disposable metadata.
+| Where is your music? | Start here |
+| --- | --- |
+| Files on this device | Open [MPX Portable](docs/portable.md) in a browser, select **Choose files**, then a track and **Play**. |
+| A folder on a Mac | Open the [standalone app](docs/macos.md#start-without-private-configuration) and select the folder. A configured app opens its existing library. |
+| An indexed collection | [Build an index](#start-with-a-music-folder) or use an existing [private library](docs/project.md). |
+
+Portable starts in **Session only**. Reloading clears the selection.
+On your own device, choose **Keep offline**, then **Save on this device**.
+Wait for **Saved in this browser**. For a silent tour of the player,
+open `index.html` in your [guide ZIP](docs/release.md#optional-linux-image-and-illustrated-guide).
+The [source template](docs/guide.html) omits release captures.
 
 ## Start with a music folder
 
-Build with a current stable Rust compiler on macOS or Linux. Choose a private directory outside the media tree for the index. No Cargo registry, Node, Python or database server is needed by the native program.
+From a trusted checkout on macOS or Linux, use Make and stable Rust.
+Set `MUSIC_FOLDER` to your music directory. Keep the private index outside
+the music tree.
 
 ```sh
 umask 077
+export MUSIC_FOLDER="$HOME/Music"
 make native
 .local/mpx-native index "$MUSIC_FOLDER" "$PWD/.local/collection"
-.local/mpx-native open "$PWD/.local/collection"  # macOS
 ```
 
-Repeat the index command after changing the folder. For slow network storage, append `--defer-hash` to postpone full file verification until first use. For a headless check on either system, run
+On macOS, run `.local/mpx-native open "$PWD/.local/collection"`.
+On either system, check for a result without opening a window.
 
 ```sh
 printf '%s\n' '{"op":"search","limit":1}' | .local/mpx-native serve "$PWD/.local/collection"
 ```
 
-On macOS, `open` launches the indexed player. The `serve` command reads one JSON request per line on standard input and writes replies to standard output. It opens no player window or web page. Keep catalog output private. See [Mac application setup](docs/macos.md) for the signed desktop bundle and [cluster installation](docs/cluster.md) for persistent hosting. A browser-only [portable player](docs/portable.md) remains available for other computers.
+`serve` reads and writes JSON lines over standard input and output.
+Keep responses private. Repeat the index command after changing files.
+On slow storage, append `--defer-hash` to delay full verification until
+first use.
 
 ## First listen in the indexed player
 
-1. Wait for the album heading. From the start of the page, press **Tab** to reveal **Skip to results**, then **Enter** to focus the first sleeve. Use **Tab** or **Shift+Tab** to move between sleeves. Press **Enter** on a sleeve to focus **Play** for that album, then **Enter** again to listen. If the heading already shows the album you want, press **Tab** twice from the start for **Skip to album actions**, then **Enter** to focus Play. The bottom bar controls the current track while you browse.
-2. To queue a song, tab to **+** beside its numbered title (named **Queue** followed by the title) and press **Enter**. Wait for **Added to queue**. Press **Q** outside a text field to open **Up next**, then **Escape** to return to the song’s queue button.
-3. To save music, use **Shift+Tab** to go back to **Save offline** (the down arrow), one Tab after the album’s Play or Pause button. Press **Enter**, choose **Save selected song** or **Save album** and press **Enter**. Wait for **Saved and verified on this device** or the counts of tracks offline and newly saved.
-4. With the source disconnected, use the same player and profile. If the saved collection doesn’t open automatically, tab to **Offline** in the top navigation (**Offline collection**) and press **Enter**. The connection status can also read **Offline**. In **Albums**, use **Skip to results** to reach a saved sleeve. Press **Enter** on it, then tab to a numbered title and press **Enter** to play the copy.
+1. Choose an album and **Play**. By keyboard, press **Tab** to reveal
+   **Skip to results**, then **Enter**. Tab between sleeves. Press **Enter**
+   on a sleeve to focus **Play**, then **Enter** to listen.
+2. Choose **+** beside a track and wait for **Added to queue**. Press
+   **Q** outside text fields for **Up next**, then **Escape** to return.
+3. For offline playback, choose **Save offline** beside **Play**, then
+   **Save selected song** or **Save album**. Wait for verification to
+   finish. Disconnect the source and try the recording under **Offline**
+   in the same player and profile.
+
+[Resume a download or update a playlist](docs/offline.md). Title edits to
+saved copies stay local. Clearing site data can erase those copies.
+Keep the originals backed up.
 
 ## Listen and organize
 
-- Choose **Albums**, **Songs** or **Artists**. Use the information button to open the recording, artist and release notes. Credits and related records come from this collection. Curated writing appears when configured.
-- Open **Organize** to narrow the library across several fields at once. Find missing tags, filter by resolution, save a live view or make a reviewed batch edit. [How organizing works](docs/organizing.md) explains which data changes.
-- Press **L** for embedded, sidecar or imported lyrics. Use **Play next** in a song’s **More options** menu to put it first in the queue. Press **?** for keyboard shortcuts.
-- **Save offline** verifies the recording and cover before publishing a device copy. Title edits to a saved copy stay on this device.
+- [Organize](docs/organizing.md) combines filters, saved views and reviewed
+  batch edits. Open information for credits and notes. Press **L** for
+  lyrics or **?** for shortcuts.
+- [Listening tools](docs/listening-tools.md) let you compare profiles
+  and adjust 31 bands. Processing starts off and leaves recordings intact.
+- [History](docs/history.md) starts off per collection. Turning it off
+  later leaves earlier records in place.
 
 ## Playback and operations
 
-- [Automatic playback](docs/gapless.md) covers album and queue transitions. [Continuous FLAC](docs/continuous.md) describes the gapless PCM writer. [Core Audio](docs/device.md) covers the opt-in macOS commands and how to check the current output.
-- [Gallery delivery](docs/gallery.md) explains optional host-generated sleeves, responsive loading and cache fallback.
-- [Playback validation](docs/playback-validation.md) covers load, interruption and physical-device checks. [Flux handoff](docs/flux.md) describes the gated alternative to local reconciliation.
+[Album transitions](docs/gapless.md) · [Continuous FLAC](docs/continuous.md) ·
+[Mac output](docs/device.md) · [Headset controls](docs/media-controls.md) ·
+[Cover art](docs/gallery.md) · [Session CLI](docs/continuity.md#agent-cli)
 
 ## Listening and recovery
 
-Follow the [0.4.0 walkthrough](docs/alpha.md) for playlist sync, device handoff, gapless playback, portable listening, incremental imports and restore tests.
+[Playlist sync and handoff](docs/alpha.md) · [Restore an index](docs/recovery.md) ·
+[Playback checks](docs/playback-validation.md) · [Library benchmarks](docs/scale.md)
 
 ## Release versions
 
-The canonical application version lives in `src/version.rs`. Use MAJOR.MINOR.PATCH and run `python3 -IB tools/version.py` to check the release metadata. During 0.x, increment the minor version for new features or incompatible changes and document compatibility. Increment the patch version for compatible fixes. After 1.0, incompatible public API changes require a major increment. Never reuse a published version for different release contents.
+[Updates](docs/updates.md) follow the [application version](src/version.rs).
+Chart and bundle numbers advance separately. Run `python3 -IB tools/version.py`
+to check metadata. See [local checks and compile timing](docs/ci.md#native-build-concurrency).
+On a 10-core Mac, [two paired builds at `7a1a07c`](https://github.com/snaraj/mpx/issues/94#issuecomment-8107292122)
+timed three native targets. With two workers the batch took 21.8 s
+versus 27.8 s serially. With three it took 17.9 s versus 28.7 s.
+Load varied and the second pair reversed the order. Both excluded test execution.
 
-The Helm package version and bundle build number advance independently. The deployment and pod annotation `mpx.local/version` and OCI label `org.opencontainers.image.version` describe the application. Kubernetes rollout revision is a counter. The immutable image digest remains the deployment identity.
+For `make integration`, use the eight synthetic tracks from the
+[Weft Editions demo](tools/demo.py) in `.local/demo`. Keep personal music
+out of test runs.
 
 ## Project boundaries
 
-The desktop uses system WebKit and the operating system's media stack. Format recognition, native FLAC decoding and endpoint playback are different tests. The hosted player uses an existing authorized operator channel. There is no inbound web service, public share link or hosted mobile client. [Android packaging](docs/android.md) targets local files and requires a separate build and device check.
+Codec recognition, decoding and physical playback need separate checks.
+The hosted player uses an authorized channel without a public sharing link.
+[Android](docs/android.md) plays local files. [MPX Client](https://github.com/snaraj/mpx-client)
+has its own native and browser players.
 
-[Architecture](docs/architecture.md) · [Find the right recording](docs/listening-research.md) · [Verification](docs/verification.md) · [Local CI and Git delivery](docs/ci.md) · [Container](docs/container.md) · [Storage claims](docs/storage.md) · [File transfer](docs/transfer.md) · [Threat model](docs/threat-model.md) · [Ownership](docs/ownership.md)
-
-The Python reference implementation and browser harness remain for migration, compatibility and regression testing. They are excluded from the native player and server image.
+[Architecture](docs/architecture.md) · [Local listener](docs/listener.md) ·
+[Hosting](docs/cluster.md) · [Container](docs/container.md) · [Storage](docs/storage.md) ·
+[Flux](docs/flux.md) · [Transfers](docs/transfer.md) · [Recording selection](docs/listening-research.md) ·
+[Verification](docs/verification.md) · [Threat model](docs/threat-model.md) ·
+[Ownership](docs/ownership.md) · [The wizard](docs/icon.md)
