@@ -90,6 +90,11 @@ class AndroidTests(unittest.TestCase):
             self.assertIn(f"{tag}-src 'sha256-{digest}'", page)
         for rule in ("default-src 'none'", "connect-src 'none'", "media-src blob:", "img-src blob:"):
             self.assertIn(rule, page)
+        self.assertIn('<section id="welcome" data-drop>', original)
+        self.assertIn('<section id="welcome">', page)
+        self.assertNotIn('data-drop>', page)
+        self.assertNotIn('You can also drop them here.', page)
+        self.assertIn('Choose local tracks and optional cover images.', page)
         self.assertIn('<span hidden><button id="openFolder" disabled>', page)
         self.assertIn('<input type="file" id="files" multiple hidden>', page)
         # The tab icon is written into the page itself. Nothing may be fetched.

@@ -23,6 +23,7 @@ use std::{
     sync::Weak,
     time::{Duration, Instant},
 };
+pub mod display;
 const MAX_ART: usize = 8 << 20;
 const MAX_ROW: usize = 4 << 20;
 const MAGIC: &[u8] = b"MPXIDX02";

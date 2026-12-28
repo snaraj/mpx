@@ -24,8 +24,61 @@ For a local nightly, use `nightly` and a matching tag in the form `v<VERSION>-ni
 Use the same signed checkout, merge, trusted policy, tag and channel. Ensure the signed annotated tag and verified candidate directory are present. The selector rejects stale main references and mismatched channels.
 
 - **Mac** — Set `MPX_MAC_PREFIX` to an absolute, dedicated, owner-only directory (mode 0700). Run `make update-mac` and reopen the MPX.app link there. The previous build stays alongside it. A configured MPX.app is never replaced. Choose an earlier verified build directly to roll back.
+
+  If the updater stops before selecting the new app, the previous link still
+  works. Rerun the same verified update. A complete build appears in its final
+  directory in one step. A retry checks its signature and contents before
+  reusing it. An interrupted run can leave private temporary files.
+
+  If a previous installer left an empty build directory or an installed copy
+  has changed, the updater refuses to replace it. Keep the original directory
+  for recovery and use a fresh private installation directory for the retry.
+
 - **Server** — Follow the [operator guide](cluster.md) for transport, storage and rollback. Set `MPX_PREVIOUS` to the full revision of the previously approved pin. Run `make update-server` only with a recent recovery proof. It validates the signed pin, checks ancestry and previous image, verifies image staging and applies through the existing restricted operator. Keep the operator pointed at the selected revision after a successful rollout. Stop competing reconciliation before any rollback. Never substitute a moving image tag.
 - **Disable** — Set `MPX_UPDATE_CHANNEL=manual` or remove the invocation from your scheduler. The selected app and the last deployed pin remain active. Reconciliation of that pin is separate from selecting a new release.
+
+## Follow a local release channel
+
+For each approved merge, a trusted local delivery job can select the tag,
+reviewed revision and merge from Git. Keep the reviewed topic checked out
+and the merge available locally at `refs/remotes/origin/main`. The job needs
+the same signer policy, staged files and installation settings as a fixed
+update. It never fetches, checks out a branch, builds a release or installs
+a scheduler. A repository webhook must never launch it.
+
+Preview either target without installing an app or contacting the cluster.
+Set `MPX_PREVIOUS` to the currently approved server pin for the second example.
+
+```sh
+python3 -IB tools/updates.py mac --channel alpha --follow --plan
+python3 -IB tools/updates.py server --channel alpha --follow --plan --previous "${MPX_PREVIOUS:?}"
+```
+
+Use `nightly` for a local nightly channel. Each channel must have exactly
+one matching release at the local main tip. Missing, conflicting, lightweight
+or untrusted tags stop selection. The release must authenticate the exact
+reviewed topic, merge and checksum digest. The selector checks the refs
+again after verifying the update. To stay on a fixed selection, omit
+`--follow` and pass `--tag`, `--revision` and `--merge` together. To stay on
+the installed version regardless of main, use the default manual mode.
+
+The JSON plan identifies the target, tag, revision, merge and signed
+SHA256SUMS digest. Mac planning verifies a private copy of the candidate.
+Server planning verifies the signed pin and source, chart render and
+predecessor ancestry. It reports the expected previous image and new pin.
+It leaves the image cache, staged archive, live deployment and playback
+checks to the operator. A plan cannot authorize a later installation.
+
+When the existing delivery and recovery checks pass, run the command again
+without `--plan`. For the Mac add `--prefix "${MPX_MAC_PREFIX:?}"`. Each run
+selects and verifies the current local release afresh. Use the fixed inputs
+from the plan if the job must stop on a newer merge. The server still needs
+a staged image or a verified cache hit and refuses a divergent live image.
+Its single replica restarts on replacement. Keep activation out of active
+listening windows and use only planning when idle state is unknown.
+Keep just one workload writer and never apply through this operator while
+Flux manages the workload. Verify the running version and playback after
+activation and retain the preceding pin and image for rollback.
 
 ## Publish a verified private alpha
 

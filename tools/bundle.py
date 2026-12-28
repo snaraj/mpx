@@ -24,7 +24,7 @@ def integrity(text):
 WELCOME = """
 <input type="file" id="folder" multiple webkitdirectory hidden>
 <input type="file" id="files" multiple hidden>
-<section id="welcome">
+<section id="welcome" data-drop>
   <div class="sleeve" aria-hidden="true">
     <div class="vinyl"></div>
     <div class="print"><div class="sun"></div><div class="grooves"></div>
@@ -34,7 +34,7 @@ WELCOME = """
   <div class="intro">
     <div class="kicker">Portable player</div>
     <h1>Open your<br>collection</h1>
-    <p>Choose a music folder or a few tracks. Your files stay on this device and are opened read-only.</p>
+    <p>Choose a music folder or tracks.<span class="dropHint"> You can also drop them here.</span> Your files stay on this device and are opened read-only.</p>
     <div id="pickers">
       <button id="openFolder"><svg viewBox="0 0 24 24"><path d="M2 6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2zM2 10h20"/></svg>Open folder</button>
       <button id="openFiles">Choose files</button>
@@ -74,6 +74,9 @@ nav #pickers button:hover{color:var(--orange)}
 #status:before{content:"";width:7px;height:7px;border-radius:50%;background:var(--orange)}
 #status.busy:before{animation:pulse 1s infinite alternate}
 @keyframes pulse{to{opacity:.15}}
+@media (any-pointer:coarse) and (hover:none){.dropHint{display:none}}
+#tracks{overflow-anchor:none;max-height:192px}
+#tracks>.action{padding:12px 0;text-decoration:underline}
 #tracks:has(.track:only-child) .track{border-bottom:1px solid var(--line)}
 #queue{gap:5px}
 #count{font:12px var(--mono);color:#e7bc97}
@@ -135,6 +138,7 @@ dialog{max-height:80dvh;overscroll-behavior:contain}
   #manage{padding:8px 13px}
   #featured{padding-top:18px}
   #featured .sleeve{width:min(51vw,26svh,245px);margin:auto;transform:translateX(-14%)}
+  body:has(#query:not(:placeholder-shown)) #featured .sleeve{display:none}
   #description{margin-top:20px}
   #album{font-size:clamp(32px,8vw,42px)}
   .actions{margin:12px 0}

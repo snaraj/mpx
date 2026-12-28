@@ -12,6 +12,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "display_tests.rs"]
+mod display_tests;
+
 struct Fixture {
     root: PathBuf,
     media: PathBuf,
