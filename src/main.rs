@@ -2,6 +2,7 @@
 #[cfg(test)]
 mod audio_tests;
 mod catalog;
+pub use catalog::display;
 #[cfg(test)]
 mod catalog_tests;
 mod codec;
