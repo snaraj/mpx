@@ -10,6 +10,7 @@ pub mod continuous;
 mod desktop;
 mod extra;
 mod flac;
+#[cfg(unix)]
 mod intake_transfer;
 mod json;
 #[cfg(target_os = "macos")]
@@ -24,6 +25,10 @@ mod runtime;
 #[cfg(test)]
 mod scale_tests;
 mod session_cli;
+#[cfg(unix)]
+mod storage;
+#[cfg(windows)]
+#[path = "windows.rs"]
 mod storage;
 mod transport;
 mod version;
@@ -49,11 +54,14 @@ fn execute() -> Result<()> {
         .map(String::as_str)
         .unwrap_or(if cfg!(target_os = "macos") {
             "open"
+        } else if cfg!(windows) {
+            "--help"
         } else {
             "start"
         });
     // emptyDir is owned by the kubelet. Give each disposable release
     // a private child, keeping retained PVC validation identical to index.
+    #[cfg(unix)]
     let state = match std::env::var_os("MPX_DISPOSABLE") {
         None => Path::new("/var/lib/mpx"),
         Some(v) if v == "1" => {
@@ -68,6 +76,7 @@ fn execute() -> Result<()> {
     match action {
         "listener" => runtime::listener::run(&args[1..]),
         "session" => session_cli::run(&args[1..]),
+        #[cfg(unix)]
         "intake-transfer" => intake_transfer::run(&args[1..]),
         "join-flac" => {
             let paths: Vec<_> = args[1..].iter().map(PathBuf::from).collect();
@@ -98,30 +107,35 @@ fn execute() -> Result<()> {
         }
         "-h" | "--help" => {
             print!("{}", wizard::greeting());
+            #[cfg(windows)]
+            println!("MPX {VERSION}\n  index MEDIA DIRECTORY [--defer-hash]\n  coverage INDEX_DIR\n  serve DIRECTORY    private standard input and output\n  decode-flac        stdin FLAC to stdout integer PCM\n  join-flac FILE...  matching FLAC files to continuous stdout PCM");
+            #[cfg(unix)]
             println!("MPX {VERSION}\n  decode-flac      stdin FLAC to stdout integer PCM\n  join-flac FILE...    matching FLAC files to continuous stdout PCM\n  index MEDIA DIRECTORY [--defer-hash]\n  coverage INDEX_DIR   aggregate catalog counts only\n  serve DIRECTORY\n  open [DIRECTORY]     macOS\n  start | check | health | scan | proxy     Linux container");
             println!(
                 "  session N state | session N ACTION [VALUE] --client ID    emit one JSON request"
             );
             println!("    play, pause, next, take, select ID, enqueue ID, seek MS    prior reply on stdin");
             println!("  listener DIRECTORY LIBRARY SLOT SECONDS [--control|--selected|--published SHA256]    local scoped stdio");
+            #[cfg(unix)]
             println!("  intake-transfer SUFFIX LOCK PUBLISHER -- RECEIVER [ARG...]   confirmed copy on stdin");
             #[cfg(target_os = "macos")]
             println!("  output-info     current output formats and rates\n  play-native FILE...     same-format local FLAC on current output");
             Ok(())
         }
         "index" if args.len() == 3 || args.len() == 4 && args[3] == "--defer-hash" => {
-            let source = Path::new(&args[1]).canonicalize().map_err(|_| "missing")?;
+            let source = storage::local(Path::new(&args[1]))?;
             let path = PathBuf::from(&args[2]);
             let parent = path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."))
-                .canonicalize()
-                .map_err(|_| "missing")?;
+                .unwrap_or(Path::new("."));
+            let parent = storage::local(parent)?;
             if parent.starts_with(&source) || source.parent().is_none() {
                 return Err("invalid");
             }
             let dir = parent.join(path.file_name().ok_or("invalid")?);
+            #[cfg(windows)]
+            storage::separate(&dir, &source)?;
             storage::state_dir(&dir)?;
             scan(&dir, &source, args.len() == 4)?;
             Ok(())
@@ -131,12 +145,10 @@ fn execute() -> Result<()> {
             println!("{}", counts.stringify());
             Ok(())
         }
-        "serve" if args.len() == 2 => runtime::run(
-            "serve",
-            &Path::new(&args[1]).canonicalize().map_err(|_| "missing")?,
-        ),
+        "serve" if args.len() == 2 => runtime::run("serve", &storage::local(Path::new(&args[1]))?),
         #[cfg(target_os = "macos")]
         "open" if args.len() <= 2 => desktop::open(args.get(1).map(PathBuf::from)),
+        #[cfg(unix)]
         "start" | "proxy" | "serve" | "scan" | "health" | "check" if args.len() <= 1 => {
             runtime::run(action, state)
         }

@@ -3,10 +3,13 @@
 //! Tags and artwork references are data, never paths or URLs to follow.
 
 use crate::json::{object, Value};
+#[cfg(windows)]
+use crate::storage::Positioned;
 use crate::Result;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::ErrorKind;
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 

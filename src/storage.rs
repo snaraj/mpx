@@ -37,8 +37,22 @@ const DIRECTORY: i32 = 0o40000;
     not(any(target_arch = "arm", target_arch = "aarch64"))
 ))]
 const DIRECTORY: i32 = 0o200000;
+pub fn local(path: &Path) -> Result<PathBuf> {
+    path.canonicalize().map_err(|_| "missing")
+}
 pub const IO: &str = "unavailable";
 pub const CHANGED: &str = "changed";
+pub(crate) fn file_id(file: &File) -> Result<String> {
+    Ok(identity(&file.metadata().map_err(|_| IO)?))
+}
+pub(crate) fn file_stamp(file: &File) -> Result<String> {
+    Ok(signature(&file.metadata().map_err(|_| IO)?))
+}
+pub(crate) fn catalog_stamp(dir: &Path) -> Result<String> {
+    Ok(signature(
+        &dir.join("library.mpx").symlink_metadata().map_err(|_| IO)?,
+    ))
+}
 pub fn identity(m: &Metadata) -> String {
     format!("{}/{}", m.dev(), m.ino())
 }

@@ -31,7 +31,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         [_, _, _, _, flag, pin] if flag == "--published" => Mode::Published(pin),
         _ => return Err(BAD),
     };
-    let dir = Path::new(&args[0]).canonicalize().map_err(|_| "missing")?;
+    let dir = storage::local(Path::new(&args[0]))?;
     super::require_catalog(&dir)?;
     let engine = match mode {
         Mode::Published(pin) => Engine::open_published(&dir, pin)?,

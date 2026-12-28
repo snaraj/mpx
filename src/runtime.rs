@@ -1,17 +1,23 @@
 //! Container lifecycle and the private, line-oriented player transport.
 use crate::{Engine, Result};
-use std::fs::{self, DirBuilder, Metadata};
+use std::fs::Metadata;
+#[cfg(unix)]
+use std::fs::{self, DirBuilder};
 use std::io::{self, BufRead, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
+#[cfg(unix)]
 use std::time::Instant;
 
+#[cfg(unix)]
 mod activity;
 mod bootstrap;
 pub(crate) mod listener;
 pub(crate) use bootstrap::{collection_label, publish_catalog, resume_catalog};
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(unix)]
 use activity::Activity;
 
 const IO: &str = "unavailable";
@@ -25,7 +31,9 @@ const PROBE: &str = "{\"op\":\"search\",\"after\":9223372036854775807,\"limit\":
 
 pub fn run(action: &str, dir: &Path) -> Result<()> {
     match action {
+        #[cfg(unix)]
         "check" => check(dir).map(drop),
+        #[cfg(unix)]
         "scan" => explicit_scan(dir),
         "serve" => {
             // Standalone catalogs can refer to a media root outside the volume.
@@ -87,6 +95,7 @@ fn open(dir: &Path) -> Result<Engine> {
     Engine::open(dir)
 }
 
+#[cfg(unix)]
 fn check_layout(dir: &Path) -> Result<()> {
     if !inspect(&dir.join("media"))?.is_some_and(|m| m.is_dir()) {
         return Err("missing");
@@ -95,6 +104,7 @@ fn check_layout(dir: &Path) -> Result<()> {
     crate::room::validate(dir)
 }
 
+#[cfg(unix)]
 fn check(dir: &Path) -> Result<Engine> {
     check_layout(dir)?;
     let engine = Engine::open(dir)?;
@@ -102,6 +112,7 @@ fn check(dir: &Path) -> Result<Engine> {
     Ok(engine)
 }
 
+#[cfg(unix)]
 fn verify_source(dir: &Path, engine: &Engine) -> Result<()> {
     if engine.source()? != dir.join("media") {
         return Err("changed");
@@ -111,6 +122,7 @@ fn verify_source(dir: &Path, engine: &Engine) -> Result<()> {
 
 // The only automatic first-use layouts are an empty mount and a staged media
 // directory. Inspect names without opening a legacy database or its sidecars.
+#[cfg(unix)]
 fn first_scan(dir: &Path, startup: bool) -> Result<bool> {
     let mut media = false;
     let mut legacy = false;
@@ -143,6 +155,7 @@ fn first_scan(dir: &Path, startup: bool) -> Result<bool> {
     Ok(!media)
 }
 
+#[cfg(unix)]
 fn rescan(dir: &Path, startup: bool) -> Result<Engine> {
     let media = dir.join("media");
     let pending = inspect(&dir.join(PENDING))?.is_some();
@@ -179,12 +192,14 @@ fn rescan(dir: &Path, startup: bool) -> Result<Engine> {
     check(dir)
 }
 
+#[cfg(unix)]
 fn sync_dir(dir: &Path) -> Result<()> {
     fs::File::open(dir)
         .and_then(|f| f.sync_all())
         .map_err(|_| IO)
 }
 
+#[cfg(unix)]
 fn explicit_scan(dir: &Path) -> Result<()> {
     let started = Instant::now();
     let mut activity = Activity::new();
@@ -199,6 +214,12 @@ fn explicit_scan(dir: &Path) -> Result<()> {
             Err(error)
         }
     }
+}
+
+#[cfg(windows)]
+fn sync_dir(dir: &Path) -> Result<()> {
+    // Each private file is flushed and each rename is write-through on Windows.
+    crate::storage::state_fd(dir).map(drop)
 }
 
 fn frames(
@@ -267,14 +288,17 @@ fn valid_probe(line: &[u8]) -> bool {
 
 // poll(2) is used for best-effort log writes on both platforms and for the
 // Linux proxy. nfds_t differs between Darwin and Linux.
+#[cfg(unix)]
 #[repr(C)]
 struct PollFd {
     fd: i32,
     events: i16,
     revents: i16,
 }
+#[cfg(unix)]
 const OUT: i16 = 4;
 
+#[cfg(unix)]
 impl PollFd {
     fn new(fd: i32, events: i16) -> Self {
         Self {
@@ -285,6 +309,7 @@ impl PollFd {
     }
 }
 
+#[cfg(unix)]
 fn wait(fds: &mut [PollFd], timeout_ms: i32) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     type Nfds = usize;
