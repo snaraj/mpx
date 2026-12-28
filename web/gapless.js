@@ -414,6 +414,9 @@ function playbackSource(ctx,buffer,offline,fail){
   function disconnect(){
     cancelStart?.();
     cancelEnd?.();
+    // WebKit can still pull the old connection one quantum after resume.
+    // Silence it at the suspended frame before removing the graph edge.
+    output.gain.setValueAtTime(0,ctx.currentTime);
     output.disconnect();
   }
   // Round only the control boundaries. Keep the original sample-accurate

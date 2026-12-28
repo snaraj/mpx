@@ -185,9 +185,19 @@ async function offlineContinuity(rolling){
   }
   // Interrupt a refill while another block is already playing. The first
   // reader fails late. Its audio, credit and end event must stay cancelled.
-  async function interrupt(){
+  async function interrupt(holdConnection=false){
     const frames=15*half+33,resume=2*rate;
     const ctx=new OfflineAudioContext(2,start+frames+4096,rate);
+    if(holdConnection){
+      // WebKit can keep pulling a disconnected output for another quantum.
+      // Keep it connected for the whole render to make a leak deterministic.
+      const create=ctx.createGain.bind(ctx);
+      ctx.createGain=()=>{
+        const output=create();
+        output.disconnect=()=>{};
+        return output;
+      };
+    }
     const samples=Float32Array.from({length:frames},(_,i)=>(1+i%65535)/65536);
     const budget={queued:0},layout={rate,frames,channels:2,entries:[{first:0,count:frames}]};
     let ready,cut,credit=0,ends=0,failure,stopped,offset,tail;
@@ -232,6 +242,7 @@ async function offlineContinuity(rolling){
   }
   await trial('refill');
   await interrupt();
+  await interrupt(true);
   for(let i=0;i<64;i++)await trial(i%2?'dense':'sparse');
   await trial('dense',128);
 }

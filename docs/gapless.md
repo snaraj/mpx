@@ -63,9 +63,10 @@ the quantum containing a block's first frame. It submits the buffer with
 its original start time and offset, then lets the graph own the source.
 At the first boundary after the last sample, MPX releases the queued frames
 and waits for any refill before resuming. A final partial quantum uses the
-context's completion event. Cancellation removes pending work and
-disconnects the active output. These pauses cost render time without
-adding frames to the signal.
+context's completion event. Cancellation removes pending work and silences
+the active output at the current frame before disconnecting it. This keeps
+old samples out even if the graph applies the disconnect a quantum late.
+These pauses cost render time without adding frames to the signal.
 
 Ordinary playback, including playback from saved files, uses a running
 `AudioContext`. It keeps native stop and completion handlers. Accelerated
@@ -85,8 +86,8 @@ existing recordings, isolated browser storage and silent or muted rendering.
   `node tests/gapless.cjs --browser` for the focused offline regression
   in Chromium and, on macOS, WebKit. It compares both channels at the
   original frame indices, including sparse markers, dense audio, a slow
-  refill and a cancelled read. A deliberate 128-frame delay must fail the
-  sample comparison.
+  refill and a cancelled read. It repeats cancellation with the old output
+  still connected. A deliberate 128-frame delay must fail the comparison.
 - `tests/normal-play.cjs` checks ordinary playback, remote controls, handoff
   and disconnected playback against a disposable Rust catalog.
 - `tests/portable.cjs` checks the standalone player, including its queue.
