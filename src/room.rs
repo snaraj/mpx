@@ -3,10 +3,16 @@
 use crate::json::{self, object, Value};
 use crate::Result;
 use std::collections::BTreeSet;
-use std::ffi::{c_char, c_int, CStr, CString};
-use std::fs::{File, OpenOptions};
+#[cfg(unix)]
+use std::ffi::{c_char, c_int};
+use std::ffi::{CStr, CString};
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Mutex;
@@ -49,6 +55,7 @@ const EXCL: c_int = 0x800;
 #[cfg(target_os = "linux")]
 const EXCL: c_int = 0o200;
 
+#[cfg(unix)]
 extern "C" {
     fn geteuid() -> u32;
     fn getegid() -> u32;
@@ -80,6 +87,7 @@ extern "C" {
 
 // A link followed by unlink has a crash window with two names for a private
 // file. Both supported kernels have a single-operation no-replace rename.
+#[cfg(unix)]
 fn install(dir: &File, from: &CStr, to: &CStr) -> Result<()> {
     #[cfg(target_os = "linux")]
     const EXCLUSIVE: u32 = 1; // RENAME_NOREPLACE
@@ -127,6 +135,7 @@ fn install(dir: &File, from: &CStr, to: &CStr) -> Result<()> {
     dir.sync_all().map_err(|_| IO)
 }
 
+#[cfg(unix)]
 fn private_file(dir: &File, name: &CStr, flags: c_int) -> io::Result<File> {
     // SAFETY: the borrowed directory and NUL-terminated basename remain live.
     // Mode is promoted to int in openat's variadic argument on Darwin.
@@ -154,12 +163,66 @@ fn private_file(dir: &File, name: &CStr, flags: c_int) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(windows)]
+fn private_file(dir: &File, name: &CStr, _: i32) -> io::Result<File> {
+    crate::storage::private_leaf(dir, name.to_str().map_err(|_| io::ErrorKind::InvalidInput)?)
+        .map_err(|e| {
+            if e == "missing" {
+                io::ErrorKind::NotFound.into()
+            } else {
+                io::Error::other(IO)
+            }
+        })
+}
+
+#[cfg(windows)]
+fn install(dir: &File, from: &CStr, to: &CStr) -> Result<()> {
+    crate::storage::install(
+        dir,
+        from.to_str().map_err(|_| IO)?,
+        to.to_str().map_err(|_| IO)?,
+    )
+}
+
 struct Store {
     dir: File,
     _lock: File,
 }
 
+#[cfg(windows)]
 impl Store {
+    fn lock(dir: &Path) -> Result<Self> {
+        Self::lock_open(crate::storage::state_fd(dir)?)
+    }
+    fn lock_open(dir: File) -> Result<Self> {
+        let start = Instant::now();
+        loop {
+            match crate::storage::lock_file(&dir, LOCK.to_str().map_err(|_| IO)?) {
+                Ok(lock) => return Ok(Self { dir, _lock: lock }),
+                Err("busy") if start.elapsed() < Duration::from_secs(4) => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(_) => return Err(IO),
+            }
+        }
+    }
+    fn save(&self, room: &Room, target: &CStr, create_only: bool) -> Result<()> {
+        let bytes = room.value(true).stringify();
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err("range");
+        }
+        crate::storage::write_at(
+            &self.dir,
+            target.to_str().map_err(|_| IO)?,
+            !create_only,
+            |file| file.write_all(bytes.as_bytes()).map_err(|_| IO),
+            |_| Ok(()),
+        )
+    }
+}
+
+impl Store {
+    #[cfg(unix)]
     fn lock(dir: &Path) -> Result<Self> {
         let dir = OpenOptions::new()
             .read(true)
@@ -169,6 +232,7 @@ impl Store {
         Self::lock_open(dir)
     }
 
+    #[cfg(unix)]
     fn lock_open(dir: File) -> Result<Self> {
         let m = dir.metadata().map_err(|_| IO)?;
         let private = m.mode() & 0o077 == 0;
@@ -236,6 +300,7 @@ impl Store {
         Room::decode(&state).map(Some).map_err(|_| IO)
     }
 
+    #[cfg(unix)]
     fn save(&self, room: &Room, target: &CStr, create_only: bool) -> Result<()> {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -660,6 +725,7 @@ fn basename(name: &str) -> Result<CString> {
 
 /// Room snapshots are atomically replaced. Inspect a pinned snapshot without
 /// creating a lock or room, refreshing a heartbeat, or expiring a stale lease.
+#[cfg(unix)]
 pub(crate) fn validate(dir: &Path) -> Result<()> {
     let dir = crate::storage::state_fd(dir)?;
     match private_file(&dir, LOCK, 0) {
@@ -799,7 +865,7 @@ fn transact(
     crate::storage::check_catalog(&store.dir, catalog)?;
     let saved = Store::load(&store.dir)?;
     if let Some(slot) = slot {
-        let library = crate::storage::identity(&store.dir.metadata().map_err(|_| IO)?);
+        let library = crate::storage::file_id(&store.dir)?;
         // Lock order is always room.lock then SESSIONS. No session files.
         let mut sessions = SESSIONS.lock().map_err(|_| IO)?;
         let now = clock()?;

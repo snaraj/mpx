@@ -121,6 +121,7 @@ pub fn reply(engine: &Engine, line: &[u8]) -> Frame {
     )
 }
 
+#[cfg(any(unix, test))]
 pub fn length(header: &[u8; 8]) -> io::Result<usize> {
     let n = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
     if !header.starts_with(MAGIC) || !(1..=MAX_BLOCK).contains(&n) {

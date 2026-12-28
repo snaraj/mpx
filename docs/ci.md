@@ -36,6 +36,30 @@ The same snapshot undergoes native compilation, Rust unit tests and synthetic 10
 or CommonJS mode, ShellCheck on the launcher, and every Python test module.
 A missing required tool, missing input or failed stage returns nonzero.
 
+### Native folder host
+
+`make ci` exercises the built executable with `tests/test_local_library.py`.
+The same suite can check a native Windows build with Python 3.12 or later
+on a fixed local NTFS volume. Use an ordinary account, a trusted checkout
+and a local temporary directory. In PowerShell run
+
+```powershell
+rustc --edition=2021 -D warnings -O src/main.rs -o mpx.exe
+if ($LASTEXITCODE) { throw "Windows build failed" }
+$env:MPX_TEST_BINARY = (Resolve-Path .\mpx.exe).Path
+python -IB tests/test_local_library.py -v
+```
+
+The tests create synthetic recordings and a private index. They exercise a
+second process during rescan, stale and removed selections, original bytes
+over pipes, hash-bound publication, interrupted setup, separate directories
+and hard-link refusal. No audio device or network connection is needed.
+Record Windows, a compatibility layer and cross-compilation separately.
+The Unix Rust test harness also exercises Unix-only storage and container
+operations. Windows flushes staged files and uses write-through renames.
+The recovery test simulates interruption before the final rename and does
+not establish power-loss behavior.
+
 ### Native build concurrency
 
 After the manifest, scan and compiler input audit, `make check` can compile the

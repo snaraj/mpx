@@ -59,6 +59,29 @@ Keep responses private. [Rescan after adding files](docs/project.md#add-an-album
 On slow storage, add `--defer-hash` to the end of the `index` command to
 delay full verification until first use.
 
+### Windows folder host
+
+For a local folder on a fixed NTFS drive, build the command-line host from a
+trusted checkout with stable 64-bit Rust and its linker. In PowerShell, set
+`$music` to a dedicated folder. Let MPX create a new private index outside
+that folder.
+
+```powershell
+rustc --edition=2021 -O src/main.rs -o mpx.exe
+$music = Join-Path $HOME "Music"
+$index = Join-Path $env:LOCALAPPDATA "MPX-library"
+.\mpx.exe index $music $index
+.\mpx.exe coverage $index
+'{"op":"search","limit":1}' | .\mpx.exe serve $index
+```
+
+Run the same index command after adding music. Keep both folders local.
+MPX refuses network shares, junctions, linked recordings and state shared
+with other users. If a reader holds a file open and the rescan fails, close
+that reader and repeat the scan. The host uses private pipes. It starts no
+network service. See the [native folder test](docs/ci.md#native-folder-host)
+for a playback check with synthetic data.
+
 ## First listen in the indexed player
 
 1. Choose an album and **Play**. By keyboard, press **Tab** to reveal

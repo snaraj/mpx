@@ -841,12 +841,19 @@ fn edit_values(value: &Value) -> Result<Vec<Text>> {
     Ok(values)
 }
 
+#[cfg(unix)]
 fn state_mode(mode: u32, same_group: bool) -> bool {
     // The dedicated state volume uses setgid and MPX's own group. The
     // writer lock and published overlay still have owner-only access.
     mode & 0o077 == 0 || (same_group && mode & 0o7777 == 0o2770)
 }
 
+#[cfg(windows)]
+fn check_dir(dir: &Path) -> Result<()> {
+    storage::state_fd(dir).map(drop)
+}
+
+#[cfg(unix)]
 fn check_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     extern "C" {
@@ -866,7 +873,7 @@ fn check_dir(dir: &Path) -> Result<()> {
 
 fn snapshot(path: &Path) -> Result<(String, Option<File>)> {
     match storage::private_file(path) {
-        Ok(f) => Ok((storage::signature(&f.metadata().map_err(|_| IO)?), Some(f))),
+        Ok(f) => Ok((storage::file_stamp(&f)?, Some(f))),
         Err("missing") => Ok((String::new(), None)),
         Err(e) => Err(e),
     }

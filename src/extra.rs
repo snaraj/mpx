@@ -550,9 +550,7 @@ fn coverage_stamp(dir: &Path) -> Result<(String, Option<String>)> {
     }
     let stamp = |name: &str| {
         let file = storage::private_file(&dir.join(name))?;
-        Ok(storage::signature(
-            &file.metadata().map_err(|_| storage::IO)?,
-        ))
+        storage::file_stamp(&file)
     };
     let edits = match stamp("organize.mpx") {
         Err("missing") => None,
@@ -718,7 +716,7 @@ impl Coverage {
 /// Local CLI only. Do not prepare audio, request contextual siblings, build
 /// facets or emit any result before checking the entire traversal.
 pub fn coverage(path: &Path) -> Result<Value> {
-    let dir = path.canonicalize().map_err(|_| storage::IO)?;
+    let dir = storage::local(path).map_err(|_| storage::IO)?;
     let stamp = coverage_stamp(&dir)?;
     let engine = Engine::open(&dir)?;
     let mut totals = Coverage::default();

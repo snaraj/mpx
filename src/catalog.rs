@@ -9,11 +9,12 @@ use crate::{
     storage::*,
     Result,
 };
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
-    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -524,7 +525,10 @@ struct Index {
     facets: std::sync::OnceLock<Result<crate::organize::Organizer>>,
     rows: Vec<Row>,
     vocabulary: Vec<Arc<str>>,
+    #[cfg(unix)]
     file: File,
+    #[cfg(windows)]
+    file: CatalogFile,
     stamp: String,
     generation: String,
     root: PathBuf,
@@ -588,7 +592,7 @@ impl Index {
                 continue;
             }
             let mut size = [0u8; 4];
-            self.file
+            self.reader()?
                 .read_exact_at(&mut size, row.offset)
                 .map_err(|_| IO)?;
             let length = u32::from_le_bytes(size) as usize;
@@ -675,12 +679,16 @@ impl Snapshot {
     ) -> Result<Self> {
         let file = private_file(&dir.join("library.mpx"))?;
         let m = file.metadata().map_err(|_| IO)?;
+        #[cfg(unix)]
+        let initial = signature(&m);
+        #[cfg(windows)]
+        let initial = file_stamp(&file)?;
         if let Some(pin) = expected {
             // Use positional reads on this descriptor. Never reopen the
             // path between authenticating the bytes and parsing them.
             if !hex(pin, 64)
                 || digest(&mut Cursor(&file, 0)).map_err(|_| IO)? != pin
-                || stamp(&file)? != signature(&m)
+                || stamp(&file)? != initial
             {
                 return Err(CHANGED);
             }
@@ -750,12 +758,12 @@ impl Snapshot {
                 }
             }
         }
-        if f.stream_position().map_err(|_| IO)? != m.len() || stamp(&file)? != signature(&m) {
+        if f.stream_position().map_err(|_| IO)? != m.len() || stamp(&file)? != initial {
             return Err(IO);
         }
         Ok(Self {
             file,
-            stamp: signature(&m),
+            stamp: initial,
             generation: generation.finish(),
             identity: string(&header, "identity")?.into(),
             root,
@@ -767,6 +775,14 @@ impl Snapshot {
 }
 
 impl Index {
+    #[cfg(unix)]
+    fn reader(&self) -> Result<&File> {
+        Ok(&self.file)
+    }
+    #[cfg(windows)]
+    fn reader(&self) -> Result<File> {
+        self.file.reader(&self.stamp)
+    }
     fn read(dir: &Path, expected: Option<&str>) -> Result<Self> {
         let mut rows = Vec::new();
         let mut vocab = Vocabulary::default();
@@ -819,7 +835,14 @@ impl Index {
             ranges: spans(&rows, &vocab.words),
             edits: Arc::default(),
             facets: std::sync::OnceLock::new(),
+            #[cfg(unix)]
             file: snapshot.file,
+            #[cfg(windows)]
+            file: if expected.is_some() {
+                CatalogFile::Published(snapshot.file)
+            } else {
+                CatalogFile::Live(dir.join("library.mpx"))
+            },
             stamp: snapshot.stamp,
             generation: snapshot.generation,
             root: snapshot.root,
@@ -831,16 +854,20 @@ impl Index {
         })
     }
     #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
-    fn facet_frames(&self, from: usize) -> impl Iterator<Item = Result<Frame>> + '_ {
+    fn facet_frames<'a>(
+        &'a self,
+        file: &'a File,
+        from: usize,
+    ) -> impl Iterator<Item = Result<Frame>> + 'a {
         // Reuse one private read-ahead buffer for adjacent frames. Sequence
         // order can differ from physical order after a move or a rescan.
-        let mut stream = BufReader::with_capacity(128 * 1024, Cursor(&self.file, 0));
+        let mut stream = BufReader::with_capacity(128 * 1024, Cursor(file, 0));
         let mut next = 0;
         self.rows[from..].iter().map(move |row| {
             if next == 0 {
                 stream.get_mut().1 = row.offset;
             } else if row.offset != next {
-                return frame_at(&self.file, row.offset);
+                return frame_at(file, row.offset);
             }
             let frame = read_frame(&mut stream, None)?;
             next = row.offset + (frame.marker.len() + frame.bytes.len()) as u64;
@@ -855,7 +882,8 @@ impl Index {
         const LIMIT: usize = 64 * 1024;
         let mut batch = Vec::new();
         let mut bytes = 0;
-        for frame in self.facet_frames(0) {
+        let file = self.reader()?;
+        for frame in self.facet_frames(&file, 0) {
             let size = frame.as_ref().map_or(0, |f| f.bytes.len());
             if size > LIMIT {
                 // Leave this and all later frames for the serial path.
@@ -905,9 +933,10 @@ impl Index {
             Ok(())
         })?;
         if consumed < self.rows.len() {
+            let file = self.reader()?;
             for (row, frame) in self.rows[consumed..]
                 .iter()
-                .zip(self.facet_frames(consumed))
+                .zip(self.facet_frames(&file, consumed))
             {
                 add(row, parse(&frame?.bytes)?)?;
             }
@@ -931,7 +960,8 @@ impl Index {
         // Reuse a single bounded read-ahead buffer for adjacent frames.
         // Out-of-order seq values are legal. Never use the physical
         // order instead of catalog order or share a seek cursor.
-        let mut stream = BufReader::with_capacity(128 * 1024, Cursor(&self.file, 0));
+        let file = self.reader()?;
+        let mut stream = BufReader::with_capacity(128 * 1024, Cursor(&file, 0));
         let mut next = 0;
         for row in &self.rows {
             let frame = if row.offset == next || next == 0 {
@@ -942,7 +972,7 @@ impl Index {
                 next = row.offset + (frame.marker.len() + frame.bytes.len()) as u64;
                 frame
             } else {
-                frame_at(&self.file, row.offset)?
+                frame_at(&file, row.offset)?
             };
             let value = parse(&frame.bytes)?;
             facets.add(
@@ -977,7 +1007,8 @@ impl Index {
         self.ids.get(id).map(|i| &self.rows[*i]).ok_or("missing")
     }
     fn raw(&self, row: &Row) -> Result<V> {
-        parse(&frame_at(&self.file, row.offset)?.bytes)
+        let file = self.reader()?;
+        parse(&frame_at(&file, row.offset)?.bytes)
     }
     fn overlay(&self, dir: &Path) -> Result<Arc<Overlay>> {
         if self.published {
@@ -1049,7 +1080,7 @@ impl Index {
             .take(32)
         {
             let mut header = [0u8; 4];
-            self.file
+            self.reader()?
                 .read_exact_at(&mut header, other.offset)
                 .map_err(|_| IO)?;
             let size = u32::from_le_bytes(header) as usize;
@@ -1229,7 +1260,7 @@ struct Prior {
 struct Scanner<'a> {
     dir: &'a Path,
     media: &'a Root,
-    old: Option<&'a File>,
+    old: Option<(File, String)>,
     paths: HashMap<String, Prior>,
     sidecars: HashMap<Arc<str>, String>,
     mapping: HashMap<String, Key>,
@@ -1241,7 +1272,7 @@ struct Scanner<'a> {
     defer: bool,
 }
 fn stamp(f: &File) -> Result<String> {
-    Ok(signature(&f.metadata().map_err(|_| IO)?))
+    file_stamp(f)
 }
 fn small(f: &mut File, maximum: usize) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
@@ -1265,7 +1296,7 @@ impl Scanner<'_> {
         side: Option<&str>,
         key: &mut Key,
     ) -> Result<bool> {
-        let saved = frame_at(self.old.ok_or(IO)?, row.offset)?;
+        let saved = frame_at(&self.old.as_ref().ok_or(IO)?.0, row.offset)?;
         let V::Object(mut item) = parse(&saved.bytes)? else {
             return Err(BAD);
         };
@@ -1354,12 +1385,15 @@ impl Scanner<'_> {
         let mut dirs = Vec::new();
         for name in names {
             let path = rel.join(name);
+            #[cfg(unix)]
             let m = self
                 .media
                 .path
                 .join(&path)
                 .symlink_metadata()
                 .map_err(|_| IO)?;
+            #[cfg(windows)]
+            let (m, handle) = self.media.inspect(&path)?;
             if m.is_dir() {
                 dirs.push(path);
                 continue;
@@ -1375,7 +1409,10 @@ impl Scanner<'_> {
             if mime(&ext).is_none() {
                 continue;
             }
+            #[cfg(unix)]
             let sig = signature(&m);
+            #[cfg(windows)]
+            let sig = file_stamp(&handle)?;
             let rel = path.to_str().ok_or(BAD)?;
             let reusable = self.paths.get(rel).is_some_and(|row| {
                 row.sig.as_ref() == sig
@@ -1392,7 +1429,7 @@ impl Scanner<'_> {
             let prior = self.paths.remove(rel);
             if reusable {
                 let row = prior.as_ref().ok_or(IO)?;
-                let saved = frame_at(self.old.ok_or(IO)?, row.offset)?;
+                let saved = frame_at(&self.old.as_ref().ok_or(IO)?.0, row.offset)?;
                 // Preserve the exact checked frame, including its original
                 // cursor and checksum, without reserializing the JSON.
                 out.write_all(&saved.marker)
@@ -1607,7 +1644,11 @@ pub(crate) fn sync_catalog_dir(parent: &File) -> Result<()> {
     if FAIL_CATALOG_SYNC.replace(false) {
         return Err(IO);
     }
-    parent.sync_all().map_err(|_| IO)
+    #[cfg(unix)]
+    return parent.sync_all().map_err(|_| IO);
+    // Windows flushes the staged file and uses MOVEFILE_WRITE_THROUGH.
+    #[cfg(windows)]
+    file_id(parent).map(drop)
 }
 
 pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
@@ -1682,9 +1723,9 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
     } else {
         None
     };
-    let check_inputs = || {
+    let check_inputs = |old: &Option<(File, String)>| {
         Root::bind(source, Some(&media.id))?;
-        if let Some((file, expected)) = &old_file {
+        if let Some((file, expected)) = old {
             if stamp(file)? != *expected
                 || stamp(&private_file(&dir.join("library.mpx"))?)? != *expected
             {
@@ -1696,7 +1737,7 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
     let mut scanner = Scanner {
         dir,
         media: &media,
-        old: old_file.as_ref().map(|(file, _)| file),
+        old: old_file,
         paths,
         sidecars,
         mapping: HashMap::new(),
@@ -1708,7 +1749,7 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
         defer,
     };
     let mut state = None;
-    if old_file.is_some() {
+    if scanner.old.is_some() {
         // A missing file is detected by the count even when all surviving
         // rows match. The publishing pass will verify each missing path.
         if scanner.walk(None, Path::new(""), 0)? && scanner.reused == scanner.paths.len() {
@@ -1716,7 +1757,7 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
             // but failed to sync its directory. Retry that barrier even when
             // no new snapshot needs to be written.
             let parent = state_fd(dir)?;
-            check_inputs()?;
+            check_inputs(&scanner.old)?;
             sync_catalog_dir(&parent)?;
             return Ok(scanner.reused);
         }
@@ -1751,7 +1792,12 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
                 .absent
                 .insert(sha256(path.as_bytes()), (row.id.to_string(), row.seq));
         }
-        check_inputs()?;
+        check_inputs(&scanner.old)?;
+        // Windows can refuse to replace an open file. Release this scanner's
+        // reader only after the last frame and both identity checks. The
+        // writer lock still spans publication.
+        #[cfg(windows)]
+        drop(scanner.old.take());
         out.write_all(&(scanner.absent.len() as u64).to_le_bytes())
             .map_err(|_| IO)?;
         for (key, (id, seq)) in &scanner.absent {
@@ -1802,15 +1848,7 @@ impl Engine {
         self.active(false)
     }
     fn active(&self, playback: bool) -> Result<Arc<Index>> {
-        let stamp = || {
-            Ok::<_, &'static str>(signature(
-                &self
-                    .dir
-                    .join("library.mpx")
-                    .symlink_metadata()
-                    .map_err(|_| IO)?,
-            ))
-        };
+        let stamp = || catalog_stamp(&self.dir);
         let current = || self.current.lock().map(|i| Arc::clone(&*i)).map_err(|_| IO);
         let active = current()?;
         if stamp()? == active.stamp {
@@ -1880,7 +1918,8 @@ impl Engine {
             visit(&detail, &lyrics)?;
         }
         index.media()?;
-        if stamp(&index.file)? != index.stamp || !Arc::ptr_eq(&index, &self.index()?) {
+        let file = index.reader()?;
+        if stamp(&file)? != index.stamp || !Arc::ptr_eq(&index, &self.index()?) {
             return Err(CHANGED);
         }
         Ok(index.rows.len())
@@ -2049,14 +2088,7 @@ impl Engine {
                     None
                 };
                 let organizer = index.organizer()?;
-                if signature(
-                    &self
-                        .dir
-                        .join("library.mpx")
-                        .symlink_metadata()
-                        .map_err(|_| IO)?,
-                ) != index.stamp
-                {
+                if catalog_stamp(&self.dir)? != index.stamp {
                     return Err(CHANGED);
                 }
                 let mut reply = organizer.checked_request(

@@ -2,13 +2,16 @@
 #![forbid(unsafe_code)]
 
 use crate::{flac, Result};
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(any(unix, test))]
+use std::{fs, io};
 
 const IO: &str = "unavailable";
 const FORMAT_CHANGED: &str = "changed";
 
+#[cfg(unix)]
 fn open_error(error: io::Error) -> &'static str {
     match error.kind() {
         io::ErrorKind::NotFound => "missing",
@@ -16,6 +19,19 @@ fn open_error(error: io::Error) -> &'static str {
     }
 }
 
+#[cfg(windows)]
+fn open(path: &Path) -> Result<flac::Decoder<File>> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dir = crate::storage::local(parent)?;
+    let media = crate::storage::Root::bind(&dir, None)?;
+    let file = media.access(Path::new(path.file_name().ok_or("invalid")?))?;
+    flac::Decoder::new(file)
+}
+
+#[cfg(unix)]
 fn open(path: &Path) -> Result<flac::Decoder<File>> {
     // These are explicit local file arguments. Exclude devices, links and
     // pipes, and check the descriptor we actually use for decoding.

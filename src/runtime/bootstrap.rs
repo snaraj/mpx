@@ -6,12 +6,12 @@ use crate::{
     codec::{digest, sha256},
     json::Value,
     room::Initialization,
-    storage::{self, identity, private_file, signature, Root, CHANGED},
+    storage::{self, file_id, file_stamp, private_file, Root, CHANGED},
     Engine, Result,
 };
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -47,6 +47,7 @@ fn hex(s: &str, size: usize) -> bool {
 
 // A crash in the first store() can leave a partial record before PENDING
 // exists. Never promote or delete it, or accept named transaction outputs.
+#[cfg(unix)]
 pub(super) fn orphan_marker(dir: &Path, name: &str) -> Result<bool> {
     // A stopped exporter may leave an unpublished partial file.
     // Never read it as a manifest or remove it during bootstrap.
@@ -68,18 +69,18 @@ pub(super) fn orphan_marker(dir: &Path, name: &str) -> Result<bool> {
 // whereas a replacement with identical bytes has a different identity.
 fn fingerprint(path: &Path) -> Result<String> {
     let mut f = private_file(path)?;
-    let meta = f.metadata().map_err(|_| IO)?;
-    check(meta.mode() & 0o7777 == 0o600)?;
+    #[cfg(unix)]
+    check(f.metadata().map_err(|_| IO)?.mode() & 0o7777 == 0o600)?;
+    let before = file_stamp(&f)?;
     let hash = digest(&mut f).map_err(|_| IO)?;
-    let current = private_file(path)?.metadata().map_err(|_| IO)?;
-    check(signature(&current) == signature(&meta))?;
-    Ok(sha256(format!("{}:{hash}", identity(&meta)).as_bytes()))
+    check(file_stamp(&private_file(path)?)? == before)?;
+    Ok(sha256(format!("{}:{hash}", file_id(&f)?).as_bytes()))
 }
 
 fn inputs(dir: &Path, source: &Path, id: &str) -> Result<String> {
-    let volume = identity(&dir.symlink_metadata().map_err(|_| IO)?);
+    let volume = file_id(&storage::state_fd(dir)?)?;
     let media = Root::bind(source, None)?;
-    let path = sha256(source.as_os_str().as_bytes());
+    let path = sha256(source.as_os_str().as_encoded_bytes());
     let manifest = if exists(dir, MANIFEST)? {
         fingerprint(&dir.join(MANIFEST))?
     } else {
@@ -114,6 +115,7 @@ impl Transaction {
     }
 
     fn parse(file: File) -> Result<Self> {
+        #[cfg(unix)]
         check(file.metadata().map_err(|_| IO)?.mode() & 0o7777 == 0o600)?;
         let mut data = String::new();
         file.take(MAX_RECORD + 1)
@@ -215,12 +217,12 @@ pub(crate) fn collection_label(dir: &Path, stamp: &str, media: &str) -> Result<S
     check(committed())?;
     let marker = || storage::private_leaf(&parent, INITIALIZED);
     let file = marker()?;
-    let before = signature(&file.metadata().map_err(|_| IO)?);
+    let before = file_stamp(&file)?;
     let txn = Transaction::parse(file)?;
     check(txn.outputs.is_some() && txn.id != "0".repeat(32))?;
-    check(signature(&marker()?.metadata().map_err(|_| IO)?) == before)?;
-    let volume = identity(&parent.metadata().map_err(|_| IO)?);
-    check(identity(&storage::state_fd(dir)?.metadata().map_err(|_| IO)?) == volume)?;
+    check(file_stamp(&marker()?)? == before)?;
+    let volume = file_id(&parent)?;
+    check(file_id(&storage::state_fd(dir)?)? == volume)?;
     storage::check_catalog(&parent, stamp)?;
     check(committed())?;
     Ok(sha256(
@@ -228,6 +230,7 @@ pub(crate) fn collection_label(dir: &Path, stamp: &str, media: &str) -> Result<S
     ))
 }
 
+#[cfg(unix)]
 pub(super) fn validate_pending(dir: &Path, source: &Path) -> Result<()> {
     Transaction::read(dir)?.validate(dir, source)
 }
@@ -270,10 +273,7 @@ pub(crate) fn publish_catalog(
             // during the scan. Never acquire a lock in a replacement library.
             let lock = Initialization::lock_parent(parent)?;
             let current = storage::state_fd(dir)?;
-            check(
-                identity(&parent.metadata().map_err(|_| IO)?)
-                    == identity(&current.metadata().map_err(|_| IO)?),
-            )?;
+            check(file_id(&parent)? == file_id(&current)?)?;
             Ok(lock)
         });
     }
