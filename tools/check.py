@@ -262,9 +262,9 @@ def idle_cores(sample=0.2):
 def run_lanes(lanes, workers):
     """Run independent lanes side by side. Steps in a lane keep their order.
 
-    A lane starts when three processors are idle or no other lane is running. On a
-    busy machine the lanes so run one at a time, which keeps the sound tests on
-    time and leaves room for other work.
+    A lane starts when three processors are idle, no other lane is running or it
+    waited ten seconds. A busy machine so spreads the starts, which keeps the
+    sound tests on time and leaves room for other work.
 
     A step is (label, command, options). It prints its own output in one piece,
     also when it fails or times out. After a failure no further step starts, and
@@ -276,7 +276,8 @@ def run_lanes(lanes, workers):
 
     def lane(steps):
         with door:
-            while running and not failed.is_set() and idle_cores() < 3:
+            patience = time.monotonic() + 10
+            while running and not failed.is_set() and idle_cores() < 3 and time.monotonic() < patience:
                 time.sleep(0.5)
             running.append(steps)
         try:

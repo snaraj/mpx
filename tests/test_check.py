@@ -321,10 +321,12 @@ class Lanes(unittest.TestCase):
             with patch.object(check.time, "sleep", lambda seconds, real=check.time.sleep: real(min(seconds, .05))):
                 check.run_lanes(lanes, 3)
             self.assertEqual(self.log.getvalue().count(": passed in"), 3)
-            # The same lanes do overlap, and so collide, when processors are idle.
-            self.idle.return_value = 8
-            with self.assertRaises(subprocess.CalledProcessError):
-                check.run_lanes(lanes, 3)
+            # The same lanes do overlap, and so collide, when processors are idle
+            # or when a lane has waited long enough.
+            for idle, clock in ((8, check.time.monotonic), (0.5, iter(range(0, 10**6, 11)).__next__)):
+                self.idle.return_value = idle
+                with patch.object(check.time, "monotonic", clock), self.assertRaises(subprocess.CalledProcessError):
+                    check.run_lanes(lanes, 3)
 
     def test_idle_processors_are_measured(self):
         self.enterContext(patch.object(check, "idle_cores", IDLE_CORES))
