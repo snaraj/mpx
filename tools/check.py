@@ -24,7 +24,7 @@ PUBLIC = {
          ".gitignore", ".gitattributes"),
     ".github": ("pull_request_template.md",),
     ".github/ISSUE_TEMPLATE": ("work-item.md",),
-    "docs": ("icon.md", "listener.md", "guide.html", "updates.md", "project.md", "history.md", "scale.md", "media-controls.md", "listening-tools.md", "android.md", "release.md", "alpha.md", "recovery.md", "offline.md", "gapless.md", "continuity.md", "continuous.md", "device.md", "flux.md", "playback-validation.md", "gallery.md",
+    "docs": ("track-options.svg", "icon.md", "listener.md", "guide.html", "updates.md", "project.md", "history.md", "scale.md", "media-controls.md", "listening-tools.md", "android.md", "release.md", "alpha.md", "recovery.md", "offline.md", "gapless.md", "continuity.md", "continuous.md", "device.md", "flux.md", "playback-validation.md", "gallery.md",
              "architecture.md", "organizing.md", "portable.md", "storage.md", "ci.md", "listening-research.md",
              "macos.md", "ownership.md", "transfer.md", "verification.md", "cluster.md", "container.md", "threat-model.md"),
     "docs/icon": ("colors.tokens.json", "wizard.txt", "six.png", "wizard-day.png", "wizard-night.png",

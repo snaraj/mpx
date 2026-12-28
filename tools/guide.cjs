@@ -41,9 +41,56 @@ async function run(){
     await p.click('#list');
     await shot('tracks');
     await p.click('#grid');
-    for(const name of ['info','artist','artists','addlist','playlists','queue','lyrics','shortcuts','organize','download']){
+// Record a complete edit on the reviewed two-track edition.
+    await p.locator('.tile').filter({hasText:'Day Edition'}).click();
+    const panel=p.locator('#panel');
+    const action=key=>panel.locator('[data-action="'+key+'"]').click();
+    const dialogShot=async name=>{
+      await panel.screenshot({path:path.join(directory,name+'.png'),animations:'disabled'});
+      await p.waitForTimeout(1100);
+    };
+    const first='Light Between Islands',second='Low Sun Choir';
+    const options=title=>p.getByRole('button',{name:'More options for '+title,exact:true}).click();
+    await options(first);
+    await dialogShot('track-options');
+    await action('addlist');
+    await action('create');
+    await panel.getByRole('checkbox').check();
+    await panel.locator('[name=playlist]').fill('Sunday set');
+    await dialogShot('new-playlist');
+    await action('save');
+    await panel.waitFor({state:'hidden'});
+    for(const title of [first,second]){
+      await options(title);
+      await action('addlist');
+      await panel.getByText('Sunday set',{exact:true}).waitFor();
+      if(title===second)await dialogShot('addlist');
+      await action('add');
+      await panel.waitFor({state:'hidden'});
+    }
+    const openSet=async()=>{
+      await p.click('#playlists');
+      await panel.getByText('Sunday set',{exact:true}).click();
+      await panel.locator('.ml-row strong').nth(2).waitFor();
+    };
+    await openSet();
+    const titles=()=>panel.locator('.ml-row strong').allTextContents();
+    assert.deepEqual(await titles(),[first,first,second]);
+    await dialogShot('playlist-order');
+    await panel.getByRole('button',{name:'Move up · Track 3'}).click();
+    await panel.getByText('Moved to position 2.',{exact:true}).waitFor();
+    await panel.getByRole('button',{name:'Close',exact:true}).click();
+    await openSet();
+    assert.deepEqual(await titles(),[first,second,first]);
+    await dialogShot('playlists');
+    await panel.getByRole('button',{name:'Close',exact:true}).click();
+
+    await p.getByRole('button',{name:'Queue '+second,exact:true}).click();
+    await p.waitForFunction(()=>document.querySelector('#queueCount').textContent==='1');
+    for(const name of ['queue','info','artist','artists','lyrics','shortcuts','organize','download']){
       await p.click('#'+name);
       await p.waitForSelector('#panel[open]');
+      if(name==='queue')await panel.getByText(second,{exact:true}).waitFor();
       await shot(name);
       if(name==='lyrics'){
         await p.locator('#lyrics-file').setInputFiles({

@@ -9,7 +9,9 @@
 
 Music Library Management and Streaming
 
-**[Portable](docs/portable.md)** · [Mac](docs/macos.md) · [Android](docs/android.md) · [Index a folder](#start-with-a-music-folder) · [Builds and guides](docs/release.md#choose-a-download)
+**[Portable](docs/portable.md)** · [Mac](docs/macos.md) · [Android](docs/android.md) · [Add an album](docs/project.md#add-an-album) · [Playlists](docs/project.md#make-a-playlist) · [Builds](docs/release.md#choose-a-download)
+
+[![Illustrated track controls. Choose the three dots beside a song for Add to playlist. The plus queues it.](docs/track-options.svg)](docs/project.md#make-a-playlist)
 
 </div>
 
@@ -23,9 +25,13 @@ This guide covers the development tree. Private previews vary by build.
 
 Portable starts in **Session only**. Reloading clears the selection.
 On your own device, choose **Keep offline**, then **Save on this device**.
-Wait for **Saved in this browser**. For a silent tour of the player,
-open `index.html` in your [guide ZIP](docs/release.md#optional-linux-image-and-illustrated-guide).
-The [source template](docs/guide.html) omits release captures.
+Wait for **Saved in this browser**.
+
+For screenshots and a silent tour, find `MPX-<TAG>-guide.zip` in your
+[preview’s assets](https://github.com/snaraj/mpx/releases), unzip it and open
+`index.html`. Some builds omit the guide. The [development guide](docs/guide.html)
+adds a [playlist walkthrough](docs/project.md#make-a-playlist). Screenshots
+ship in the ZIP and vary by version.
 
 ## Start with a music folder
 
@@ -48,7 +54,7 @@ printf '%s\n' '{"op":"search","limit":1}' | .local/mpx-native serve "$PWD/.local
 ```
 
 `serve` reads and writes JSON lines over standard input and output.
-Keep responses private. Repeat the index command after changing files.
+Keep responses private. [Rescan after adding files](docs/project.md#add-an-album).
 On slow storage, append `--defer-hash` to delay full verification until
 first use.
 
@@ -59,7 +65,9 @@ first use.
    on a sleeve to focus **Play**, then **Enter** to listen.
 2. Choose **+** beside a track and wait for **Added to queue**. Press
    **Q** outside text fields for **Up next**, then **Escape** to return.
-3. For offline playback, choose **Save offline** beside **Play**, then
+3. To keep a sequence, use **… → Add to playlist → New playlist** beside
+   a song. [Name, reorder and reopen the list](docs/project.md#make-a-playlist).
+4. For offline playback, choose **Save offline** beside **Play**, then
    **Save selected song** or **Save album**. Wait for verification to
    finish. Disconnect the source and try the recording under **Offline**
    in the same player and profile.
