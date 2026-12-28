@@ -64,7 +64,16 @@ With the [local browser test prerequisites](ci.md) and the existing demo
 fixtures, rebuild the HTML and run `node tests/portable.cjs`. The test runs
 offline and exercises touch layouts, queue changes, reload after removing
 temporary fixture copies, failed replacement and deletion. It invokes Media
-Session handlers directly. On each target phone, also test opening the HTML
+Session handlers directly.
+
+Run `node tests/portable-resume.cjs` on the same build to check native playback
+in Chromium and, on macOS, WebKit. The test alternates Pause and Play 1,000
+times on a silent WAV and checks that the media clock keeps moving. Pause
+takes effect immediately. During a rapid burst, MPX waits 35 ms before
+resuming, so a later Pause, Stop or track change can cancel that request.
+First play and ordinary resumes still start in the original gesture.
+
+On each target phone, also test opening the HTML
 in airplane mode, reloading after closing the browser, seeking and skipping
 with the screen locked, and deleting the saved selection.
 
