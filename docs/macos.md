@@ -4,9 +4,29 @@ Open the signed MPX.app from Applications or Spotlight. A configured server open
 
 ## Add music
 
-Select **+**. Drop audio into the panel, choose files or start by typing the details and then attach a recording. MPX reads one file at a time into a temporary, private copy. Choose **Suggest missing fields** to review guesses from the file name and other tags. Applying selected suggestions changes only the draft. Check the proposed values, then confirm the destination and addition. Cancelling or closing the window discards its unconfirmed draft. Each window stages its own copy. Earlier confirmed files remain in the library.
+For an album already in your music folder, [scan the folder](project.md#add-an-album).
+To copy new files into the library on an import-enabled Mac, first check
+which library is open.
 
-The native importer supports files up to 1 GiB each. FLAC and supported MP3 tags can be edited on the new copy. The editor shows the first credit for each field. Additional credits are preserved. MPX refuses edits that would discard them or require rewriting an unsupported tag layout. Additional supported formats can be previewed and copied unchanged. Source files are never edited. Local publication uses **MPX Imports** in your chosen writable music folder. Identical copies at the same destination are reused. Check the library before retrying after an interrupted import.
+1. Select **Add music** (the **+** in the top bar). Drop recordings into
+   the panel or click **Choose audio files**. You can also type details
+   before attaching a recording.
+2. Check the title, track number, album and album artist. **Suggest missing
+   fields** offers guesses from file names and tags. Applying a suggestion
+   changes only the draft.
+3. Choose **Review import**, check the changes and select **Confirm import**.
+4. In the Mac prompt, check whether the recording will go to your local
+   music folder or the server library. Choose **Add music** to save the copy
+   or **Cancel** to leave this recording out.
+5. Repeat the review and both confirmations for each file. After the last
+   one, wait for **Import complete** and choose **Done**. Open the sleeve
+   in **Collection** and check the track list.
+
+Each window stages one private copy at a time. Closing it discards the
+unconfirmed draft. Earlier confirmed files remain in the library.
+If confirmation fails, check the collection before retrying.
+
+The native importer supports files up to 1 GiB each. FLAC and supported MP3 tags can be edited on the new copy. The editor shows the first credit for each field. Additional credits are preserved. MPX refuses edits that would discard them or require rewriting an unsupported tag layout. Additional supported formats can be previewed and copied unchanged. Source files are never edited. Local publication uses **MPX Imports** in your chosen writable music folder. Identical copies at the same destination are reused.
 
 An operator can configure a hosted build with an absolute, trusted executable in `MPX_NATIVE_IMPORT` alongside the private transport. The app passes one validated suffix and the copy on stdin. Use the [fixed transfer adapter](transfer.md#confirmed-desktop-imports) to stage and publish. Without that adapter a hosted source is read-only for new recordings. Server builds keep the fallback folder read-only for imports. Never distribute a configured build.
 

@@ -29,7 +29,7 @@ the signature or the age of the release.
 
 ## Optional Linux image and illustrated guide
 
-The default build keeps six files. For an authorized eight-file release, run the same delivery checks and use this packaging command **instead of** creating the six-file candidate. Set `EXTRAS` to a dedicated real directory with exactly two regular, unlinked files. Include the leading `v` in the tag, for example `v0.3.0-alpha.5`.
+The default build keeps six files. For an authorized eight-file release, run the same delivery checks and use this packaging command **instead of** creating the six-file candidate. Set `EXTRAS` to a dedicated real directory with exactly two regular, unlinked files. Include the leading `v` in the tag, using the current [application version](../src/version.rs) and the allocated preview number.
 
 ```sh
 python3 -IB tools/distribute.py "$MPX_HEAD" --number "$ALPHA_NUMBER" --extras "$EXTRAS"
@@ -39,6 +39,32 @@ python3 -IB tools/distribute.py "$MPX_HEAD" --number "$ALPHA_NUMBER" --extras "$
 - `MPX-<TAG>-guide.zip` is the **illustrated guide**. Unzip locally and open `index.html` or the Markdown guide. Keep all files at the ZIP root with simple ASCII names. Include UTF-8 `.html` or `.md` documents (up to 1 MiB each), static `.png` screenshots (up to 16 MiB each) and optionally one `walkthrough.webm`. Use stored or deflated entries without comments, extra fields or links to external content. Limit the ZIP to 128 files and 96 MiB both compressed and expanded. Review text, screenshots and the entire recording for private content. The WebM check covers the EBML signature only.
 
 Pass `--extras` only when building. Verification and notes detect the pair automatically and reject incomplete sets. Keep all other staging materials private.
+
+### Refresh the illustrated guide
+
+On every interface change, replay the affected tasks in a clean checkout.
+Use the [integration prerequisites](ci.md#separate-player-integration).
+From the project root, copy the approved demo folders into a new, real
+`.local/demo` directory. Keep all eight synthetic tracks and six `cover.jpg`
+files in their original folders. If the set is unavailable or its digest
+differs, stop and recover the reviewed fixtures. Never substitute personal
+media, regenerate the set or reuse a browser profile.
+
+```sh
+out="$(mktemp -d "$(pwd -P)/.local/guide.XXXXXX")"
+python3 -IB tools/guide.py "$out" "$(git rev-parse HEAD)" --review
+```
+
+Unzip the local review copy. In `capture-index.md`, follow each image,
+poster and recording to its step in `index.html`. Check the controls,
+order, captions and final state at wide and narrow widths. Watch the full
+silent tour. The index checks file coverage, not what is visible.
+
+Update [capture steps](../tools/guide.cjs), [guide text](guide.html),
+[listener instructions](project.md) and the [README illustration](track-options.svg)
+together in the same PR. Rerun on the final revision. Record the revision
+and screens checked. Keep generated media local. Older guides stay with
+their tags. Never publish a review ZIP.
 
 ## Choose a download
 

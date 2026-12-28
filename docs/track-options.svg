@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 314" width="780" height="314" role="img" aria-labelledby="title desc">
+  <title id="title">From a track to a playlist</title>
+  <desc id="desc">Illustration of Soft Meridian in the indexed player. The three dots on a song open Track options, including Add to playlist. The plus adds to the queue.</desc>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#ef4928"/>
+      <stop offset="1" stop-color="#ffad64"/>
+    </linearGradient>
+    <pattern id="grooves" patternUnits="userSpaceOnUse" width="4" height="4">
+      <path fill="#262622" d="M0 0h4v4H0z"/>
+      <path stroke="#383836" d="M0 1h4"/>
+    </pattern>
+  </defs>
+  <rect width="780" height="314" rx="14" fill="#f6f4ed"/>
+  <g transform="translate(30 27)">
+    <circle cx="107" cy="79" r="76" fill="url(#grooves)" stroke="#171717" stroke-width="4"/>
+    <rect width="158" height="158" fill="#073846"/>
+    <path fill="url(#sky)" d="M0 0h158v79H0z"/>
+    <path fill="#ffecaf" d="M59 79a40 40 0 1 1 80 0z"/>
+    <path stroke="#161c23" fill="none" d="M20 50q3-1 6 2 3-4 6-4m4-6q3-1 5 2 2-3 5-4"/>
+    <path stroke="#34808b" d="M0 81h158M0 84h158M0 87h158M16 91h122M0 96h99m8 0h51M7 101h26m16 0h65m9 0h28M0 113h57m21 0h80M29 118h60m4 0h39M0 121h24m20 0h60M3 130h53m9 0h74M18 138h30m36 0h74M8 145h28m70 0h44"/>
+    <path stroke="#ffe59f" stroke-width="2" d="M59 81h80M61 85h75M53 89h80M67 93h78M64 97h62M73 101h53M65 106h69M79 110h42M82 115h54M68 121h44M91 127h26M80 134h34M88 142h15M83 150h27"/>
+    <text fill="#fff5dc" font-size="24" x="79" y="30" text-anchor="middle" font-family="Georgia,serif" font-style="italic">Soft Meridian</text>
+  </g>
+  <g fill="#25251e" font-family="Arial,sans-serif" font-size="17">
+    <text x="239" y="73" font-family="Georgia,serif" font-size="36" letter-spacing="-1.7">Soft Meridian</text>
+    <text x="240" y="106" fill="#655f54">Iona Lume · Day Edition</text>
+    <path fill="#25251e" d="M240 130h42v42h-42z"/>
+    <path fill="white" d="M256 142l14 9-14 9z"/>
+    <g stroke="#292a25" stroke-width="2" fill="none">
+      <path stroke="#cdc9bf" d="M293 130h42v42h-42zM346 130h42v42h-42z"/>
+      <path d="M314 140v14m-6-6 6 6 6-6m-15 6v6h18v-6m34-11h19m-19 7h12m-12 7h8m10-5v10m-5-5h10"/>
+      <circle cx="419" cy="151" r="10"/>
+      <path d="M419 146v2m0 3v6"/>
+    </g>
+    <path stroke="#d4d0c7" d="M30 202h431M30 248h431"/>
+    <g fill="#69665e" font-size="14">
+      <text x="30" y="231">01</text><text x="30" y="277">02</text>
+      <text x="317" y="231">0:24</text><text x="317" y="277">0:27</text>
+    </g>
+    <g font-weight="bold">
+      <text x="62" y="232">Light Between Islands</text><text x="62" y="278">Low Sun Choir</text>
+      <text x="380" y="275">…</text><text x="438" y="278" font-size="23">+</text>
+      <text x="438" y="232" font-size="23">+</text>
+    </g>
+    <g fill="#b33510">
+      <circle cx="388" cy="225" r="19"/>
+      <path fill="none" stroke="#b33510" stroke-width="2" d="M388 211v-22h89V37h30"/>
+      <path d="M502 31l10 6-10 6z"/>
+    </g>
+    <g fill="#fff"><circle cx="381" cy="225" r="2"/><circle cx="388" cy="225" r="2"/><circle cx="395" cy="225" r="2"/></g>
+    <rect x="517" y="14" width="249" height="286" rx="10" fill="#fffef9" stroke="#d4d0c7"/>
+    <text x="537" y="46" font-family="Georgia,serif" font-size="24">Track options</text>
+    <text x="735" y="44" text-anchor="middle" font-size="23">×</text>
+    <path fill="#ebe9e1" d="M535 61h213v36H535z"/>
+    <path stroke="#b33510" stroke-width="3" d="M535 61v36"/>
+    <text x="546" y="85" font-size="16">Light Between Islands</text>
+    <g stroke="#d4d0c7" fill="none">
+      <rect x="535" y="108" width="213" height="31" rx="16" fill="#25251e"/>
+      <rect x="535" y="145" width="213" height="31" rx="16"/>
+      <rect x="535" y="182" width="213" height="31" rx="16" stroke="#b33510" stroke-width="2.5"/>
+      <rect x="535" y="219" width="213" height="31" rx="16"/>
+      <rect x="535" y="256" width="213" height="31" rx="16"/>
+    </g>
+    <g text-anchor="middle" font-size="16" font-weight="bold">
+      <text x="642" y="129" fill="#fff">Play next</text><text x="642" y="166">Add to queue</text>
+      <text x="642" y="203" fill="#a32b08">Add to playlist</text>
+      <text x="642" y="240">Lyrics</text><text x="642" y="277">About the artist</text>
+    </g>
+  </g>
+</svg>
