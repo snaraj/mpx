@@ -29,7 +29,7 @@ the signature or the age of the release.
 
 ## Optional Linux image and illustrated guide
 
-The default build keeps six files. For an authorized eight-file release, run the same delivery checks and use this packaging command **instead of** creating the six-file candidate. Set `EXTRAS` to a dedicated real directory with exactly two regular, unlinked files. Include the leading `v` in the tag, for example `v0.3.0-alpha.5`.
+The default build keeps six files. For an authorized eight-file release, run the same delivery checks and use this packaging command **instead of** creating the six-file candidate. Set `EXTRAS` to a dedicated real directory with exactly two regular, unlinked files. Include the leading `v` in the tag, using the current [application version](../src/version.rs) and the allocated preview number.
 
 ```sh
 python3 -IB tools/distribute.py "$MPX_HEAD" --number "$ALPHA_NUMBER" --extras "$EXTRAS"
@@ -43,11 +43,15 @@ Pass `--extras` only when building. Verification and notes detect the pair autom
 ### Refresh the illustrated guide
 
 On every interface change, replay the affected tasks in a clean checkout.
-Use the [integration prerequisites](ci.md#separate-player-integration) and
-the eight synthetic tracks. Never use a personal library or browser profile.
+Use the [integration prerequisites](ci.md#separate-player-integration).
+From the project root, copy the approved demo folders into a new, real
+`.local/demo` directory. Keep all eight synthetic tracks and six `cover.jpg`
+files in their original folders. If the set is unavailable or its digest
+differs, stop and recover the reviewed fixtures. Never substitute personal
+media, regenerate the set or reuse a browser profile.
 
 ```sh
-out="$(mktemp -d)"
+out="$(mktemp -d "$(pwd -P)/.local/guide.XXXXXX")"
 python3 -IB tools/guide.py "$out" "$(git rev-parse HEAD)" --review
 ```
 

@@ -29,9 +29,10 @@ Wait for **Saved in this browser**.
 
 For screenshots and a silent tour, find `MPX-<TAG>-guide.zip` in your
 [preview’s assets](https://github.com/snaraj/mpx/releases), unzip it and open
-`index.html`. Some builds omit the guide. The [development guide](docs/guide.html)
-adds a [playlist walkthrough](docs/project.md#make-a-playlist). Screenshots
-ship in the ZIP and vary by version. [Refresh the guide](docs/release.md#refresh-the-illustrated-guide).
+`index.html`. Some builds omit the guide. Read the
+[playlist walkthrough](docs/project.md#make-a-playlist) here. Screenshots
+ship in the matching ZIP. [Guide source](docs/guide.html) ·
+[Refresh the guide](docs/release.md#refresh-the-illustrated-guide)
 
 ## Start with a music folder
 
@@ -55,8 +56,8 @@ printf '%s\n' '{"op":"search","limit":1}' | .local/mpx-native serve "$PWD/.local
 
 `serve` reads and writes JSON lines over standard input and output.
 Keep responses private. [Rescan after adding files](docs/project.md#add-an-album).
-On slow storage, append `--defer-hash` to delay full verification until
-first use.
+On slow storage, add `--defer-hash` to the end of the `index` command to
+delay full verification until first use.
 
 ## First listen in the indexed player
 
@@ -108,8 +109,8 @@ supported yet. Recognizing a file, decoding it and measuring sound at a
 
 | Status | What you can expect |
 | --- | --- |
-| Verified on emulators | [Android](docs/android.md) opened the local player on cold start and after a forced stop on four ARM64 images with [WebView 124](https://github.com/snaraj/mpx/issues/146#issuecomment-8138687643) and [149](https://github.com/snaraj/mpx/issues/146#issuecomment-8139314083) at `cee7299`. |
-| Tested on one phone | [MPX Client](https://github.com/snaraj/mpx-client) build 12 showed a tappable album after [1.405 s on one iPhone](https://github.com/snaraj/mpx-client/issues/102#issuecomment-8147652669). The return test included automation time and used an existing pairing. It did not play audio. |
+| Verified on emulators | [Android](docs/android.md) opened the local player on cold start and after a forced stop on four ARM64 images with [WebView 124](https://github.com/snaraj/mpx/issues/146#issuecomment-8138687643) and [149](https://github.com/snaraj/mpx/issues/146#issuecomment-8139314083) at `cee7299`. Both starts passed on all four images. |
+| Tested on one phone | [MPX Client](https://github.com/snaraj/mpx-client) build 12 showed a tappable album [1.405 s after the request to reopen it on an iPhone](https://github.com/snaraj/mpx-client/issues/102#issuecomment-8147652669). The return test included automation time and used an existing pairing. It did not play audio. |
 | In progress | [Cover previews and performer credits](https://github.com/snaraj/mpx/issues/118) for the phone library. [Independent phone streaming](https://github.com/snaraj/mpx/issues/37) is still blocked. |
 | Planned | [Pair a new desktop library over Wi-Fi](https://github.com/snaraj/mpx/issues/148), then [reconnect across networks](https://github.com/snaraj/mpx/issues/149). |
 | Deferred | [Automatic backup recovery](https://github.com/snaraj/mpx/issues/68) and [uninterrupted playback during rescans](https://github.com/snaraj/mpx/issues/69) are outside this alpha. |
