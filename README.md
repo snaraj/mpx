@@ -7,7 +7,7 @@
 
 # MPX 0.4.0
 
-Browse your music by sleeve, compare editions and keep verified copies offline.
+Music Library Management and Streaming
 
 **[Portable](docs/portable.md)** · [Mac](docs/macos.md) · [Android](docs/android.md) · [Index a folder](#start-with-a-music-folder) · [Builds and guides](docs/release.md#choose-a-download)
 
