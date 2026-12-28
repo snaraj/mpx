@@ -21,7 +21,7 @@ pub(super) struct Activity {
     started: Instant,
     totals: BTreeMap<Label, u64>,
     last: BTreeMap<(Label, Label), Instant>,
-    write: Box<dyn FnMut(&str) + Send>,
+    pub(super) write: Box<dyn FnMut(&str) + Send>,
 }
 
 impl Activity {
@@ -140,10 +140,10 @@ mod daemon {
     }
 
     pub(in crate::runtime) struct Sample {
-        operation: Label,
+        pub(in crate::runtime) operation: Label,
         action: Label,
-        error: Option<Label>,
-        read_bytes: usize,
+        pub(in crate::runtime) error: Option<Label>,
+        pub(in crate::runtime) read_bytes: usize,
         response_bytes: usize,
     }
 
@@ -229,6 +229,10 @@ mod daemon {
     }
 
     impl Activity {
+        pub(in crate::runtime) fn active(&self) -> u64 {
+            self.totals["active"]
+        }
+
         pub(in crate::runtime) fn startup(&mut self) {
             self.emit("startup", vec![("version", crate::version::VERSION.into())]);
         }

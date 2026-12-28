@@ -212,6 +212,8 @@ unrun integration separately. Keep local paths and raw logs private.
    of the image tar and the SHA-256 of the unmodified Helm output in
    `deploy/library.json` as `source`, `image`, `archive` and `manifest`.
    Render with `helm template library deploy/mpx --namespace mpx --set-string storage=library --set-string image="$IMAGE"`.
+   For [optional summaries](observability.md), add `--set-string observability.mode=summary`
+   when rendering and `"observability": "summary"` in the pin. Omit both by default.
    Sign the pin as a separate commit changing just that file. Review both commits.
    Run `make ci` again on the pin. A source change requires a new build and pin.
 3. Set `MPX_HEAD` to the approved signed **pin commit**. The checked-out tree

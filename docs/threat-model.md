@@ -45,3 +45,13 @@ revision. Both are reviewed locally. It accepts one rendered manifest hash and
 two namespaced resource identities. It refuses conflicting ownership and never
 prunes resources or forces field conflicts. The development operator controls
 the transport. No Git token or reconciliation credentials enter the workload.
+
+## Optional resident monitoring
+
+[Aggregate summaries](observability.md) require a separate signed render
+for the library deployment. They reuse local stderr and create no remote
+access, collector, endpoint or authority. Treat activity counts and times
+as private evidence. The local media outcome, timestamps and sequence stay
+outside the metric projection. Forward only the approved families under
+separate operator policy. Discard stale snapshots. Keep the single writer,
+network isolation and rollback checks unchanged.

@@ -115,6 +115,31 @@ class PlanTests(unittest.TestCase):
             self.assertIn(field, raw)
         self.assertEqual(raw.count(b"readOnly: true"), 2)
 
+    def test_only_approved_summary_changes_the_environment(self):
+        old = flux.workload(self.pin)
+        self.pin["observability"] = "summary"
+        with self.assertRaisesRegex(ValueError, "signed render"):
+            flux.workload(self.pin)
+        anchor = b"            - name: HOME\n              value: /tmp\n"
+        addition = b"            - name: MPX_OBSERVABILITY\n              value: summary\n"
+        raw = old.replace(anchor, anchor + addition)
+        self.pin["manifest"] = flux.sha(raw)
+        self.approval["evidence"]["admittedManifest"] = self.pin["manifest"]
+        self.seal()
+        files = self.plan()
+        self.assertEqual(files[Path("mpx") / self.pin["manifest"] / "library.yaml"], raw)
+        commit = "e" * 40
+        live = self.rollout(files, commit)
+        node = self.approval["evidence"]["storage"]["node"]
+        flux.check_rollout(live, files, commit, node)
+        for spec in (live["pods"][0]["spec"], live["deployment"]["spec"]["template"]["spec"]):
+            c, = spec["containers"]
+            for edit in (dict(env=flux.deploy.library_env(False)), dict(envFrom=[{}])):
+                with patch.dict(c, edit), self.assertRaisesRegex(ValueError, "Unapproved runtime"):
+                    flux.check_rollout(live, files, commit, node)
+        with patch.dict(self.pin, observability="other"), self.assertRaisesRegex(ValueError, "observability"):
+            flux.workload(self.pin)
+
     def test_opt_in_isolated_suspended_plan(self):
         args = ["--approval", str(self.approval_file), "--approved-sha256", self.digest,
                 "--pin", str(self.pin_file), "--stage", str(self.stage)]
@@ -280,6 +305,10 @@ class PlanTests(unittest.TestCase):
         pod = dict(metadata=dict(namespace="mpx", ownerReferences=[dict(uid="rs", controller=True)]),
                    spec=dict(nodeName=node), status=dict(phase="Running", conditions=[ready],
                                                          containerStatuses=[container]))
+        summary = controller["metadata"]["annotations"].get("mpx.local/observability") == "summary"
+        containers = [dict(name="mpx", env=flux.deploy.library_env(summary))]
+        deployment["spec"] = dict(template=dict(spec=dict(containers=deepcopy(containers))))
+        pod["spec"]["containers"] = containers
         for obj in (pod, deployment):
             obj["metadata"]["annotations"] = {"mpx.local/version": controller["metadata"]["annotations"]["mpx.local/version"]}
         snapshot = dict(controller=controller, deployment=deployment, replicaSets=[rs], pods=[pod],
