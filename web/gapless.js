@@ -699,7 +699,10 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
         check(Number.isSafeInteger(count)&&count>0&&count<=limit&&r.tail+count<=end&&
           Array.isArray(planes)&&planes.length===channels&&
           planes.every(p=>p instanceof Float32Array&&p.length>=count));
-        if(link?.operation&&!r.submitted)link.diagnostics.log(link.operation,'decode.pcm');
+        if(link?.operation&&!r.submitted){
+          link.hasPCM=true;
+          link.diagnostics.log(link.operation,'decode.pcm');
+        }
         // Hold at most one decoded block beyond the scheduled window.
         // Completion frees space; it never selects or starts a track.
         while(budget.queued+count>limit){
@@ -954,18 +957,21 @@ export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fai
       const reader=await read(entry.item,signal);
       signal.throwIfAborted();
       if(!op)return blocks(layout,entry,reader,offset,signal);
-      let first=true;
+      let initial=0;
+      part.hasPCM=false;
       part.readFailed=false;
       part.reading=false;
       return blocks(layout,entry,async(start,end,request)=>{
         try{
+          // Input after the first byte can dominate startup. Bound detail
+          // to eight reads and never trace steady-state chunks individually.
+          const n=part.hasPCM||initial>8?0:++initial;
+          if(n>1)diagnostics.log(op,n<=8?'range.more':'range.limited');
           part.reading=true;
           const bytes=await reader(start,end,request);
           if(!signal.aborted)part.reading=false;
-          if(first&&!signal.aborted){
-            first=false;
-            diagnostics.log(op,'range.received');
-          }
+          if(n&&n<=8&&!signal.aborted)
+            diagnostics.log(op,n===1?'range.received':'range.ready');
           return bytes;
         }catch(error){
           if(!signal.aborted){part.readFailed=true;part.reading=false;}

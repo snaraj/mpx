@@ -41,6 +41,10 @@ async function run(browser){
       assert(stages.indexOf(stage)>last,stage+' missing or reordered '+stages.join(','));
       last=stages.indexOf(stage);
     }
+    const extra=stages.filter(s=>s==='range.more').length;
+    assert(extra>=1&&extra<=7);
+    assert.equal(stages.filter(s=>s==='range.ready').length,extra);
+    assert(stages.lastIndexOf('range.ready')<stages.indexOf('decode.pcm'));
     for(const [i,row] of events.entries()){
       assert.equal(row.v,1);
       assert.equal(row.seq,i);
@@ -94,5 +98,40 @@ async function run(browser){
     },canary);
     assert.deepEqual(result,{off:0,total:10002,kept:962,first:'output.failed',stale:0,expired:0,stopped:true,erased:true});
   });
+
+  // The same silent symptom must identify a different first failed stage.
+  for(const first of ['range.failed','decode.failed','output.failed']){
+    const local=fixtureBridge(fixtures()),call=local.call;
+    local.call=async request=>{
+      if(request.op!=='read')return call(request);
+      if(first==='range.failed')return {ok:false,error:'changed'};
+      const response=await call(request);
+      if(first==='decode.failed')response.result.data=Buffer.alloc(request.count).toString('base64');
+      return response;
+    };
+    await withPlayer(browser,local,async page=>{
+      const open=async()=>{
+        await page.click('#settings');
+        await page.getByRole('button',{name:'Developer',exact:true}).click();
+      };
+      await open();
+      await page.click('#diagnosticsEnable');
+      await page.click('#soundClose');
+      if(first==='output.failed')await page.evaluate(marker=>{
+        AudioContext.prototype.resume=async()=>{throw Error(marker);};
+      },canary);
+      await command(page,'select','#play');
+      await page.click('#library');
+      await open();
+      await page.locator('.diag-failure').first().waitFor();
+      await page.getByRole('button',{name:'Preview report'}).click();
+      const json=await page.getByLabel('Report preview').inputValue();
+      assert(!json.includes(canary));
+      const events=json.trim().split('\n').map(row=>JSON.parse(row));
+      assert.equal(events.find(e=>e.result==='failed')?.event,first);
+      assert.equal(events.some(e=>e.event==='range.received'),first==='decode.failed');
+      assert(!events.some(e=>e.event==='output.submitted'||e.event==='decode.pcm'));
+    });
+  }
 }
 module.exports={run};

@@ -45,6 +45,11 @@ the entire selected set.
 | An output block was submitted | Check the output route. Submission alone cannot establish audibility. |
 | System playback took over | The browser may hide decoding and device details. Treat missing stages as unknown. |
 
+A decoder may need several reads before it can produce a block. The first
+eight startup reads have individual markers. **Further startup reads
+omitted** means later read durations are unknown. Time from the first bytes
+to the first PCM block includes any additional input waits.
+
 The report excludes filenames, personal metadata, audio, endpoints, grants,
 wall-clock dates and original error text. Relative timings still reveal
 activity, so prefer one attempt. Search text stays in the view. Nothing
