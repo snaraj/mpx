@@ -219,7 +219,7 @@ function format(t){
   return join([t.format,t.bits&&t.bits+' BIT',t.rate&&t.rate/1000+' kHz']);
 }
 function controls(){
-  const active=current&&!paused();
+  const active=current&&wantsPlay();
   icon($('play'),active&&current===selected?'pause':'play');
   $('play').title=active&&current===selected?'Pause':'Play';
   attr($('play'),'label',$('play').title);
@@ -338,7 +338,7 @@ function mediaControls(){
   const key='mpx.controls.v1';
   let enabled=allowed(),active=null,away=false,played=false,restored=false,initial=0;
   const actions={
-    play:()=>{if(paused())toggle();},
+    play:()=>{if(!wantsPlay())toggle();},
     pause,
     stop:()=>{pause();engine.stop();seek(0);},
     previoustrack:previous,
@@ -419,7 +419,12 @@ function mediaControls(){
   }
   window.addEventListener('mpxcontrolschange',preference);
   window.addEventListener('storage',event=>{if(event.key===key||event.key===null)preference();});
-  window.addEventListener('pagehide',()=>{away=true;clear();});
+  window.addEventListener('pagehide',()=>{
+    away=true;
+    clear();
+    // A timer can already have fired while play() is still unsettled.
+    if(nativeAttempt)pause();
+  });
   window.addEventListener('pageshow',()=>{away=false;preference();});
   audio.addEventListener('ratechange',()=>{if(mediaURL)sync();});
   return {sync,reset,restore(){restored=true;sync();},anchor(){initial=engine.seconds;}};
@@ -429,6 +434,16 @@ function mediaControls(){
 let resumeAt=0,passive=true,playRequested=false;
 function paused(){
   return engine.active?engine.paused:!mediaURL||audio.paused;
+}
+// The toggle follows intent. Media Session and checkpoints use the actual clock.
+let nativeAttempt=null,pausedAt=-Infinity;
+function wantsPlay(){
+  return nativeAttempt?.timer!=null||!paused();
+}
+function retireNative(){
+  if(nativeAttempt?.timer!=null)clearTimeout(nativeAttempt.timer);
+  nativeAttempt=null;
+  pausedAt=-Infinity;
 }
 function duration(){
   return mediaURL?audio.duration:current?.duration;
@@ -445,6 +460,7 @@ function checkpointPlayback(){
   if(!passive)checkpoint();
 }
 function unload(){
+  retireNative();
   platform.reset();
   passive=true;
   playRequested=false;
@@ -471,18 +487,31 @@ function loadNative(metadata=false){
 }
 function playNative(){
   if(!mediaURL)loadNative();
-  const url=mediaURL;
-  sound.media();
-  // A previous source can still have media events queued after a skip.
-  audio.play().then(()=>{
-    if(url===mediaURL&&!audio.ended&&!audio.error)platform.sync(true);
-  },error=>{
-    if(url===mediaURL&&error.name!=='AbortError'){
+  // WebKit can stall for seconds after repeated pause/play across tasks.
+  // Keep first play and ordinary gestures synchronous. Only a rapid resume
+  // waits for a quiet interval, without seeking or replacing the source.
+  const quiet=35,attempt=nativeAttempt={};
+  function begin(){
+    if(attempt!==nativeAttempt)return;
+    attempt.timer=null;
+    sound.media();
+    audio.play().then(()=>{
+      if(attempt!==nativeAttempt)return;
+      nativeAttempt=null;
+      if(!audio.paused&&!audio.ended&&!audio.error)platform.sync(true);
+    },error=>{
+      // Even on the same URL a newer play may already have succeeded.
+      if(attempt!==nativeAttempt)return;
+      retireNative();
       playRequested=false;
+      if(error.name==='AbortError')return;
       platform.reset();
+      controls();
       notify(error.name==='NotAllowedError'?'Press Play to begin.':'This browser could not play the file. Check the format or reopen your music.');
-    }
-  });
+    });
+  }
+  if(performance.now()-pausedAt<quiet)attempt.timer=setTimeout(begin,quiet);
+  else begin();
 }
 function play(){
   passive=false;
@@ -508,7 +537,7 @@ function start(t,sequence=t.release.tracks,restoreAt=null){
   controls();
 }
 function pause(){
-  if(paused())return;
+  if(paused()&&!nativeAttempt)return;
   platform.sync();
   playRequested=false;
   if(engine.active){
@@ -516,15 +545,23 @@ function pause(){
     tick();
     controls();
     checkpointPlayback();
-  }else sound.pause();
+  }else{
+    const queued=nativeAttempt?.timer!=null;
+    retireNative();
+    pausedAt=performance.now();
+    if(!queued)sound.pause();
+    controls();
+    platform.sync();
+  }
 }
 function toggle(){
   if(!current){if(selected)start(selected);return;}
-  if(paused())play();else pause();
+  if(wantsPlay())pause();else play();
 }
 function advance(joined=null){
   const next=joined||successor();
   if(!next){
+    retireNative();
     playRequested=false;
     platform.reset();
     if(!mediaURL){
@@ -619,8 +656,10 @@ audio.onseeked=()=>{if(mediaURL){platform.sync();checkpointPlayback();}};
 audio.onended=()=>{if(mediaURL&&current&&audio.ended)advance();};
 audio.onerror=()=>{
   if(mediaURL&&current&&audio.error){
+    retireNative();
     playRequested=false;
     platform.reset();
+    controls();
     notify('Cannot play this file. Try another format or reopen your music.');
   }
 };

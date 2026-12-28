@@ -79,6 +79,10 @@ pub(crate) fn folder() -> Result<Option<PathBuf>> {
         pool(|| {
             let app = application();
             msg!(Bool,app,c"setActivationPolicy:",isize=>0);
+            // The modal picker precedes the player's run loop. Finish launch
+            // so Accessibility can reach it, before the player has a delegate.
+            msg!((), app, c"finishLaunching");
+            super::native::restore_icon();
             msg!((),app,c"activateIgnoringOtherApps:",Bool=>YES);
             let panel = msg!(Id, class(c"NSOpenPanel"), c"openPanel");
             msg!((),panel,c"setCanChooseFiles:",Bool=>NO);
