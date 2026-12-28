@@ -402,8 +402,8 @@ function submitOffline(ctx,buffer,output,at,offset){
   pcm.connect(output);
   pcm.start(at,offset);
 }
-function playbackSource(ctx,buffer,fail){
-  if(typeof ctx.startRendering!=='function'){
+function playbackSource(ctx,buffer,offline,fail){
+  if(!offline){
     const node=ctx.createBufferSource();
     node.buffer=buffer;
     return node;
@@ -438,6 +438,7 @@ function playbackSource(ctx,buffer,fail){
 // sources only on a manual seek or resume. A stale ended event has no authority.
 export function timeline(context,program,target,ended,failed=error=>{throw error;}){
   const {rate,frames,entries,buffer}=program;
+  const offline=typeof context.startRendering==='function';
   let source=null,base=0,when=0,closed=false;
   function position(){
     const elapsed=source?Math.max(0,Math.round((context.currentTime-when)*rate)):0;
@@ -461,7 +462,7 @@ export function timeline(context,program,target,ended,failed=error=>{throw error
   }
   function play(at=context.currentTime+0.025){
     if(closed||source)return;
-    const node=playbackSource(context,buffer,error=>{
+    const node=playbackSource(context,buffer,offline,error=>{
       if(node!==source||closed)return;
       pause();
       failed(error);
@@ -523,6 +524,7 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
   // Linked clocks own independent reads and sources but share a single six
   // second budget. Only one fills at a time, in playback order.
   const budget=link?.budget??{queued:0,wake:null};
+  const offline=!link?.realtime&&typeof context.startRendering==='function';
   const {rate,channels,frames,entries}=layout;
   const limit=6*rate,headroom=0.005;
   // Align the very first start too. A 25 ms delay lands on a half sample
@@ -625,7 +627,7 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
   function schedule(r,{planes,frames:count}){
     const buffer=context.createBuffer(channels,count,rate);
     for(let c=0;c<channels;c++)buffer.getChannelData(c).set(planes[c].subarray(0,count));
-    const node=playbackSource(context,buffer,error=>{
+    const node=playbackSource(context,buffer,offline,error=>{
       if(run!==r)return;
       closed=true;
       pause();
@@ -702,7 +704,7 @@ export function rolling(context,layout,target,ended,open,failed,buffering,link=n
               resolve();
               // A running clock never waits for decoding. An offline clock
               // can wait for the next full window, EOF, failure or pause.
-              if(run===r&&typeof context.startRendering==='function')
+              if(run===r&&offline)
                 return new Promise(done=>{r.refilled=done;});
             };
           });
@@ -911,8 +913,10 @@ export function continuous({route,next=()=>null,read,warm=()=>{},advance,end,fai
     if(s.future&&s.current.tail!==undefined)s.future.clock.play(s.current.tail);
   }
   function occurrence(s,layout,seconds=0,play={}){
+    // The player owns a running AudioContext, even when a host supplies
+    // a controlled clock. Schedule native sources without waiting for a render.
     const part={
-      play,drain:played?()=>drain(s):null,
+      realtime:true,play,drain:played?()=>drain(s):null,
       layout,budget:s.budget,
       get item(){return layout.entries[0].item;},
       scheduled(tail){
