@@ -14,9 +14,13 @@ which library is open.
 2. Check the title, track number, album and album artist. **Suggest missing
    fields** offers guesses from file names and tags. Applying a suggestion
    changes only the draft.
-3. Choose **Review import**, check the changes and destination, then
-   **Confirm import**. Repeat for each file and wait for **Import complete**.
-   Choose **Done**. In **Collection**, open the sleeve and check the track list.
+3. Choose **Review import**, check the changes and select **Confirm import**.
+4. In the Mac prompt, check whether the recording will go to your local
+   music folder or the server library. Choose **Add music** to save the copy
+   or **Cancel** to leave this recording out.
+5. Repeat the review and both confirmations for each file. After the last
+   one, wait for **Import complete** and choose **Done**. Open the sleeve
+   in **Collection** and check the track list.
 
 Each window stages one private copy at a time. Closing it discards the
 unconfirmed draft. Earlier confirmed files remain in the library.
