@@ -86,7 +86,7 @@ async function reuse(browser) {
     await attach(ctx,hosted,folder);
     const p=await ctx.newPage();
     p.on('pageerror',()=>errors++);
-    p.setDefaultTimeout(15_000);
+    p.setDefaultTimeout(30_000);
     const ready=()=>p.waitForSelector('#collection[aria-busy=false] .track');
     const last=()=>p.locator('#collection .track b').last().textContent();
     const songs=n=>p.waitForFunction(text=>document.getElementById('catalogCount').textContent.startsWith(text),
@@ -328,7 +328,7 @@ async function run() {
     });
     const p = await ctx.newPage();
     p.on('pageerror',()=>errors++);
-    p.setDefaultTimeout(15_000);
+    p.setDefaultTimeout(30_000);
     await p.addInitScript(measure);
     const grid = p.locator('#collection .tile'), songs = p.locator('#collection .track');
     const title = index => songs.nth(index).locator('b').textContent();

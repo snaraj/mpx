@@ -13,7 +13,7 @@ make check
 ```
 
 Use `make ci` to require source checks, the Helm chart and the player
-integration together. Use stable rustc 1.84 or newer, Make, Git, Python 3.12+ with SQLite FTS5, Node,
+integration together. It runs them [side by side](#side-by-side-tests). Use stable rustc 1.84 or newer, Make, Git, Python 3.12+ with SQLite FTS5, Node,
 ShellCheck and Gitleaks with the `dir` subcommand. FFprobe enables an additional
 decoder test. Review skips in the unittest output. To reproduce the reference
 environment, the initial local versions were Python 3.15.2, Node 26.13.0,
@@ -33,7 +33,7 @@ demo, profiles or repository scanner configuration. This checks working files,
 including local edits. It cannot certify other files or commit history.
 
 The same snapshot undergoes native compilation, Rust unit tests and synthetic 100,000-track workloads, Python compilation, Node syntax checks in module
-or CommonJS mode, ShellCheck on the launcher, and verbose unittest discovery.
+or CommonJS mode, ShellCheck on the launcher, and every Python test module.
 A missing required tool, missing input or failed stage returns nonzero.
 
 ### Native build concurrency
@@ -45,8 +45,8 @@ with the temporary import launcher binding. Only that build receives
 output. They read the same staged source and can finish in any order. A failed
 compiler or missing output stops the gate after workers join. All builds must
 succeed before the first test runs. The harness keeps Rust test invocations,
-audio and scale runs, import checks and player integration in their existing
-sequence. No test deadline changes.
+audio and scale runs and import checks in their existing sequence. No compiler
+or native test deadline changes.
 
 `MPX_CHECK_JOBS` accepts `auto` (default), `1`, `2` or `3`. Use `MPX_CHECK_JOBS=1 make check`
 for serial builds. The other numbers cap concurrency. The gate reports the
@@ -83,6 +83,34 @@ Both batches discard their outputs. Record both worker counts and compare
 cleanup and exclude the audit, compiler selection and capacity probes. A pair
 with one worker in both arms only measures serial variation. Timing mode runs
 no tests and cannot establish a passing gate.
+
+### Side-by-side tests
+
+After the native tests, the gate runs one process per Python test module. In
+`make ci` the chart and the player suites run next to them, each with its own
+index, queue and browser. Steps that depend on each other share a lane and keep
+their order. Every step prints its name, result, time and complete output in one
+piece. The first failure stops further steps and fails the gate after the
+running ones end. Steps keep their deadlines. In the browser suites a page load,
+click or wait counts as a hang after 30 seconds. Limits that are part of a check,
+such as an expiring lease, are set where they are checked. The two browser engines of the
+sound suite now have two minutes each instead of two minutes together.
+
+A lane needs about one processor and 1 GiB. The gate starts at most one lane
+for every two logical CPUs and keeps 1 GiB free. Lanes are let in one at a
+time: when three processors are idle, when no other lane is running, or ten
+seconds after the lane before. A busy machine so spreads the starts, which
+keeps the sound tests on time and leaves room for other work. Compilers run at
+a lower priority, so a build does not take processors from another gate's
+tests. `MPX_CHECK_JOBS` caps the lanes too. `MPX_CHECK_JOBS=1 make ci` runs
+every step alone.
+
+On macOS the lanes use the kernel's own figure for available memory, which
+includes the file cache it can give back. The compilers keep the stricter count
+of free pages. Under memory pressure both run one at a time.
+
+Tests belong in `tests/test*.py`. The gate refuses tests in a package, because
+its lanes would not run them.
 
 ## Separate player integration
 

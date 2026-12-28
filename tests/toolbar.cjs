@@ -212,7 +212,7 @@ async function pendingKeys(browser,bridge,dialog,removed){
   try{
     await attach(context,bridge);
     const p=await context.newPage();
-    p.setDefaultTimeout(4000);
+    p.setDefaultTimeout(30_000);
     p.on('pageerror',e=>errors.push(e.name));
     const hold=async key=>{
       armed=true;
@@ -381,7 +381,7 @@ async function run(engine,failures){
       await switchTo(2);
       assert.notEqual(await start(),previous);
       assert(!await p.locator('#device.remote').count());
-      p.setDefaultTimeout(10000);
+      p.setDefaultTimeout(30_000);
       await p.click('#download');
       await p.click('#saveSong');
       await p.waitForSelector('#download:enabled[aria-label^="Song saved"]');

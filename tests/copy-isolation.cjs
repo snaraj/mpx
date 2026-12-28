@@ -234,7 +234,7 @@ async function run(){
       ctx.on('request',req=>{if(new URL(req.url()).origin!==origin)failed=true;});
       const page=ctx.pages()[0]||await ctx.newPage();
       page.on('pageerror',()=>{failed=true;});
-      page.setDefaultTimeout(12000);
+      page.setDefaultTimeout(30_000);
       await page.goto(origin);
       if(offline){
         await page.locator('#saved[aria-pressed=true]').waitFor();

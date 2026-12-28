@@ -428,7 +428,7 @@ async function browserChecks(demo){
     const allowed=url=>url===html||url.startsWith('blob:');
     ctx.on('request',r=>{if(!allowed(r.url()))external.push(r.url());});
     await ctx.route('**/*',r=>allowed(r.request().url())?r.continue():r.abort());
-    ctx.setDefaultTimeout(8000);
+    ctx.setDefaultTimeout(30_000);
     ctx.on('page',page=>{
       page.on('pageerror',e=>{errors.push(e.message);console.error(e.message);});
       page.on('console',msg=>{if(msg.type()==='error'){errors.push(msg.text());console.error(msg.text());}});
@@ -810,7 +810,7 @@ async function browserChecks(demo){
     await p.waitForFunction(settled);
     await saved();
     const other=await ctx.newPage();
-    other.setDefaultTimeout(8000);
+    other.setDefaultTimeout(30_000);
     await other.addInitScript(()=>{
       document.addEventListener('seeked',()=>{window.restoredSeek=true;},true);
     });
