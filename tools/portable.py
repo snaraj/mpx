@@ -1,15 +1,18 @@
 """Open one local music folder in MPX. No network service or remote command."""
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager, ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
+import select
 import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 
 APP = Path(__file__).resolve().parents[1]
 RUNTIME = APP / 'runtime'
@@ -156,11 +159,186 @@ def database(profile):
         folder.mkdir(mode=0o700, exist_ok=True)
         if redirected(folder.lstat()) or not folder.is_dir():
             raise Problem('MPX state must use private local directories without links.')
-    for child in state.iterdir():
-        info = child.lstat()
-        if redirected(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise Problem('Unsafe file in the portable state directory.')
     return state / 'catalog.sqlite'
+
+
+@contextmanager
+def opening(path):
+    # Serialize admission, including first creation of both databases.
+    # Never hold the directory lock while waiting on a playback request.
+    with ExitStack() as stack:
+        directory = None
+        if sys.platform == 'darwin':
+            import fcntl
+            try:
+                directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                stack.callback(os.close, directory)
+                fcntl.flock(directory, fcntl.LOCK_EX)
+            except OSError:
+                directory = None
+        for child in path.parent.iterdir():
+            try:
+                info = child.lstat()
+            except FileNotFoundError:
+                # A previous worker may close and remove its WAL at any time.
+                if child.name.endswith(('-wal', '-shm', '-journal')):
+                    continue
+                raise
+            if redirected(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise Problem('Unsafe file in the portable state directory.')
+        yield directory
+
+
+# A bounded, closed SQLite image can be read through the very descriptor
+# whose identity we check. Other readers retain the normal playback path.
+MAX_IMAGE = 32 * 1024 * 1024
+
+
+def identity(info):
+    return [info.st_dev, info.st_ino]
+
+
+def binding(path, root):
+    return [identity(p.lstat()) for p in (path.parent, path, root)]
+
+
+def marker_for(path):
+    return path.with_name('catalog.history-source')
+
+
+def read_marker(stream):
+    if os.fstat(stream.fileno()).st_size > 1024:
+        raise ValueError('Oversized collection marker')
+    value = json.loads(stream.read(1024))
+    if (not isinstance(value, dict) or set(value) != {'mpx-source-v1', 'files', 'image'}
+            or any(not isinstance(value[k], str) or len(value[k]) != 64
+                   or any(c not in '0123456789abcdef' for c in value[k])
+                   for k in ('mpx-source-v1', 'image'))):
+        raise ValueError('Unknown collection marker')
+    return value
+
+
+def fingerprint(db):
+    if db.execute('PRAGMA page_count').fetchone()[0] * db.execute('PRAGMA page_size').fetchone()[0] > MAX_IMAGE:
+        return None
+    return hashlib.sha256(db.serialize()).hexdigest()
+
+
+def publish(path, opened, label, digest):
+    marker = marker_for(path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stage:
+        try:
+            # Never reassign the scanned bytes to a replacement that arrives
+            # between the last validation and the atomic marker rename.
+            files = [*opened, identity(os.fstat(stage.fileno()))]
+            data = {'mpx-source-v1': label, 'files': files, 'image': digest}
+            stage.write(json.dumps(data).encode())
+            stage.flush()
+            os.fsync(stage.fileno())
+            os.replace(stage.name, marker)
+        except BaseException:
+            Path(stage.name).unlink(missing_ok=True)
+            raise
+
+
+def scan_index(catalog, path, root, directory):
+    # Read SQLite's own view before and after the scan. Never bless a
+    # restored generation based on paths, timestamps or track IDs.
+    with closing(catalog.connect(path)) as db:
+        if directory is None or not hasattr(db, 'serialize'):
+            return catalog.scan(db, root)
+        marker = marker_for(path)
+        version = db.execute('PRAGMA data_version').fetchone()
+        opened = binding(path, root)
+        label = secrets.token_hex(32)
+        try:
+            if marker.exists():
+                with marker.open('rb') as stream:
+                    files = [*opened, identity(os.fstat(stream.fileno()))]
+                    prior = read_marker(stream)
+                if prior['files'] == files and prior['image'] == fingerprint(db):
+                    label = prior['mpx-source-v1']
+        except (OSError, ValueError, sqlite3.Error, RecursionError):
+            # An unrecognised file isn't ours to replace.
+            return catalog.scan(db, root)
+        stats = catalog.scan(db, root)
+        try:
+            digest = fingerprint(db)
+            if (digest and db.execute('PRAGMA data_version').fetchone() == version
+                    and opened == binding(path, root) and opened[0] == identity(os.fstat(directory))):
+                publish(path, opened, label, digest)
+        except (OSError, sqlite3.Error):
+            pass  # Without a matching committed image, playback alone remains available.
+        return stats
+
+
+def snapshot(stack, path, root):
+    queue = stack.enter_context(closing(select.kqueue()))
+    marker = marker_for(path)
+    files = []
+    for p in (path.parent, path, root, marker):
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        events = select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME | select.KQ_NOTE_REVOKE
+        if p in (path, marker):
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return
+            events |= select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND | select.KQ_NOTE_LINK | select.KQ_NOTE_ATTRIB
+        queue.control([select.kevent(fd, filter=select.KQ_FILTER_VNODE,
+                                    flags=select.KQ_EV_ADD, fflags=events)], 0)
+        files.append((fd, identity(info)))
+    opened = [key for _, key in files]
+    with os.fdopen(files[3][0], 'rb', closefd=False) as stream:
+        record = read_marker(stream)
+
+    invalid = False
+
+    def current():
+        nonlocal invalid
+        if invalid:
+            return
+        try:
+            if (opened == [*binding(path, root), identity(marker.lstat())]
+                    and all(not Path(str(path) + ext).exists() for ext in ('-wal', '-journal'))
+                    and not queue.control(None, 1, 0)):
+                return record['mpx-source-v1']
+        except OSError:
+            pass
+        invalid = True
+
+    if opened != record['files'] or not current():
+        return
+    with os.fdopen(files[1][0], 'rb', closefd=False) as stream:
+        data = stream.read(MAX_IMAGE + 1)
+    if len(data) > MAX_IMAGE or hashlib.sha256(data).hexdigest() != record['image']:
+        return
+    # The verified image is fully checkpointed. SQLite cannot open a WAL
+    # from memory. Select rollback journal format only in this private copy.
+    if data[18:20] != b'\x02\x02':
+        return
+    db = stack.enter_context(closing(sqlite3.connect(':memory:')))
+    db.deserialize(data[:18] + b'\x01\x01' + data[20:])
+    db.row_factory = sqlite3.Row
+    db.execute('PRAGMA query_only=ON')
+    source = db.execute("SELECT value FROM settings WHERE key='source_identity'").fetchone()
+    if source and json.loads(source[0]) == opened[2] and current():
+        return db, current
+
+
+@contextmanager
+def reader(catalog, path, root, *, locked):
+    if locked and sys.platform == 'darwin' and hasattr(sqlite3.Connection, 'deserialize'):
+        with ExitStack() as stack:
+            try:
+                verified = snapshot(stack, path, root)
+            except (OSError, ValueError, sqlite3.Error, RecursionError):
+                verified = None
+            if verified:
+                yield verified
+                return
+    with closing(catalog.connect(path)) as db:
+        yield db, None
 
 
 def launch(root, profile):
@@ -217,17 +395,21 @@ def main(argv=None):
             os.environ['PATHEXT'] = '.EXE'
         profile = profile_name(root)
         db_path = database(profile)
-        if args.serve and not db_path.is_file():
-            raise Problem('Scan this folder before starting the player.')
-        with closing(catalog.connect(db_path)) as db:
+        with ExitStack() as stack:
+            with opening(db_path) as directory:
+                if args.serve:
+                    if not db_path.is_file():
+                        raise Problem('Scan this folder before starting the player.')
+                    db, collection = stack.enter_context(reader(catalog, db_path, root, locked=directory is not None))
+                    row = db.execute("SELECT value FROM settings WHERE key='root'").fetchone()
+                    if not row or row[0] != str(root):
+                        raise Problem('The selected folder does not match this index.')
+                    channel = stack.enter_context(closing(service.room(str(db_path) + '.room.sqlite')))
+                else:
+                    stats = scan_index(catalog, db_path, root, directory)
             if args.serve:
-                row = db.execute("SELECT value FROM settings WHERE key='root'").fetchone()
-                if not row or row[0] != str(root):
-                    raise Problem('The selected folder does not match this index.')
-                with closing(service.room(str(db_path) + '.room.sqlite')) as channel:
-                    service.serve(db, channel)
+                service.serve(db, channel, collection=collection)
                 return 0
-            stats = catalog.scan(db, root)
         print(json.dumps(stats, sort_keys=True), flush=True)
         return 0 if args.index_only else launch(root, profile)
     except Problem as exc:

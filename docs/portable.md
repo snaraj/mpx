@@ -93,10 +93,24 @@ neither Node nor a graphical interface. A nonzero exit means the operation
 failed. If a drive is unavailable, reconnect it and choose the original
 folder. A missing folder never triggers a fallback scan.
 
-This launcher can play your music and show earlier listening history.
-It cannot reliably tell two restored collections apart, so it leaves
-new recording off. Use the native player for [listening history](history.md)
-by collection.
+On macOS this launcher offers opt-in [listening history](history.md) for
+verified local SQLite indexes up to 32 MiB. The scanner records a random
+collection label and the exact index digest and file identities in
+`catalog.history-source` beside the database. This file contains no
+listening records or preferences. The reader checks the opened files and
+loads the verified bytes into a private, read-only memory database. The
+player and preparation worker each need memory for their own snapshot.
+
+Close the player before rescanning. A replacement, pending database journal
+or change during playback can stop recording. Export history before
+restoring an index. A different index needs fresh consent. Keep the state
+directory private and under your control. These checks protect against
+accidental restores. Anyone who can rewrite local state can also change
+the verification record.
+
+Windows, Linux, larger indexes and installations without SQLite image
+support retain playback and access to earlier history without recording
+new intervals. The native player supports collection history independently.
 
 ## What to include
 
