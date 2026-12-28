@@ -40,6 +40,28 @@ python3 -IB tools/distribute.py "$MPX_HEAD" --number "$ALPHA_NUMBER" --extras "$
 
 Pass `--extras` only when building. Verification and notes detect the pair automatically and reject incomplete sets. Keep all other staging materials private.
 
+### Refresh the illustrated guide
+
+On every interface change, replay the affected tasks in a clean checkout.
+Use the [integration prerequisites](ci.md#separate-player-integration) and
+the eight synthetic tracks. Never use a personal library or browser profile.
+
+```sh
+out="$(mktemp -d)"
+python3 -IB tools/guide.py "$out" "$(git rev-parse HEAD)" --review
+```
+
+Unzip the local review copy. In `capture-index.md`, follow each image,
+poster and recording to its step in `index.html`. Check the controls,
+order, captions and final state at wide and narrow widths. Watch the full
+silent tour. The index checks file coverage, not what is visible.
+
+Update [capture steps](../tools/guide.cjs), [guide text](guide.html),
+[listener instructions](project.md) and the [README illustration](track-options.svg)
+together in the same PR. Rerun on the final revision. Record the revision
+and screens checked. Keep generated media local. Older guides stay with
+their tags. Never publish a review ZIP.
+
 ## Choose a download
 
 - **Mac** — `MPX-<TAG>-macOS-arm64.zip` contains a separate [local app](macos.md#start-without-private-configuration) for macOS 13+ on Apple Silicon. Unzip into its own folder, open MPX.app and choose your music folder. It has an ad hoc signature and no notarization or developer identity attestation. macOS may block it.
