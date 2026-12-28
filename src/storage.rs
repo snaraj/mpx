@@ -212,8 +212,6 @@ pub(crate) fn reading(dir: &Path) -> Result<File> {
 fn offer(parent: &File, name: &mut CString) -> Result<Option<File>> {
     let d = parent.as_raw_fd();
     let next = CString::new(NEXT).map_err(|_| IO)?;
-    // An interrupted scan can leave one behind. Readers would wait for it.
-    unsafe { unlinkat(d, next.as_ptr(), 0) };
     // Without the directory no reader can hold the lock either.
     let Ok(lock) = readers(parent) else {
         return Ok(None);

@@ -263,6 +263,7 @@ pub(crate) fn publish_catalog(
     source: &Path,
     state: Option<&Value>,
     fill: impl FnOnce(&mut File) -> Result<()>,
+    unchanged: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     if !exists(dir, PENDING)? {
         check(state.is_none() && exists(dir, CATALOG)?)?;
@@ -274,6 +275,8 @@ pub(crate) fn publish_catalog(
             let lock = Initialization::lock_parent(parent)?;
             let current = storage::state_fd(dir)?;
             check(file_id(&parent)? == file_id(&current)?)?;
+            // Waiting for servers can take long enough to unplug a drive.
+            unchanged()?;
             Ok(lock)
         });
     }

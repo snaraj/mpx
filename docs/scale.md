@@ -70,7 +70,7 @@ median and range of the runs.
 | System | Loaded by the first request | Loaded before publication | Scan without a change |
 | --- | --- | --- | --- |
 | Apple M1 Max | 617 ms (607 to 2,195), 5 runs | 20 ms (13 to 206), 5 runs | 14 ms (12 to 44), 5 runs |
-| Four-core ARM64 Linux, server and scan limited to half a processor and 256 MiB | 3,206 ms (3,114 to 3,232), 3 runs | 63 ms (61 to 65), 6 runs | 62 ms (55 to 63), 4 runs |
+| Four-core ARM64 Linux, server and scan limited to half a processor and 256 MiB | 3,206 ms (3,114 to 3,232), 3 runs | 65 ms (64 to 67), 4 runs | 62 ms (55 to 63), 4 runs |
 
 The Mac also did other work, which explains its slowest runs. Every byte was
 compared with the file. The scan took 2 seconds longer on the Mac and 6 seconds
