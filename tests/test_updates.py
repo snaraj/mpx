@@ -21,6 +21,86 @@ REV, MERGE, PRIOR, DIGEST = "1"*40, "2"*40, "3"*40, "d"*64
 TAG = "v0.3.0-alpha.5"
 
 
+@unittest.skipUnless(sys.platform == "darwin", "Mac build publication uses renamex_np")
+class MacPublication(unittest.TestCase):
+    def setUp(self):
+        import zipfile
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.dest = self.root / "installation"
+        self.dest.mkdir(mode=0o700)
+        self.link = self.dest / "MPX.app"
+        self.old = "build-" + "a" * 64 + "/MPX.app"
+        (self.dest / self.old).mkdir(parents=True)
+        self.link.symlink_to(self.old)
+        self.target = self.dest / ("build-" + DIGEST)
+        self.meta = dict(tag=TAG, platform="arm64")
+        with zipfile.ZipFile(self.root / u.dist.mac_name(self.meta), "x") as archive:
+            for path in u.dist.MAC_FILES:
+                archive.writestr("MPX.app/" + path, path)
+        # Isolate publication from code signing. Never run this synthetic bundle.
+        self.verify = self.enterContext(patch.object(u.dist, "verify_app"))
+
+    def install(self):
+        u.install_mac(self.root, self.meta, self.dest, DIGEST)
+
+    @staticmethod
+    def interrupt_child(root, boundary):
+        import signal
+
+        def stop(*args):
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        owner, name = (u, "publish_mac_build") if boundary == "build" else (os, "replace")
+        with patch.object(u.dist, "verify_app"), patch.object(owner, name, stop):
+            u.install_mac(root, dict(tag=TAG, platform="arm64"), root / "installation", DIGEST)
+
+    def interrupt(self, boundary):
+        import signal
+        import subprocess
+        import sys
+        probe = ("import sys, pathlib; sys.path.insert(0, sys.argv[1]); "
+                 "from tests.test_updates import MacPublication; "
+                 "MacPublication.interrupt_child(pathlib.Path(sys.argv[2]), sys.argv[3])")
+        result = subprocess.run([sys.executable, "-IB", "-c", probe, u.ROOT, self.root, boundary],
+                                timeout=10)
+        self.assertEqual(result.returncode, -signal.SIGTERM)
+        self.assertEqual(os.readlink(self.link), self.old)
+
+    def test_retry_after_interruption_never_sees_a_partial_version(self):
+        self.interrupt("build")
+        self.assertFalse(os.path.lexists(self.target))
+        self.interrupt("selection")
+        for path in u.dist.MAC_FILES:
+            self.assertEqual((self.target / "MPX.app" / path).read_text(), path)
+        self.install()
+        self.assertEqual(self.link.resolve(), self.target / "MPX.app")
+        self.verify.assert_called_with(self.target / "MPX.app", self.meta)
+        self.assertTrue((self.dest / self.old).is_dir())
+
+    def test_racing_empty_build_cannot_be_replaced(self):
+        publish = u.publish_mac_build
+
+        def race(staged, target):
+            target.mkdir()
+            publish(staged, target)
+
+        with patch.object(u, "publish_mac_build", race), self.assertRaises(FileExistsError):
+            self.install()
+        self.assertEqual(list(self.target.iterdir()), [])
+        self.assertEqual(os.readlink(self.link), self.old)
+
+    def test_retry_rejects_a_changed_build(self):
+        self.interrupt("selection")
+        changed = self.target / "MPX.app/Contents/MacOS/MPX"
+        changed.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "Installed release changed"):
+            self.install()
+        self.assertEqual(changed.read_bytes(), b"changed")
+        self.assertEqual(os.readlink(self.link), self.old)
+
+
 class Updates(unittest.TestCase):
     def test_channel_is_explicit(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(u, "approved") as check:
