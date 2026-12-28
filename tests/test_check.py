@@ -1,6 +1,7 @@
 """Exercise the source gate with synthetic capacity and compiler results only."""
 from contextlib import redirect_stderr, redirect_stdout
 import io
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -118,6 +119,7 @@ class NativeBuilds(unittest.TestCase):
         use(patch.object(check.os, "environ", {"MPX_NATIVE_IMPORT": "wrong", "EXTRA": "wrong"}))
         use(patch.object(check.sys, "platform", "darwin"))
         use(patch.object(check, "capacity", return_value=(10, 16384, "fixture")))
+        use(patch.object(check, "idle_cores", return_value=8))
         use(patch.object(check.shutil, "which", return_value="/fixture/rustc"))
         self.lookup = use(patch.object(check.subprocess, "check_output", return_value=str(self.work)))
         use(patch.object(check.subprocess, "run", self.run_command))
@@ -212,6 +214,7 @@ class NativeBuilds(unittest.TestCase):
         (demo / "one.flac").write_bytes(b"fixture")
         (self.work / "tests").mkdir()
         (self.work / "tests/test_one.py").touch()
+        (self.work / "tests/__init__.py").touch()
         calls = []
         verified = []
 
@@ -374,13 +377,32 @@ class Lanes(unittest.TestCase):
         self.assertLess(check.time.monotonic() - started, 10)
         self.assertIn("done", self.log.getvalue())
 
-    def test_every_discovered_module_runs_once(self):
-        found = {path.stem for path in (check.ROOT / "tests").glob("test*.py")}
+    def test_lanes_run_exactly_what_discovery_finds(self):
+        def modules(suite):
+            for test in suite:
+                yield from modules(test) if isinstance(test, unittest.TestSuite) else [type(test).__module__]
+        found = set(modules(unittest.TestLoader().discover(check.ROOT / "tests", top_level_dir=check.ROOT)))
         lanes = check.unit_lanes(check.ROOT, {})
-        self.assertEqual(sorted(args[-1] for lane in lanes for _, args, _ in lane), sorted(f"tests.{name}" for name in found))
+        self.assertEqual(sorted(args[-1] for lane in lanes for _, args, _ in lane), sorted(found))
         self.assertEqual([lane[0][0] for lane in lanes[:-1]], list(check.SLOW_MODULES))
-        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(SystemExit, "Missing Python tests"):
-            check.unit_lanes(Path(tmp), {})
+
+    def test_tests_that_would_not_run_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tests = Path(tmp) / "tests"
+            tests.mkdir()
+            (tests / "__init__.py").touch()
+            with self.assertRaisesRegex(SystemExit, "Missing Python tests"):
+                check.unit_lanes(Path(tmp), {})
+            (tests / "test_one.py").touch()
+            self.assertEqual(len(check.unit_lanes(Path(tmp), {})), 1)
+            (tests / "__init__.py").write_text("import unittest\n")
+            with self.assertRaisesRegex(SystemExit, "would not run"):
+                check.unit_lanes(Path(tmp), {})
+            (tests / "__init__.py").write_text("")
+            (tests / "more").mkdir()
+            (tests / "more/__init__.py").touch()
+            with self.assertRaisesRegex(SystemExit, "would not run"):
+                check.unit_lanes(Path(tmp), {})
 
     def test_worker_bounds(self):
         for cpus, mib, setting, lanes, expected in ((10, 32768, "auto", 30, 5), (10, 32768, "1", 30, 1), (10, 32768, "3", 30, 3),
@@ -388,6 +410,23 @@ class Lanes(unittest.TestCase):
                                                     (10, 4096, "auto", 30, 3), (10, 32768, "auto", 4, 4)):
             with patch.object(check, "capacity", return_value=(cpus, mib, "fixture")):
                 self.assertEqual(check.lane_workers(setting, lanes), expected)
+
+    @unittest.skipUnless(check.shutil.which("node"), "needs Node")
+    def test_the_browser_probe_reads_what_the_suites_import(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(check.os.environ, NODE_PATH=tmp):
+            for name in ("playwright", "playwright-core"):
+                (Path(tmp) / name).mkdir()
+                # Like the real packages, these do not export the browser list.
+                (Path(tmp) / name / "package.json").write_text(
+                    json.dumps({"name": name, "version": "1", "exports": {"./package.json": "./package.json"}}))
+            browsers = Path(tmp) / "playwright-core/browsers.json"
+            browsers.write_text("one")
+            first = check.ask("node", "-p", check.PLAYWRIGHT)
+            browsers.write_text("two")
+            self.assertNotEqual(first, check.ask("node", "-p", check.PLAYWRIGHT))
+            (Path(tmp) / "playwright/package.json").unlink()
+            with self.assertRaises(subprocess.CalledProcessError):
+                check.ask("node", "-p", check.PLAYWRIGHT)
 
     def test_the_file_cache_counts_as_available_only_without_pressure(self):
         with patch.object(check.subprocess, "check_output") as read:
@@ -407,16 +446,18 @@ class Receipts(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(patch.object(check, "ROOT", self.root))
         self.log = self.enterContext(redirect_stdout(io.StringIO()))
-        self.tools, original = "tool 1", subprocess.check_output
+        self.tools, self.browsers, original = "tool 1", "start", subprocess.check_output
 
         def output(args, **options):
             if args[0] == "git":
                 return original(args, **options)
-            if self.tools is None:
+            if self.tools is None or args[:2] == ("node", "-e") and self.browsers is None:
                 raise FileNotFoundError(args[0])
             return self.tools
 
         self.enterContext(patch.object(check.subprocess, "check_output", output))
+        self.enterContext(patch.object(check.shutil, "which", return_value="/fixture/tool"))
+        self.snapshot = self.enterContext(patch.object(check, "snapshot"))
         self.enterContext(patch.object(check, "integration", return_value=[]))
         self.gate = self.enterContext(patch.object(check, "run_gate"))
         # A hook or rebase exports GIT_DIR. These commits must never reach that repository.
@@ -442,11 +483,17 @@ class Receipts(unittest.TestCase):
         self.git("add", name)
         self.git("commit", "-qm", name)
 
-    def ran(self):
+    def ran(self, *mode):
         self.gate.reset_mock()
-        with patch.object(check.sys, "argv", ["check.py", "--ci"]):
+        with patch.object(check.sys, "argv", ["check.py", *(mode or ("--ci",))]):
             check.main()
         return self.gate.called
+
+    def fails(self, *mode):
+        self.gate.side_effect = subprocess.CalledProcessError(1, ["node"])
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.ran(*mode)
+        self.gate.side_effect = None
 
     def merge(self, *, landed=True):
         self.git("switch", "-q", "main")
@@ -465,6 +512,86 @@ class Receipts(unittest.TestCase):
         self.environment["MPX_FRESH"] = "1"
         self.assertTrue(self.ran())
 
+    def test_a_newer_failure_cancels_the_pass(self):
+        for mode in ((), ("check",)):  # The whole gate, or only its source checks.
+            self.assertTrue(self.ran())
+            with patch.object(check.argparse.ArgumentParser, "parse_args", return_value=check.argparse.Namespace(
+                    ci=not mode, integration=False, time_native=None)):
+                self.fails()
+            self.merge()
+            self.assertTrue(self.ran(), "failed on the branch after it passed")
+            self.assertFalse(self.ran(), "the merge itself passed since")
+            self.environment["MPX_FRESH"] = "1"
+            self.fails()
+            del self.environment["MPX_FRESH"]
+            self.assertTrue(self.ran(), "failed on the merge after the branch passed")
+            self.git("switch", "-q", "topic")
+            self.commit(f"next{len(mode)}", "another change")
+
+    def test_a_failure_with_other_tools_or_settings_counts(self):
+        def tool(): self.tools = "tool 2"
+        def missing(): self.tools = None
+        def setting(): self.environment["MPX_CHECK_JOBS"] = "1"
+        def unreadable(): (self.root / f".git/mpx-gates/{check.git('rev-parse', 'HEAD')}-other.json").write_text("")
+        for number, change in enumerate((tool, missing, setting, unreadable)):
+            with self.subTest(change.__name__):
+                self.assertTrue(self.ran())
+                before = dict(self.environment)
+                change()
+                if change is not unreadable:
+                    self.fails()
+                self.tools = "tool 1"
+                self.environment.clear()
+                self.environment.update(before)
+                self.merge()
+                self.assertTrue(self.ran())
+                self.git("switch", "-q", "topic")
+                self.commit(f"more{number}", "another change")
+
+    def test_an_agents_own_path_folder_does_not_prevent_reuse(self):
+        self.assertTrue(self.ran())
+        self.merge()
+        self.environment["PATH"] = "/session/1:" + self.environment["PATH"]
+        self.assertFalse(self.ran())
+        with patch.object(check.shutil, "which", return_value="/session/1/node"):
+            self.assertTrue(self.ran(), "a tool found elsewhere")
+
+    def test_a_failure_of_a_parallel_run_wins(self):
+        def other(*args, **options):
+            check.Results(check.git("rev-parse", "HEAD")).record("failed")
+        self.gate.side_effect = other
+        self.assertTrue(self.ran())
+        self.gate.side_effect = None
+        self.merge()
+        self.assertTrue(self.ran())
+
+    def test_a_skip_still_refuses_what_a_full_run_refuses(self):
+        self.assertTrue(self.ran())
+        self.merge()
+        self.assertFalse(self.ran())
+        self.browsers = None
+        self.assertTrue(self.ran(), "a browser that does not start needs the full run")
+        self.browsers = "start"
+        self.assertFalse(self.ran())
+        self.snapshot.side_effect = SystemExit("Refusing linked or non-regular input")
+        with self.assertRaisesRegex(SystemExit, "linked"):
+            self.ran()
+        self.snapshot.side_effect = None
+        moved = self.root / ".local/moved"
+        self.demo.parent.rename(moved)
+        self.demo.parent.symlink_to(moved)
+        self.assertTrue(self.ran(), "the full run refuses this link itself")
+        self.demo.parent.unlink()
+        moved.rename(self.demo.parent)
+        self.assertTrue(self.ran())
+        self.assertFalse(self.ran())
+        (self.root / ".local").rename(self.root / ".git/moved")
+        (self.root / ".local").symlink_to(self.root / ".git/moved")
+        (self.root / ".git/info").mkdir(exist_ok=True)
+        (self.root / ".git/info/exclude").write_text(".local\n")  # Git does not report this link.
+        with self.assertRaisesRegex(SystemExit, "synthetic demo"):
+            self.ran()
+
     def test_merge_without_an_earlier_pass_runs(self):
         self.merge()
         self.assertTrue(self.ran())
@@ -480,16 +607,23 @@ class Receipts(unittest.TestCase):
                 self.assertTrue(self.ran())
             except subprocess.CalledProcessError:
                 self.assertIs(change, fail)
+            self.assertFalse(self.passes(), change.__name__)
             self.git("checkout", "-q", "a")
         self.gate.side_effect = None
         (self.root / "extra").touch()
         self.assertTrue(self.ran())
+        self.assertFalse(self.passes())
         (self.root / "extra").unlink()
-        self.assertFalse((self.root / ".git/mpx-gates").exists())
+        self.assertTrue(self.ran())
+        self.assertTrue(self.passes())
+
+    def passes(self):
+        return [path for path in (self.root / ".git/mpx-gates").glob("*") if "passed" in path.read_text()]
 
     def test_a_missing_tool_never_fails_a_passing_gate(self):
         self.tools = None
         self.assertTrue(self.ran())
+        self.assertIn("cannot be reused", self.log.getvalue())
         self.merge()
         self.assertTrue(self.ran())
 
@@ -506,6 +640,7 @@ class Receipts(unittest.TestCase):
         def tools(): self.tools = "tool 2"
         def setting(): self.environment["MPX_CHECK_JOBS"] = "1"
         def home(): self.environment["XDG_CACHE_HOME"] = "/other"
+        def path(): self.environment["PLAYWRIGHT_BROWSERS_PATH"] = "/other"
         def fixture(): self.demo.write_bytes(b"two")
         def hidden():
             self.git("update-index", "--skip-worktree", "a")
@@ -514,7 +649,7 @@ class Receipts(unittest.TestCase):
         self.assertTrue(self.ran())
         self.merge()
         self.assertFalse(self.ran())
-        for change in (dirty, untracked, tools, setting, home, fixture, hidden, later):
+        for change in (dirty, untracked, tools, setting, home, path, fixture, hidden, later):
             before = dict(self.environment)
             change()
             self.assertTrue(self.ran(), change.__name__)

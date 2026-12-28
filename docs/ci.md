@@ -110,21 +110,28 @@ of free pages. Under memory pressure both run one at a time.
 
 ### After a merge
 
-`make ci` keeps a receipt in the common Git directory when it passes on a clean
-commit and nothing it read has changed meanwhile. A later run is skipped only
-when all of this holds.
+`make ci` keeps its last result for each commit in the common Git directory. A
+later run is skipped only when all of this holds.
 
 - The checkout is clean and is a merge commit on the fetched `origin/main`.
 - Its source tree is identical to the branch commit it merged.
-- That commit has a receipt with the same tools, browser versions, `MPX_`,
-  browser, Helm, Rust and home folder settings, schemas and synthetic library.
+- That commit's last run passed, with the same tools in the same places, the
+  same Playwright packages and browser list, settings, schemas and synthetic
+  library.
+- No run of either commit failed since, with any tools or settings. A new full
+  run first drops the earlier results of both commits.
+- The source files and the synthetic library pass their usual checks, and both
+  browsers start.
 
 A moved base, an edit or a new tool runs everything. Branch commits and test
 merges of open pull requests always run, so an author's result never replaces a
-reviewer's. Use `MPX_FRESH=1 make ci` to repeat the gate anyway. A receipt saves
-time on this machine. It is not proof for anyone else, so report the original run
-and its commit. If a tool is missing, the gate still reports its result and keeps
-no receipt.
+reviewer's. Use `MPX_FRESH=1 make ci` to repeat the gate anyway. A kept result
+saves time on this machine. It is not proof for anyone else, so report the
+original run and its commit. When a tool or setting cannot be identified, the
+gate still reports its result, says that it cannot be reused and keeps no pass.
+
+Tests belong in `tests/test*.py`. The gate refuses tests in a package, because
+its lanes would not run them.
 
 ## Separate player integration
 

@@ -456,17 +456,20 @@ def run_gate(work, env, jobs, timing=None, extra=lambda player: []):
 
 def unit_lanes(work, env):
     """One process per test module. Every module that discovery would load runs."""
-    modules = sorted(path.stem for path in (work / "tests").glob("test*.py"))
+    tests = work / "tests"
+    modules = sorted(path.stem for path in tests.glob("test*.py"))
     if not modules:
         raise SystemExit("Missing Python tests")
+    if (tests / "__init__.py").read_bytes().strip() or list(tests.glob("*/__init__.py")):
+        raise SystemExit("Keep tests in tests/test*.py. Tests in a package would not run.")
     steps = {name: (name, [sys.executable, "-B", "-m", "unittest", "-v", f"tests.{name}"], dict(cwd=work, env=env))
              for name in modules}
     slow = [[steps.pop(name)] for name in SLOW_MODULES if name in steps]
     return [*slow, list(steps.values())]
 
 
-def integration(work, env, player=None):
-    """Lanes for the player suite. Builds the player unless the gate just did."""
+def fixtures():
+    """The synthetic library and tools that the player suites need."""
     demo = ROOT / ".local" / "demo"
     if (demo.parent.is_symlink() or demo.is_symlink() or not demo.is_dir()
             or not any(demo.iterdir())):
@@ -474,6 +477,12 @@ def integration(work, env, player=None):
     for exe in ("ffmpeg", "ffprobe"):
         if not shutil.which(exe):
             raise SystemExit(f"Missing local prerequisite: {exe}")
+    return demo
+
+
+def integration(work, env, player=None):
+    """Lanes for the player suite. Builds the player unless the gate just did."""
+    demo = fixtures()
     # The player reads its reference FLAC relative to cwd and writes screenshots
     # there. Every lane has its own index and queue in the disposable folder.
     local = work / ".local"
@@ -545,34 +554,104 @@ def merged_topic():
     return parents[1] if same else None
 
 
-def receipt(commit):
-    """Where a passing result for this commit is kept, or None if a tool is missing.
+# Everything the gate takes from its caller. Other variables never reach a step.
+# PATH is bound by where it finds each tool: agents add a folder of their own to
+# it in every session.
+SETTINGS = ("PATH", "HOME", "NODE_PATH", "PLAYWRIGHT_BROWSERS_PATH", "XDG_CACHE_HOME", "KUBECONFORM_SCHEMA_DIR",
+            "MPX_REQUIRE_SCHEMA", "MPX_CHECK_JOBS", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN")
 
-    The name binds the tools, browser versions, settings, schemas and synthetic
+
+# The package that the suites import, the core it loads and the core's browser list.
+PLAYWRIGHT = """
+const {dirname, join} = require('path'), own = require.resolve('playwright/package.json');
+const core = require.resolve('playwright-core/package.json', {paths: [dirname(own)]});
+[own, core, join(dirname(core), 'browsers.json')].map(file => file + require('fs').readFileSync(file)).join()"""
+
+
+def ask(*command, timeout=30):
+    return subprocess.check_output(command, cwd=ROOT, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+
+
+def receipt(commit):
+    """The name of this commit's result, or None if a pass could not be bound.
+
+    The name binds the tools, browser packages, settings, schemas and synthetic
     library that the gate uses, besides the commit itself."""
     tools = (("rustc", "-vV"), ("node", "--version"), ("shellcheck", "--version"), ("gitleaks", "version"),
              ("helm", "version"), ("kubeconform", "-v"), ("yq", "--version"), ("jq", "--version"),
-             ("bash", "--version"), ("make", "--version"), ("ffmpeg", "-version"), ("ffprobe", "-version"),
-             ("node", "-p", "const p=require.resolve('playwright-core/package.json');p+require('fs')"
-                            ".readFileSync(p)+require('fs').readFileSync(p.replace('package.json','browsers.json'))"))
+             ("bash", "--version"), ("make", "--version"), ("git", "--version"), ("ffmpeg", "-version"), ("ffprobe", "-version"),
+             ("node", "-p", PLAYWRIGHT))
     demo = ROOT / ".local/demo"
     try:
         seen = [sys.version, sqlite3.sqlite_version, *os.uname()[::2]]
         for tool in tools:
-            seen += [shutil.which(tool[0]), subprocess.check_output(tool, cwd=ROOT, text=True, timeout=30,
-                                                                    stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)]
+            seen += [shutil.which(tool[0]), ask(*tool)]
         for folder in (demo, Path(os.environ.get("KUBECONFORM_SCHEMA_DIR") or demo)):
-            for path in sorted(folder.rglob("*")):
+            for path in (folder, *sorted(folder.rglob("*"))):
                 if path.is_symlink():
                     return None
                 if path.is_file():
                     seen.append(f"{path.relative_to(folder)} {hashlib.sha256(path.read_bytes()).hexdigest()}")
     except (OSError, subprocess.SubprocessError):
         return None
-    seen += sorted(f"{key}={value}" for key, value in os.environ.items() if key != "MPX_FRESH" and key.startswith(
-        ("MPX_", "PLAYWRIGHT_", "KUBECONFORM_", "HELM_", "NODE_", "RUST", "CARGO", "XDG_", "HOME")))
-    name = f"{commit}-{hashlib.sha256(json.dumps(seen).encode()).hexdigest()[:32]}.json"
-    return (ROOT / git("rev-parse", "--git-common-dir")).resolve() / "mpx-gates" / name
+    seen += [f"{key}={os.environ.get(key)}" for key in SETTINGS if key != "PATH"]
+    return f"{commit}-{hashlib.sha256(json.dumps(seen).encode()).hexdigest()[:32]}.json"
+
+
+class Results:
+    """The last results of some commits, shared by all worktrees.
+
+    A new full run first drops every earlier result of its commits. A failure
+    counts whatever its tools and settings were."""
+
+    def __init__(self, *commits):
+        self.folder = (ROOT / git("rev-parse", "--git-common-dir")).resolve() / "mpx-gates"
+        self.commits = [commit for commit in commits if commit]
+
+    def read(self, commit, name=None):
+        found = []
+        for path in self.folder.glob(name or commit + "-*.json"):
+            try:
+                found.append(json.loads(path.read_text()))
+            except FileNotFoundError:
+                pass
+            except ValueError:
+                found.append({"failed": "unreadable"})
+        return found
+
+    def failed(self):
+        return any("failed" in result for commit in self.commits for result in self.read(commit))
+
+    def passed(self, commit, name):
+        """When the full run with exactly this name passed, unless one failed since."""
+        return None if self.failed() else next((result.get("passed") for result in self.read(commit, name)), None)
+
+    def drop(self):
+        for commit in self.commits:
+            for path in self.folder.glob(commit + "-*.json"):
+                path.unlink(missing_ok=True)
+
+    def record(self, result, name=None):
+        self.folder.mkdir(exist_ok=True)
+        for commit in self.commits:
+            path = self.folder / (commit + name[len(commit):] if name else commit + "-failed.json")
+            with tempfile.NamedTemporaryFile("w", dir=self.folder, delete=False) as file:
+                json.dump({result: time.strftime("%Y-%m-%d %H:%M:%S %z")}, file)
+            os.replace(file.name, path)
+
+
+def ready():
+    """The quick refusals of a full run, and whether both browsers start."""
+    with tempfile.TemporaryDirectory(prefix="mpx-check-") as tmp:
+        snapshot(Path(tmp))
+    fixtures()
+    try:
+        ask("node", "-e", "const p=require('playwright');(async()=>{for(const b of [p.chromium,p.webkit])"
+                          "await (await b.launch({headless:true})).close()})().catch(()=>process.exit(1))", timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
 
 
 def main():
@@ -586,15 +665,34 @@ def main():
     if sys.version_info < (3, 12):
         raise SystemExit("Python 3.12+ required")
     os.umask(0o077)
-    tracked = args.ci and (ROOT / ".git").exists()
-    started = clean_head() if tracked else None
-    passing = receipt(started) if started else None
-    topic = merged_topic() if passing and os.environ.get("MPX_FRESH") != "1" else None
-    if topic and (earlier := passing.with_name(passing.name.replace(started, topic))).is_file():
-        print(f"MPX gate not repeated. This merge has the same source tree as {topic},\n"
-              f"which passed here at {json.loads(earlier.read_text())['passed']} with the same tools, settings and\n"
-              "fixtures. Run MPX_FRESH=1 make ci to repeat it.")
-        return
+    results = None
+    if not args.time_native and (ROOT / ".git").exists() and (head := clean_head()):
+        name, topic = receipt(head), merged_topic()
+        results = Results(head, topic)
+        if (args.ci and topic and name and os.environ.get("MPX_FRESH") != "1"
+                and (when := results.passed(topic, topic + name[len(head):])) and ready()):
+            print(f"MPX gate not repeated. This merge has the same source tree as {topic},\n"
+                  f"which passed here at {when} with the same tools, settings and\n"
+                  "fixtures. Run MPX_FRESH=1 make ci to repeat it.")
+            return
+        if args.ci:
+            results.drop()
+    try:
+        full_run(args)
+    except BaseException:
+        if results:
+            results.record("failed")
+        raise
+    # Keep a pass only if the commit, tools and fixtures are still those it started
+    # with. If another run of the same source failed meanwhile, that failure counts.
+    if args.ci and results and name and clean_head() == head and receipt(head) == name:
+        results.record("passed", name)
+    elif args.ci:
+        print("This pass cannot be reused after a merge: the checkout changed, or a tool, setting or fixture\n"
+              "changed or could not be identified.")
+
+
+def full_run(args):
     with tempfile.TemporaryDirectory(prefix="mpx-check-") as tmp:
         work = Path(tmp).resolve()
         env = dict(PATH=os.environ["PATH"], HOME=str(work), RUSTUP_AUTO_INSTALL="0", PYTHONNOUSERSITE="1",
@@ -607,9 +705,8 @@ def main():
             run_lanes(lanes, lane_workers(jobs, len(lanes)))
         elif args.ci:
             source, suite = (Path(tempfile.mkdtemp(prefix="mpx-check-", dir=work)) for _ in range(2))
-            # A chart failure counts even if someone asked the outer make to ignore errors.
             chart = [("chart", ["make", "chart"], dict(cwd=ROOT, env={
-                key: value for key, value in os.environ.items() if key not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL")}))]
+                key: os.environ[key] for key in SETTINGS if key in os.environ}))]
             run_gate(source, {**env, "HOME": str(source)}, jobs, extra=lambda player: [
                 *integration(suite, browser, shutil.copy2(player, suite / "mpx-player")), chart])
         else:
@@ -621,12 +718,6 @@ def main():
         print("MPX local checks passed")
     if args.integration or args.ci:
         print("MPX player integration passed")
-    # Keep the result only if the commit, tools and fixtures are still those it started with.
-    if passing and clean_head() == started and receipt(started) == passing:
-        passing.parent.mkdir(exist_ok=True)
-        with tempfile.NamedTemporaryFile("w", dir=passing.parent, delete=False) as file:
-            json.dump({"passed": time.strftime("%Y-%m-%d %H:%M:%S %z")}, file)
-        os.replace(file.name, passing)
 
 
 if __name__ == "__main__":
