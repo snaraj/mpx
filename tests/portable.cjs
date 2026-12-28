@@ -636,6 +636,11 @@ async function browserChecks(demo){
     const reload=async()=>{await p.reload();await ready();};
     const checkPhone=async width=>{
       await p.setViewportSize({width,height:740});
+      assert.ok(await p.locator('.brand svg').evaluate(icon=>{
+        const r=icon.getBoundingClientRect();
+        return icon.checkVisibility({opacityProperty:true,visibilityProperty:true})&&
+          r.width>0&&r.height>0&&r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight;
+      }),'Header icon hidden at '+width);
       assert.ok(await p.evaluate(()=>{
         const controls=['prev','toggle','next','queue','seek','manage'].map(id=>
           document.getElementById(id).getBoundingClientRect());

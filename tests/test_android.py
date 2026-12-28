@@ -67,6 +67,18 @@ class AndroidTests(unittest.TestCase):
                           "FLAG_GRANT_WRITE", "ACTION_OPEN_DOCUMENT_TREE", "openOutputStream("):
             self.assertNotIn(forbidden, source)
 
+    def test_only_initial_main_frame_data_can_bypass_interception(self):
+        source = (ANDROID / "PlayerActivity.java").read_text()
+        client = source.split("new WebViewClient() {", 1)[1].split("player.setWebChromeClient", 1)[0]
+        code = " ".join(re.sub(r"//[^\n]*", "", client).split())
+        self.assertIn("private final AtomicBoolean opening = new AtomicBoolean(true);", code)
+        self.assertIn("shouldOverrideUrlLoading(WebView view, WebResourceRequest request) { return true; }", code)
+        self.assertIn('shouldInterceptRequest(WebView view, WebResourceRequest request) { '
+                      'if (request.isForMainFrame() && "data".equals(request.getUrl().getScheme()) '
+                      '&& opening.compareAndSet(true, false)) { return null; } '
+                      'return new WebResourceResponse("text/plain", "UTF-8", 403, "Blocked", null, null); }', code)
+        self.assertIn("onPageFinished(WebView view, String url) { opening.set(false); }", code)
+
     def test_embedded_player_keeps_portable_integrity(self):
         original = runpy.run_path(str(ROOT / "tools/bundle.py"))["render"]()
         page = BUILD["portable"]().decode("utf-8")
@@ -87,17 +99,31 @@ class AndroidTests(unittest.TestCase):
         self.assertNotRegex(rest, r'''(?i)\b(?:src|href)=["'](?!#)''')
         self.assertNotIn("data:", rest.replace("img-src blob: data:;", ""))
 
-    def test_only_bundled_asset_allowed(self):
+    def test_exact_apk_payload(self):
         # Exercise the APK ZIP gate in isolation, without compiling or loading a DEX.
         page = BUILD["portable"]()
         with TemporaryDirectory() as directory:
             path = Path(directory) / "test.apk"
-            with zipfile.ZipFile(path, "w") as archive:
-                archive.writestr("AndroidManifest.xml", (ANDROID / "AndroidManifest.xml").read_bytes())
-                archive.writestr("resources.arsc", b"")
-                archive.writestr("classes.dex", b"dex\n")
-                archive.writestr("assets/MPX Portable.html", page)
+            resources = {p.relative_to(ANDROID).as_posix(): p.read_bytes()
+                         for p in (ANDROID / "res").rglob("*.xml")}
+
+            def package(omit=None):
+                with zipfile.ZipFile(path, "w") as archive:
+                    archive.writestr("AndroidManifest.xml", (ANDROID / "AndroidManifest.xml").read_bytes())
+                    archive.writestr("resources.arsc", b"")
+                    archive.writestr("classes.dex", b"dex\n")
+                    archive.writestr("assets/MPX Portable.html", page)
+                    for name, data in resources.items():
+                        if name != omit:
+                            archive.writestr(name, data)
+
             verify = BUILD["verify_payload"]
+            for name in resources:
+                with self.subTest(missing=name):
+                    package(omit=name)
+                    with self.assertRaisesRegex(ValueError, "Missing APK resource"):
+                        verify(path, page)
+            package()
             verify(path, page)
             with self.assertRaisesRegex(ValueError, "asset changed"):
                 verify(path, page + b" ")
