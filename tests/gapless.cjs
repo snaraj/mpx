@@ -106,6 +106,147 @@ async function linkedMarkers(rolling){
   }
 }
 
+// Run the actual rolling clock on a reused page. A complete queue and an
+// accurate end event do not prove the samples arrived at the right frames.
+async function offlineContinuity(rolling){
+  const rate=192000,start=4800,half=rate/2;
+  function compare(output,expected){
+    for(let c=0;c<2;c++){
+      const data=output.getChannelData(c);
+      const i=data.findIndex((value,i)=>value!==expected[c][i]);
+      if(i!==-1)return [c,i];
+    }
+  }
+  async function trial(kind,delay=0){
+    const long=kind==='refill',frames=(long?15:2)*half+33;
+    const ctx=new OfflineAudioContext(2,start+frames+4096,rate);
+    let attached=false;
+    if(long){
+      // The real gap is intermittent. Also fail deterministically if the
+      // PCM source is made responsible for completion again.
+      const create=ctx.createBufferSource.bind(ctx);
+      ctx.createBufferSource=()=>{
+        const source=create(),begin=source.start;
+        source.start=function(...args){
+          attached||=this.onended!==null;
+          return begin.apply(this,args);
+        };
+        return source;
+      };
+    }
+    const expected=[0,1].map(()=>new Float32Array(ctx.length));
+    const layout={rate,frames,channels:2,entries:[{first:0,count:frames}]};
+    const budget={queued:0};
+    let ready,failed,ends=0,credit=0,tail,stalls=0,reason,primed;
+    const admission=new Promise((resolve,reject)=>{ready=resolve;failed=reject;});
+    async function* blocks(){
+      for(let pos=0;pos<frames;pos+=half){
+        const count=Math.min(half,frames-pos);
+        const planes=expected.map((target,c)=>{
+          const plane=new Float32Array(count);
+          if(kind==='sparse'){
+            plane.set([1/8388608,-1,0,1-1/8388608]);
+            plane[count-1]=-1/8388608;
+            if(c)plane.reverse();
+          }else{
+            for(let i=0;i<count;i++)plane[i]=(c?-1:1)*(1+((pos+i)*71+c*173)%524287)/1048576;
+          }
+          target.set(plane,start+pos);
+          return plane;
+        });
+        if(pos===12*half){
+          primed=budget.queued;
+          ready();
+        }
+        if(pos===13*half)await new Promise(resolve=>setTimeout(resolve,30));
+        yield {frames:count,planes};
+      }
+    }
+    const link={budget,drain,scheduled:t=>{tail=Math.round(t*rate);ready();}};
+    const clock=rolling(ctx,layout,ctx.destination,()=>ends++,blocks,
+      e=>{reason=e;failed(e);},v=>{if(v)stalls++;},link);
+    function drain(){clock.rendered(ctx.currentTime,(_,d)=>credit+=Math.round(d*rate));}
+    try{
+      clock.play((start+delay)/rate);
+      await admission;
+      const output=await ctx.startRendering();
+      drain();
+      if(reason)throw reason;
+      const mismatch=compare(output,expected);
+      if(delay){
+        if(mismatch?.[0]!==0||mismatch[1]!==start)throw Error('Missed displaced PCM');
+        return;
+      }
+      if(mismatch)throw Error(kind+' PCM mismatch, channel '+mismatch[0]+', frame '+mismatch[1]);
+      if(attached)throw Error('Completion still retains an offline PCM source');
+      if((long&&primed!==6*rate)||stalls||tail!==start+frames||ends!==1||credit!==frames||budget.queued)
+        throw Error(kind+' incomplete drain '+[primed,stalls,tail,ends,credit,budget.queued]);
+    }finally{clock.close();}
+  }
+  // Interrupt a refill while another block is already playing. The first
+  // reader fails late. Its audio, credit and end event must stay cancelled.
+  async function interrupt(holdConnection=false){
+    const frames=15*half+33,resume=2*rate;
+    const ctx=new OfflineAudioContext(2,start+frames+4096,rate);
+    if(holdConnection){
+      // WebKit can keep pulling a disconnected output for another quantum.
+      // Keep it connected for the whole render to make a leak deterministic.
+      const create=ctx.createGain.bind(ctx);
+      ctx.createGain=()=>{
+        const output=create();
+        output.disconnect=()=>{};
+        return output;
+      };
+    }
+    const samples=Float32Array.from({length:frames},(_,i)=>(1+i%65535)/65536);
+    const budget={queued:0},layout={rate,frames,channels:2,entries:[{first:0,count:frames}]};
+    let ready,cut,credit=0,ends=0,failure,stopped,offset,tail;
+    const admission=new Promise(resolve=>{ready=resolve;});
+    async function* open(entry,index,from,signal){
+      offset=from;
+      for(let pos=from;pos<frames;pos+=half){
+        if(pos===12*half)ready();
+        if(pos===13*half){
+          cut=Math.round(ctx.currentTime*rate);
+          drain();
+          clock.pause();
+          stopped=signal.aborted&&budget.queued===0;
+          clock.seek(6*rate/frames);
+          clock.skip(1);
+          clock.play(resume/rate);
+          await Promise.resolve();
+          throw Error('Obsolete read');
+        }
+        const plane=samples.subarray(pos,pos+half);
+        yield {frames:plane.length,planes:[plane,plane]};
+      }
+    }
+    const clock=rolling(ctx,layout,ctx.destination,()=>ends++,open,e=>{failure=e;ready();},
+      ()=>{},{budget,drain,scheduled:t=>{tail=Math.round(t*rate);}});
+    function drain(){clock.rendered(ctx.currentTime,(_,d)=>credit+=Math.round(d*rate));}
+    try{
+      clock.play();
+      await admission;
+      const output=await ctx.startRendering();
+      drain();
+      if(failure)throw failure;
+      if(!stopped||offset!==7*rate||tail!==resume+half+33||ends!==1||budget.queued||
+         credit!==cut-start+half+33||
+         cut<start+half||cut>=start+half+128)throw Error('Offline cancellation or credit');
+      const expected=new Float32Array(ctx.length);
+      expected.set(samples.subarray(0,cut-start),start);
+      expected.set(samples.subarray(offset),resume);
+      const mismatch=compare(output,[expected,expected]);
+      if(mismatch)throw Error('Interrupted PCM mismatch '+mismatch);
+    }finally{clock.close();}
+  }
+  await trial('refill');
+  await interrupt();
+  await interrupt(true);
+  for(let i=0;i<64;i++)await trial(i%2?'dense':'sparse');
+  await trial('dense',128);
+}
+
 // Pass this expression to an isolated browser page with networking disabled.
 // The test uses exactly the same prepare() and timeline() as the player.
 function offlineScript(){
@@ -120,6 +261,21 @@ function offlineScript(){
     'const program=await prepare(ctx,tracks,(_,i)=>files[i],new AbortController().signal);\n'+
     'timeline(ctx,program,ctx.destination,()=>{}).play(0);\n'+
     'return compare(await ctx.startRendering(),ref);})()';
+}
+async function continuity(browser){
+  let timer;
+  const context=await browser.newContext({offline:true,serviceWorkers:'block'});
+  try{
+    await context.route('**/*',route=>route.abort());
+    const page=await context.newPage();
+    const test=page.evaluate('(async()=>{\n'+source.replace(/^export /gm,'')+'\n'+
+      'await ('+offlineContinuity.toString()+')(rolling);})()');
+    const deadline=new Promise((_,reject)=>{
+      timer=setTimeout(()=>reject(Error('Offline render did not finish')),30000);
+    });
+    await Promise.race([test,deadline]);
+    console.log(browser.browserType().name(),'offline joins, refill, interruption, drain and shift detection passed');
+  }finally{clearTimeout(timer);await context.close();}
 }
 async function render(browser){
   const context=await browser.newContext({offline:true,serviceWorkers:'block'});
@@ -245,11 +401,15 @@ module.exports={offlineScript,render,fixtures,fixtureBridge,withPlayer,command,s
   prepareJoin,crossJoin};
 if(require.main===module)run().then(async()=>{
   if(process.argv.includes('--browser')&&!process.argv.includes('--isolation-only')){
-    const {chromium}=require('playwright');
+    const {chromium,webkit}=require('playwright');
+    if(process.platform==='darwin'){
+      const engine=await webkit.launch({headless:true,env:require('../tools/client.cjs').childEnv()});
+      try{await continuity(engine);}finally{await engine.close();}
+    }
     const browser=await chromium.launch({headless:true,chromiumSandbox:true,
       env:{PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR},
       args:['--mute-audio','--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND']});
-    try{await render(browser);}finally{await browser.close();}
+    try{await continuity(browser);await render(browser);}finally{await browser.close();}
   }
 }).catch(error=>{console.error(error.name, String(error.message).slice(0,100));process.exitCode=1;});
 
