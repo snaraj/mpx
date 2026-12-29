@@ -369,8 +369,9 @@ def native(work, env, *, test=False, jobs="auto", timing=None):
             for case in ("catalog::display::raster::tests::pipe_lifecycle",
                          "catalog_tests::display_tests::mac_store_end_to_end"):
                 result = subprocess.run([out, "--ignored", "--exact", case], cwd=work, env=env,
-                                        stdout=subprocess.PIPE, text=True, check=True, timeout=120)
+                                        stdout=subprocess.PIPE, text=True, timeout=120)
                 print(result.stdout, end="")
+                result.check_returncode()
                 if "1 passed;" not in result.stdout:
                     raise SystemExit("Missing offline display check")
             demo = ROOT / ".local/demo"
