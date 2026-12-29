@@ -610,3 +610,174 @@ fn mac_store_end_to_end() {
         .decode(&encoded[..encoded.len() - 1], || true)
         .is_err());
 }
+
+use display::issuer::{Decision, Issuer, Peer, Pending};
+use std::time::SystemTime;
+
+fn attached(f: &Fixture, v: &Visit) -> Peer {
+    Peer {
+        device: v.device.clone(),
+        library: v.library.clone(),
+        generation: f.open().catalog_generation().unwrap(),
+        publication: v.publication.clone(),
+    }
+}
+
+fn consent(request: &Pending<'_>, peer: &Peer, rows: &[Approval]) -> Decision {
+    Decision {
+        peer: peer.clone(),
+        challenge: request.challenge().into(),
+        expires: SystemTime::now() + Duration::from_secs(120),
+        rows: rows.to_vec(),
+    }
+}
+
+#[test]
+fn host_rejects_mismatched_and_replayed_decisions() {
+    let f = Fixture::new();
+    f.put("first.flac", &flac(&["title=Alpha"], true));
+    f.put("second.flac", &flac(&["title=Beta"], true));
+    f.index(false, 2);
+    let (view, v, mut rows) = publisher(&f);
+    let peer = attached(&f, &v);
+    let store = view
+        .prepare_page(
+            &v.publication,
+            rows.iter().map(|r| witness(r, Origin::Embedded)).collect(),
+            || true,
+            |_| Ok((1, 1, vec![12, 34, 56])),
+        )
+        .unwrap();
+    rows[0].artwork = Some(cover(Origin::Embedded));
+    let mut issuer = Issuer::default();
+    let begin = |issuer: &mut Issuer| {
+        issuer
+            .begin(&store, peer.clone(), &[0, 1], v.deadline)
+            .unwrap()
+    };
+    for slots in [&[][..], &[0, 0], &[1, 2], &[0, 1, 2]] {
+        assert!(issuer
+            .begin(&store, peer.clone(), slots, v.deadline)
+            .is_err());
+    }
+    assert!(issuer
+        .begin(&store, peer.clone(), &[0], Instant::now())
+        .is_err());
+    for field in 0..2 {
+        let mut other = peer.clone();
+        if field == 0 {
+            other.publication = peer.generation.clone();
+        } else {
+            other.generation = peer.publication.clone();
+        }
+        assert!(issuer.begin(&store, other, &[0], v.deadline).is_err());
+    }
+    for field in 0..13 {
+        let (request, stop) = begin(&mut issuer);
+        let mut d = consent(&request, &peer, &rows);
+        match field {
+            0 => d.peer.device.push('2'),
+            1 => d.peer.library.push('2'),
+            2 => d.peer.publication = peer.generation.clone(),
+            3 => d.peer.generation = peer.publication.clone(),
+            4 => d.challenge.push('2'),
+            5 => d.expires = SystemTime::UNIX_EPOCH,
+            6 => d.expires = SystemTime::now() + Duration::from_secs(900),
+            7 => d.rows.swap(0, 1),
+            8 => d.rows.truncate(1),
+            9 => d.rows[1].version = "0".repeat(64),
+            10 => d.rows[0].artwork = Some(cover(Origin::External)),
+            11 => d.rows[0].artwork.as_mut().unwrap().revision = "1".repeat(64),
+            _ => stop.withdraw(),
+        }
+        assert!(request.admit(d).is_err(), "field {field}");
+    }
+    let (first, _) = begin(&mut issuer);
+    let d = consent(&first, &peer, &rows);
+    let replay = consent(&first, &peer, &rows);
+    let (second, _) = begin(&mut issuer);
+    assert_ne!(first.challenge(), second.challenge());
+    assert!(first.admit(d).is_err());
+    assert!(second.admit(replay).is_err());
+    let (third, _) = begin(&mut issuer);
+    let old = consent(&third, &peer, &rows);
+    let d = consent(&third, &peer, &rows);
+    let (visit, mut page) = third.admit(d).unwrap();
+    drop(issuer);
+    assert!(page
+        .preview(&visit, 0, |_| panic!("retained after restart"))
+        .is_err());
+    let mut restarted = Issuer::default();
+    let (new, _) = begin(&mut restarted);
+    assert!(new.admit(old).is_err());
+}
+
+#[test]
+fn host_fences_visible_slots_and_warm_art_after_replacement() {
+    let f = Fixture::new();
+    f.put("first.flac", &flac(&["title=Alpha"], true));
+    f.put("second.flac", &flac(&["title=Beta"], true));
+    f.index(false, 2);
+    let (view, v, mut rows) = publisher(&f);
+    let peer = attached(&f, &v);
+    let store = view
+        .prepare_page(
+            &v.publication,
+            rows.iter().map(|r| witness(r, Origin::Embedded)).collect(),
+            || true,
+            |_| Ok((1, 1, vec![12, 34, 56])),
+        )
+        .unwrap();
+    fs::rename(&f.media, f.root.join("detached")).unwrap();
+    fs::rename(f.state.join("art"), f.root.join("offline")).unwrap();
+    rows[1].artwork = Some(cover(Origin::Embedded));
+    rows.reverse();
+    let mut issuer = Issuer::default();
+    let (pending, old_stop) = issuer
+        .begin(&store, peer.clone(), &[1, 0], v.deadline)
+        .unwrap();
+    let d = consent(&pending, &peer, &rows);
+    let (first, mut page) = pending.admit(d).unwrap();
+    assert_eq!(first.deadline, v.deadline);
+    for (slot, row) in rows.iter().enumerate() {
+        page.metadata(&first, slot, |s| {
+            let d = json::parse(s).unwrap();
+            assert_eq!(text(&d, "track"), row.track);
+            assert_eq!(d.get("art") == Some(&V::Null), slot == 1);
+        })
+        .unwrap();
+    }
+    for _ in 0..2 {
+        page.preview(&first, 0, |p| assert_eq!(p.unwrap(), [12, 34, 56]))
+            .unwrap();
+        page.preview(&first, 1, |p| assert!(p.is_none())).unwrap();
+    }
+    let (next, stop) = issuer
+        .begin(&store, peer.clone(), &[1], v.deadline)
+        .unwrap();
+    assert!(page
+        .preview(&first, 0, |_| panic!("retired warm hit"))
+        .is_err());
+    let mut d = consent(&next, &peer, &rows[..1]);
+    d.expires = SystemTime::now() + Duration::from_secs(15);
+    let (visit, mut current) = next.admit(d).unwrap();
+    assert!(visit.deadline < v.deadline);
+    old_stop.withdraw();
+    assert!(current.metadata(&first, 0, |_| panic!()).is_err());
+    assert!(current.preview(&visit, 1, |_| panic!()).is_err());
+    current
+        .preview(&visit, 0, |p| assert_eq!(p.unwrap(), [12, 34, 56]))
+        .unwrap();
+    stop.withdraw();
+    assert!(current.preview(&visit, 0, |_| panic!()).is_err());
+    assert!(current.metadata(&visit, 0, |_| panic!()).is_err());
+    let (last, _) = issuer
+        .begin(&store, peer.clone(), &[1], v.deadline)
+        .unwrap();
+    let d = consent(&last, &peer, &rows[..1]);
+    let (visit, mut final_page) = last.admit(d).unwrap();
+    let file = f.state.join("library.mpx");
+    storage::store(&file, &fs::read(&file).unwrap()).unwrap();
+    assert!(final_page.metadata(&visit, 0, |_| panic!()).is_err());
+    assert!(final_page.preview(&visit, 0, |_| panic!()).is_err());
+}

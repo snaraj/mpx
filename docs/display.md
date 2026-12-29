@@ -88,6 +88,49 @@ time, off the playback worker.
    Retire visible client content independently. The store provides no
    route, peer authentication or additional listening permission.
 
+## Admit a single visible page
+
+The [optional issuer](../src/catalog/display/issuer.rs) serializes approval
+for one authenticated attachment. It opens no channel. A trusted host
+must authenticate both the attachment and the **entire** independent
+display decision. Never construct either from a listener request, a
+remembered pairing, an image descriptor or a listening grant. Without
+that authority keep the existing text shelf.
+
+1. Keep one `display::issuer::Issuer` per attachment. Call `begin` with
+   the prepared store, the authenticated `Peer`, distinct visible store
+   slots in presentation order and the host's monotonic cutoff.
+   The complete publication SHA-256 and the listening catalog generation
+   are different values. The issuer checks both. Beginning another page
+   withdraws the preceding page or pending request even on failure.
+2. Send the fresh `Pending::challenge()` to the trusted display authority
+   with the exact binding and desired rows. The challenge uses the platform
+   random source. It is a correlation value. It conveys no permission.
+   A trusted decision must name the same challenge, device, library,
+   publication and catalog generation. Supply the independently approved
+   track IDs and versions in exactly that order, including only explicitly
+   approved picture descriptors. A row may be approved as text alone.
+3. Call `Pending::admit` once. The absolute expiry must be after the
+   current wall time and within 300 seconds of the challenge. The earlier
+   of the host cutoff and the monotonic budget measured from the start
+   applies. The returned visit and stored page are inseparable. Use the
+   **display order**, starting at zero, for metadata and preview calls.
+   Recheck at presentation. Never substitute another visit for a queued
+   request. A wall clock regression observed during a check, expiry,
+   withdrawal or a changed publication stops delivery.
+4. On disconnect, suspend, permission loss or a replacement, withdraw
+   immediately. The handle returned by `begin` works during approval
+   and after admission. Dropping the issuer withdraws its active page.
+   Discard the old page, queued replies and visible content before a
+   replacement. A commit holds the withdrawal latch. Only copy into a
+   bounded local slot there. Never reenter the issuer or perform transport
+   I/O from the callback. The host must cancel any writes already admitted
+   separately. Never persist or reconstruct a pending challenge.
+
+The lower-level `Store::approve` remains available for trusted integrations
+that enforce their own lifecycle. It does not consume a visit. Do not
+fall back to it after an issuer rejection.
+
 ## Serve an approved page
 
 The host must authenticate the peer, check current display authority, enforce
