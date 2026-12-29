@@ -7,8 +7,8 @@ before installing.
 
 | Where the music is | How to start | What to check |
 | --- | --- | --- |
-| Files on a phone or computer | Open [MPX Portable](portable.md) in a browser. Drop a music folder or tracks onto the opening screen on a computer, or select **Choose files**. Tap a track to play it, or select an album cover and press **Play**. | A file preview may show a static page. Open the HTML in a browser that supports local JavaScript. |
-| A folder on a Mac | Open the [standalone Mac preview](macos.md#start-without-private-configuration) and select the folder. | The first scan builds an index. Reconnect the drive if the folder becomes unavailable. |
+| Files on a phone or computer | Open [MPX Portable](portable.md#open-a-folder-on-mac-or-windows) in a browser. On a computer, choose **Open folder** or drop a folder onto the opening screen. For individual tracks, use **Choose files**. Tap a track to play it, or select an album cover and press **Play**. | A file preview may show a static page. Open the HTML in a browser that supports local JavaScript. |
+| An indexed folder on a Mac | Open the [standalone Mac preview](macos.md#start-without-private-configuration) and select the folder. | The first scan builds an index. Reconnect the drive if the folder becomes unavailable. |
 | Local files on Android | In the [Android app](android.md), tap **Choose files** and select recordings in the system picker. | This separate build plays local files. It requires Android 9 or later and a current WebView. |
 | An existing private library | Open a [configured Mac app](macos.md) and check the connection status before selecting an album. | Keep the library reachable or [save music offline](offline.md) before disconnecting. |
 

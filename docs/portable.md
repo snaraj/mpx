@@ -1,14 +1,44 @@
 # Portable options
 
+## Open a folder on Mac or Windows
+
+Use the `MPX-<TAG>-portable.html` download from a [verified MPX build](release.md#choose-a-download).
+Save that one file in a private local folder. Keep it separate from your music.
+The player works offline and asks you to select the music yourself.
+
+1. Choose the browser explicitly. On a Mac, Control-click the HTML file
+   in Finder and choose **Open With → Safari**. On Windows, right-click
+   the HTML file in File Explorer and choose **Open with → Microsoft Edge**.
+   Leave the default file association alone. A mail or file preview can
+   show a picture of the player without working controls. If your browser
+   is unavailable or local JavaScript is blocked, keep those protections
+   in place. Use another trusted browser that supports local files.
+2. Choose **Open folder**. When this button has focus, press **Enter**.
+   Select a dedicated music folder and check the browser's confirmation
+   before granting access. A browser may call this an upload. MPX reads
+   the files locally. **Choose files** works without a folder picker.
+3. Check the track count. Press **Play**. Use **+** twice beside one
+   track, then **Next track**. One copy should remain in **Up next**.
+   Close and reopen the same HTML. Select the folder again or use
+   [Keep offline](#keep-an-offline-copy) to reopen a saved copy paused.
+
+This builds an in-memory collection, separate from the Mac app, Windows
+folder host and legacy launcher. It does not import their indexes, edits
+or queues. Keep an existing setup intact. A successful new selection
+replaces the active collection and queue. If a track becomes unreadable
+during the opening scan, MPX keeps the previous selection. Reconnect
+the drive and choose the folder again, or select just the available files.
+Opening checks headers, so a later read can still fail. Keep the drive
+connected while listening. A saved copy can play without the source.
+
 ## One file for phones and computers
 
-Run `make portable` or `python3 -IB tools/bundle.py` from the project root.
-Transfer **only** the resulting `.local/MPX Portable.html` to the device.
-Open it in a browser that runs JavaScript in local files. Some file managers,
-mail previews and mobile web views only display a static preview. Use **Open
-with** and choose a browser if the buttons do nothing. The HTML includes its
-own player, styles and icons. It needs no server, network access or install.
-This build delivers a standalone HTML file. The [Android build](android.md) is a separate local-file wrapper.
+To build locally, run `make portable` or `python3 -IB tools/bundle.py`
+from the project root. Transfer **only** the resulting
+`.local/MPX Portable.html` to the device. Open in a browser that runs
+JavaScript in local files. The HTML includes its own player, styles and
+icons. It needs no server, network access or install. The
+[Android build](android.md) is a separate local-file wrapper.
 
 On a computer, drop tracks or a music folder onto the opening screen.
 MPX reads nested music folders when the browser supports directory drops.
@@ -71,6 +101,20 @@ and private browsing can discard a copy. Keep the originals and a backup.
 
 ### Verify offline operation
 
+The HTML player needs the browser's local picker, File API and audio
+decoder. Saving also needs browser storage. The Mac app, Windows
+[command-line host](../README.md#windows-folder-host) and
+[legacy launcher](#legacy-desktop-compatibility-launcher) are separate
+choices. Only the legacy player needs browser automation at runtime.
+
+From a trusted checkout, run
+`python3 -B -m unittest -v tests.test_portable`. The dependency test
+builds the HTML from just the bundler and web assets with Python site
+packages disabled and an empty tool path. It also exercises legacy
+indexing without Node. The browser tests below use automation only for
+testing. They cannot establish that Finder, File Explorer, Safari, Edge,
+a removable drive or an audio device works on a particular computer.
+
 With the [local browser test prerequisites](ci.md) and the existing demo
 fixtures, rebuild the HTML and run `node tests/portable.cjs`. The test runs
 offline and exercises touch layouts, queue changes, reload after removing
@@ -78,7 +122,9 @@ temporary fixture copies, failed replacement and deletion. It invokes Media
 Session handlers directly.
 
 Run `node tests/portable-resume.cjs` on the same build to check native playback
-in Chromium and, on macOS, WebKit. The test alternates Pause and Play 1,000
+in Chromium and, on macOS, WebKit. The test opens a two-track folder,
+skips to a queued repeat, simulates an interrupted read, checks retry and
+reopen, then alternates Pause and Play 1,000
 times on a silent WAV and checks that the media clock keeps moving. Pause
 takes effect immediately. During a rapid burst, MPX waits 35 ms before
 resuming, so a later Pause, Stop or track change can cancel that request.
@@ -139,7 +185,11 @@ new intervals. The native player supports collection history independently.
   executable bit on `MPX.command`.
 - Use Python 3.12+ with SQLite FTS5. Windows and Linux use Tk for the picker.
   macOS uses the system AppKit panel through a fixed local script.
-- The desktop player needs Node, Playwright and the matching Chromium build
+- Optional legacy metadata tools are FFprobe for additional formats and
+  FFmpeg for embedded artwork. Preview generation can use
+  `gdk-pixbuf-thumbnailer` with `prlimit`, or ImageMagick's `magick`.
+  The standalone HTML calls none of these tools.
+- The legacy desktop player needs Node, Playwright and the matching Chromium build
   already available locally. The launcher never installs or fetches them.
   Existing `NODE_PATH` and `PLAYWRIGHT_BROWSERS_PATH` are supported.
 - A trusted, platform-specific runtime may sit alongside the application.

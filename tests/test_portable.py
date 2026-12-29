@@ -50,6 +50,29 @@ class PortableTests(unittest.TestCase):
         self.assertNotIn(str(self.work).encode(), reply.stdout + reply.stderr)
         return reply
 
+    def test_standalone_folder_dependencies(self):
+        # Bundling needs only Python and the web assets. Copy no launcher,
+        # external package, browser driver or local profile.
+        directory = self.work / 'Standalone'
+        shutil.copytree(ROOT / 'web', directory / 'web')
+        (directory / 'tools').mkdir()
+        script = directory / 'tools/bundle.py'
+        shutil.copy2(ROOT / 'tools/bundle.py', script)
+        self.env['PATH'] = str(self.work / 'empty')
+        self.run_cli(command=[sys.executable, '-ISB', str(script)])
+        page, = (directory / '.local').iterdir()
+        self.assertEqual(page.name, 'MPX Portable.html')
+        html = page.read_text(encoding='utf-8')
+        self.assertIn('webkitdirectory', html)
+        self.assertIn("connect-src 'none'", html)
+        self.assertIn("default-src 'none'", html)
+        self.assertNotRegex(html, r'(?i)playwright|\brequire\s*\(|\bimport\s*\(|<script[^>]+src=')
+
+        # The compatibility launcher still scans and reports a missing Node.
+        reply = self.run_cli(self.music, status=1)
+        self.assertIn(b'Portable', reply.stderr)
+        self.assertEqual(json.loads(self.run_cli('--index-only', self.music).stdout)['unchanged'], 1)
+
     def test_headless_rescan_and_local_stdio(self):
         stamp = self.track.stat().st_mtime_ns
         report = self.run_cli('--index-only', self.music.name)
