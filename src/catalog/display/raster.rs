@@ -33,8 +33,8 @@ impl Decoder {
 
     /// Supply as the callback to display::prepare, off the playback worker.
     /// The publisher separately limits parallel decodes and verifies provenance.
-    pub fn decode(&self, encoded: &[u8]) -> Result<Raster> {
-        run(Command::new(&self.0), encoded, TIMEOUT)
+    pub fn decode(&self, encoded: &[u8], current: impl FnMut() -> bool) -> Result<Raster> {
+        run(Command::new(&self.0), encoded, TIMEOUT, current)
     }
 }
 
@@ -66,8 +66,13 @@ impl Drop for Running {
     }
 }
 
-fn run(mut command: Command, encoded: &[u8], timeout: Duration) -> Result<Raster> {
-    if encoded.is_empty() || encoded.len() > 2 << 20 {
+fn run(
+    mut command: Command,
+    encoded: &[u8],
+    timeout: Duration,
+    mut current: impl FnMut() -> bool,
+) -> Result<Raster> {
+    if !current() || encoded.is_empty() || encoded.len() > 2 << 20 {
         return Err(BAD);
     }
     let deadline = Instant::now() + timeout;
@@ -92,7 +97,7 @@ fn run(mut command: Command, encoded: &[u8], timeout: Duration) -> Result<Raster
             .map_err(|_| BAD)?;
 
         loop {
-            if Instant::now() >= deadline {
+            if !current() || Instant::now() >= deadline {
                 return Err(BAD);
             }
             if let Some(status) = child.0.try_wait().map_err(|_| BAD)? {
@@ -105,7 +110,7 @@ fn run(mut command: Command, encoded: &[u8], timeout: Duration) -> Result<Raster
         }
         writer.join().map_err(|_| BAD)?.map_err(|_| BAD)?;
         let raster = reader.join().map_err(|_| BAD)??;
-        if Instant::now() >= deadline {
+        if !current() || Instant::now() >= deadline {
             return Err(BAD);
         }
         Ok(raster)
@@ -145,20 +150,34 @@ mod tests {
         // helper with no arguments. An echo must see EOF to exit successfully.
         let echo = Command::new("/bin/cat");
         let bytes = [0, 1, 0, 1, 11, 22, 33];
-        assert_eq!(run(echo, &bytes, TIMEOUT), Ok((1, 1, vec![11, 22, 33])));
+        assert_eq!(
+            run(echo, &bytes, TIMEOUT, || true),
+            Ok((1, 1, vec![11, 22, 33]))
+        );
         let mut fail = Command::new("/bin/cat");
         fail.arg("-").arg("/dev/null/missing");
-        assert!(run(fail, &bytes, TIMEOUT).is_err());
+        assert!(run(fail, &bytes, TIMEOUT, || true).is_err());
 
         // No output and no input consumption. The larger input also fills
         // the stdin pipe. Killing and reaping must unblock both workers.
         let full = vec![0; 2 << 20];
+        let mut cancelled = Command::new("/bin/sleep");
+        cancelled.arg("5");
+        let mut checks = 0;
+        let started = Instant::now();
+        assert!(run(cancelled, &full, TIMEOUT, || {
+            checks += 1;
+            checks < 3
+        })
+        .is_err());
+        assert_eq!(checks, 3);
+        assert!(started.elapsed() < Duration::from_secs(4));
         for input in [&bytes[..], &full[..]] {
             let mut hung = Command::new("/bin/sleep");
             hung.arg("5");
             let start = Instant::now();
             let limit = Duration::from_millis(100);
-            assert!(run(hung, input, limit).is_err());
+            assert!(run(hung, input, limit, || true).is_err());
             assert!(start.elapsed() >= limit && start.elapsed() < Duration::from_secs(4));
         }
     }

@@ -57,7 +57,9 @@ time, off the playback worker.
    [`raster::Decoder::new`](../src/catalog/display/raster.rs). Never use
    a path from a catalog, client or environment variable. The helper
    must be the single-process adapter with no descendants. Use
-   `|encoded| decoder.decode(encoded)` for the decode callback. It clears
+   `|encoded| decoder.decode(encoded, current)` with the same fast,
+   shared withdrawal check used during preparation. Keep withdrawal
+   permanent. The adapter polls during the decode. It clears
    the child environment, caps the input and frame, checks EOF, and
    stops and reaps a stalled helper after a ten-second budget per image.
    The decoder sees only encoded cover bytes. Other hosts must supply a

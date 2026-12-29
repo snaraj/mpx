@@ -342,6 +342,41 @@ fn checked_store_separates_witnesses_even_on_reuse() {
     let ext = origins.iter().position(|o| *o == Origin::External).unwrap();
     let withheld = (ext + 1) % rows.len();
     let wrong = (ext + 2) % rows.len();
+    let mut failures = 0;
+    let repeated = rows
+        .iter()
+        .zip(&origins)
+        .map(|(r, o)| witness(r, *o))
+        .collect();
+    let unavailable = view
+        .prepare_page(
+            &visit.publication,
+            repeated,
+            || true,
+            |_| {
+                failures += 1;
+                Err("invalid")
+            },
+        )
+        .unwrap();
+    assert_eq!(failures, 1);
+    assert!(unavailable
+        .descriptors()
+        .iter()
+        .all(|r| r.artwork.is_none()));
+    let text_only = || Witness {
+        track: rows[0].track.clone(),
+        version: rows[0].version.clone(),
+        cover: None,
+    };
+    assert!(view
+        .prepare_page(
+            &visit.publication,
+            vec![text_only(), text_only()],
+            || true,
+            |_| panic!()
+        )
+        .is_err());
     let mut sources: Vec<_> = rows
         .iter()
         .zip(&origins)
@@ -519,7 +554,7 @@ fn mac_store_end_to_end() {
             || true,
             |b| {
                 calls += 1;
-                helper.decode(b)
+                helper.decode(b, || true)
             },
         )
         .unwrap();
@@ -545,5 +580,7 @@ fn mac_store_end_to_end() {
         .unwrap();
     }
     assert_eq!(visible, 2);
-    assert!(helper.decode(&encoded[..encoded.len() - 1]).is_err());
+    assert!(helper
+        .decode(&encoded[..encoded.len() - 1], || true)
+        .is_err());
 }
