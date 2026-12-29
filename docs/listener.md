@@ -145,8 +145,9 @@ setup, transfer and draining within its own earlier deadline.
    1 through 131,072. A final range can be shorter at EOF. Validate the
    complete MPX1 frame and trailer before using a range.
 
-No additional request fields are accepted. Catalog and detail replies are
-bounded to 1 MiB including the newline. A rejected request, catalog replacement
+Only the [timing option](#measure-one-selected-range) below adds a request
+field. Catalog and detail replies are bounded to 1 MiB including the newline.
+A rejected request, catalog replacement
 with a new generation, expired grant or delivery failure ends the channel.
 A short error reply can precede closure. Never reuse a failed channel.
 The host cancels by retiring the grant and interrupting the transport.
@@ -189,6 +190,68 @@ The host must separately bind the publisher, library, device, validity
 interval and one-use grant, cancel active transports on withdrawal and
 reject obsolete approvals after restart. A retained snapshot alone cannot
 supply this decision. This command opens no endpoint.
+
+### Measure one selected range
+
+You can separate time spent handling one successful read from time elsewhere
+in the exchange. This works on the private selected and published channels
+only. [Resident monitoring](observability.md) is independent. Neither option
+requires the other.
+
+1. Confirm that the client supports timing and that the host lists
+   `--timing` in `.local/mpx-native --help`. Start a fresh, short-lived
+   process with one of these commands. The published profile still
+   requires a separately approved pin.
+
+   ```sh
+   .local/mpx-native listener "$INDEX" demo 2 300 --selected --timing
+   .local/mpx-native listener "$VIEW" demo 2 300 --published "$APPROVED_SHA256" --timing
+   ```
+
+2. In the client, explicitly opt in for the exchange on that paired host.
+   Keep the existing capabilities, state, search and detail sequence.
+   Add exactly `"diagnostics_v1":true` to the selected `read_binary` request.
+   Omit the field to turn it off. No timing permission carries forward.
+   **Never probe an unknown server this way.** An older server rejects extra
+   fields and retires the grant. Do not retry a refused or torn exchange.
+   Select a fresh authorized grant with timing off for ordinary playback.
+3. Validate the entire MPX1 frame before using the measurement. On success,
+   a timed trailer begins with `"diagnostics_v1":{"server_us":8300}`
+   inside its top-level object. The normal `ok` and `result` fields follow
+   unchanged. There is no extra frame. The total trailer limit stays
+   512 bytes including the newline.
+   An upgraded server with timing off accepts the valid request and replies
+   normally. An unavailable clock interval, duration over 30 seconds or
+   oversized extension also leaves the ordinary reply intact. Never infer
+   a zero duration from an absent field. Error replies contain no timing.
+
+The monotonic interval starts after selected request admission, before
+the final authorization checks and dispatch. It includes the read, snapshot checks,
+generation recheck and validation of the prepared trailer. It ends before
+adding the field or attempting any write. The result is a whole number
+of microseconds rounded down, from 0 to 30,000,000. It includes scheduling
+and waiting **inside** that interval. It cannot isolate disk time.
+
+Measure the client round trip on a single monotonic clock around the same
+exchange. Pair by the one outstanding request on the live grant after
+verifying the requested range. Discard unmatched, stale or inconsistent
+measurements, including a server interval longer than the client interval.
+No clock synchronization, tracking token or extra request is needed.
+
+For example, a 50,000 µs round trip with 8,300 µs measured on the server
+leaves 41,700 µs outside the measured work. That remainder can include
+request encoding, queueing, parsing, writes, transport and client scheduling.
+It cannot by itself establish a network fault or prove rendered audio.
+Share only the durations when needed. The raw trailer still names the
+selected media. MPX adds no timing log, file, listener or collector.
+To disable host timing, omit `--timing` at the next authorized launch.
+
+For a local check with a trusted native build, run this from the repository
+root. It uses generated WAV samples and inherited pipes.
+
+```sh
+MPX_TEST_BINARY="$PWD/.local/mpx-native" python3 -B -m unittest -v -k range_timing tests.test_local_library
+```
 
 ## Synthetic observer profiles (offline tests only)
 

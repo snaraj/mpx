@@ -66,7 +66,11 @@ The optional build setting `MPX_NATIVE_NOTES` points to a private curated notes 
 
 The Rust process hosts Cocoa and a system WebKit view. The UI, styles and scripts are embedded. The WebKit store for this app is separate from the earlier Chromium player profile. Keep the earlier profile if it contains playlists, downloads or personal edits. Migrating server state does not transfer browser data.
 
-For diagnostics launch the installed executable directly with `MPX_DESKTOP_EVENTS=1` in the environment. Look for window, library and playback events. Do not post private logs. For a hosted problem, compare the [server log](cluster.md#server-logs) and check the existing authorized connection. To re-index an external folder, check its mount first, then repeat the original index command against its existing state directory. Never point an existing index at a replacement root.
+For a local tool or AI, [share live diagnostic events](diagnostics.md#share-live-with-a-local-reader-on-mac) through an anonymous pipe. Choose the reader when launching, then authorize sharing in **Settings → Developer**.
+
+For the separate lifecycle log, launch the installed executable directly with `MPX_DESKTOP_EVENTS=1` in the environment. Look for window, library and playback events. Do not post private logs.
+
+For a hosted problem, compare the [server log](cluster.md#server-logs) and check the existing authorized connection. To re-index an external folder, check its mount first, then repeat the original index command against its existing state directory. Never point an existing index at a replacement root.
 
 ## Choose the icon
 

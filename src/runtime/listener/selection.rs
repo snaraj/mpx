@@ -3,7 +3,7 @@
 use super::*;
 use crate::catalog::string;
 
-const SCOPES: &[&str] = &["catalog.read", "session.observe", "audio.read"];
+pub(super) const SCOPES: &[&str] = &["catalog.read", "session.observe", "audio.read"];
 const BLOCK: u64 = 128 * 1024;
 const CATALOG: usize = 1 << 20;
 
@@ -19,7 +19,11 @@ enum Request {
     State,
     Search,
     Detail(usize),
-    Range(u64, u64),
+    Range {
+        offset: u64,
+        size: u64,
+        timing: bool,
+    },
 }
 
 fn number(req: &Value, field: &str) -> Result<u64> {
@@ -57,9 +61,12 @@ impl Phase {
                     .ok_or(DENIED)?;
                 Ok(Request::Detail(i))
             }
-            (Self::Listen { id, hash, size }, transport::READ)
-                if exact(&["track", "sha256", "offset", "count"]) =>
-            {
+            (Self::Listen { id, hash, size }, transport::READ) => {
+                let timing = exact(&["track", "sha256", "offset", "count", "diagnostics_v1"])
+                    && req.get("diagnostics_v1") == Some(&Value::Bool(true));
+                if !timing && !exact(&["track", "sha256", "offset", "count"]) {
+                    return Err(DENIED);
+                }
                 if string(req, "track")? != id || string(req, "sha256")? != hash {
                     return Err("changed");
                 }
@@ -68,7 +75,11 @@ impl Phase {
                 if offset >= *size || !(1..=BLOCK).contains(&count) {
                     return Err("range");
                 }
-                Ok(Request::Range(offset, count.min(size - offset)))
+                Ok(Request::Range {
+                    offset,
+                    size: count.min(size - offset),
+                    timing,
+                })
             }
             _ => Err(DENIED),
         }
@@ -100,6 +111,7 @@ pub(super) struct Selected<'a> {
     grant: Listener<'a>,
     phase: Phase,
     generation: String,
+    timing: bool,
 }
 
 impl<'a> Selected<'a> {
@@ -115,7 +127,13 @@ impl<'a> Selected<'a> {
             grant,
             phase: Phase::Capabilities,
             generation,
+            timing: false,
         })
+    }
+
+    pub(super) fn with_timing(mut self, enabled: bool) -> Self {
+        self.timing = enabled;
+        self
     }
 
     fn next(&mut self, line: &[u8]) -> Result<Frame> {
@@ -142,9 +160,17 @@ impl<'a> Selected<'a> {
             "state" => transport::dispatch(engine, req),
             _ => Err(DENIED),
         };
-        let result = self.grant.authorized(line, dispatch, |v| {
-            request = Some(phase.admit(v)?);
-            Ok(SCOPES)
+        let mut started = None;
+        let mut result = self.grant.authorized(line, dispatch, |v| {
+            let admitted = phase.admit(v)?;
+            let timed = matches!(admitted, Request::Range { timing: true, .. });
+            request = Some(admitted);
+            if timed {
+                started = self.timing.then(Instant::now);
+                Ok(Admission::SelectedTiming)
+            } else {
+                Ok(Admission::Standard(SCOPES))
+            }
         })?;
         if self.grant.engine.catalog_generation()? != self.generation {
             return Err("changed");
@@ -222,7 +248,9 @@ impl<'a> Selected<'a> {
                 map.insert("tags".into(), Value::Null);
                 Ok(success(Value::Object(map)))
             }
-            Request::Range(offset, n) => {
+            Request::Range {
+                offset, size: n, ..
+            } => {
                 let Phase::Listen { id, hash, size } = &self.phase else {
                     return Err(BAD);
                 };
@@ -235,6 +263,11 @@ impl<'a> Selected<'a> {
                     || string(row, "sha256")? != hash
                 {
                     return Err("changed");
+                }
+                if let Some(elapsed) =
+                    started.and_then(|t| Instant::now().checked_duration_since(t))
+                {
+                    annotate(&mut result, reply, elapsed);
                 }
                 Ok(result)
             }
@@ -266,6 +299,24 @@ impl<'a> Selected<'a> {
     }
 }
 
+// End timing before writing anything. Keep the checked ordinary frame if
+// timing is unavailable, out of range or would exceed the MPX1 trailer limit.
+fn annotate(frame: &mut Frame, mut reply: Value, elapsed: Duration) {
+    if elapsed > Duration::from_secs(30) {
+        return;
+    }
+    if let Value::Object(ref mut fields) = reply {
+        fields.insert(
+            "diagnostics_v1".into(),
+            object([("server_us", (elapsed.as_micros() as u64).into())]),
+        );
+        let line = reply.stringify();
+        if line.len() < 512 {
+            frame.line = line;
+        }
+    }
+}
+
 impl Drop for Selected<'_> {
     fn drop(&mut self) {
         self.grant.revoker.revoke();
@@ -291,4 +342,38 @@ fn projected_wire_limit_counts_lf() {
         bounded(make(CATALOG - overhead + 1)),
         Err("range")
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn timing_is_optional_at_duration_and_trailer_bounds() {
+    let decorate = |length, elapsed| {
+        let mut frame = success(object([("mime", Value::from("x".repeat(length)))]));
+        frame.bytes = vec![1, 2, 3];
+        let original = frame.line.clone();
+        let reply = json::parse(&original).unwrap();
+        annotate(&mut frame, reply, elapsed);
+        assert_eq!(frame.bytes, [1, 2, 3]);
+        assert!(frame.line.len() < 512);
+        (original, frame.line)
+    };
+    let limit = Duration::from_secs(30);
+    for (elapsed, micros) in [
+        (Duration::ZERO, 0u64),
+        (Duration::from_nanos(1999), 1),
+        (limit, 30_000_000),
+    ] {
+        let (_, line) = decorate(0, elapsed);
+        let reply = json::parse(&line).unwrap();
+        assert_eq!(
+            reply.get("diagnostics_v1"),
+            Some(&object([("server_us", micros.into())]))
+        );
+    }
+    let (plain, omitted) = decorate(0, limit + Duration::from_nanos(1));
+    assert_eq!(plain, omitted);
+    let slack = 511 - decorate(0, limit).1.len();
+    assert_eq!(decorate(slack, limit).1.len(), 511);
+    let (plain, omitted) = decorate(slack + 1, limit);
+    assert_eq!(plain, omitted);
 }

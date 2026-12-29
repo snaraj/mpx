@@ -21,8 +21,8 @@ class AndroidTests(unittest.TestCase):
     def test_manifest(self):
         manifest = ET.parse(ANDROID / "AndroidManifest.xml").getroot()
         self.assertEqual(manifest.get("package"), "local.mpx.portable")
-        self.assertEqual(manifest.get(A + "versionCode"), "7")
-        self.assertEqual(manifest.get(A + "versionName"), "0.5.0")
+        self.assertEqual(manifest.get(A + "versionCode"), "8")
+        self.assertEqual(manifest.get(A + "versionName"), "0.6.0")
         self.assertEqual([n.tag for n in manifest], ["uses-sdk", "application"])
         sdk, app = manifest
         self.assertEqual(sdk.get(A + "minSdkVersion"), "28")

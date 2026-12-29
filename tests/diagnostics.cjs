@@ -3,11 +3,58 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const {fixtures,fixtureBridge,withPlayer,command,playing}=require('./gapless.cjs');
 
+// Run the real Settings controls with a synthetic native reply handler.
+// The production host checks the calling frame and asks separately in Cocoa.
+async function liveControls(page,canary){
+  await page.evaluate(async marker=>{
+    const {diagnostics}=await import('/diagnostics.js');
+    const entry=document.createElement('button');
+    const host={postMessage:async command=>{
+      window.testMessages.push(command);
+      return 'yes';
+    }};
+    const body=document.createElement('div');
+    body.id='diagnosticControlsTest';
+    Object.assign(body.style,{position:'fixed',inset:'0',zIndex:'999999',background:'white'});
+    document.body.append(body);
+    window.testMessages=[];
+    const view=diagnostics(entry,element=>element,()=>{},()=>false,host);
+    view.mount(body);
+    window.testRecorder=view.store;
+    window.testMarker=marker;
+  },canary);
+  const panel=page.locator('#diagnosticControlsTest');
+  const press=name=>panel.getByRole('button',{name,exact:true}).click();
+  await press('Enable diagnostics');
+  await page.evaluate(()=>testRecorder.start('play.failed'));
+  await press('Share live');
+  await panel.getByRole('button',{name:'End sharing'}).waitFor();
+  await page.evaluate(()=>{
+    const op=testRecorder.start('play.requested');
+    testRecorder.log(op,testMarker);
+    testRecorder.log(op,'output.failed');
+  });
+  await page.waitForFunction(()=>testMessages.some(x=>/^live:[0-9]/.test(x)));
+  await press('Clear');
+  await page.evaluate(()=>testRecorder.start('play.active'));
+  await press('Turn off and erase');
+  const messages=await page.evaluate(()=>{
+    document.getElementById('diagnosticControlsTest').remove();
+    return testMessages;
+  });
+  assert.deepEqual(messages.slice(0,2),['live:available','live:begin']);
+  assert.equal(messages.length,4);
+  assert.match(messages[2],/^live:\d+,1,0\/\d+,1,\d+$/);
+  assert.equal(messages[3],'live:end');
+  assert(!messages.join('').includes(canary));
+}
+
 async function run(browser){
   const bridge=fixtureBridge(fixtures());
   const canary='DoNotExport_78XY';
   bridge.rows[0].title=canary;
   await withPlayer(browser,bridge,async page=>{
+    await liveControls(page,canary);
     async function open(){
       await page.click('#settings');
       await page.locator('#soundTabs button').filter({hasText:/^Developer$/}).click();
@@ -16,6 +63,67 @@ async function run(browser){
     const click=name=>root.getByRole('button',{name,exact:true}).click();
     await open();
     assert.equal(await root.locator('ol').isVisible(),false);
+    assert.equal(await root.getByRole('button',{name:'Share live'}).count(),0);
+    // Exercise the same one-way frame producer with synthetic native replies.
+    // The real anonymous pipe and independent native gate are in mac::live.
+    const evidence=await page.evaluate(async marker=>{
+      const {recorder,liveReader}=await import('/diagnostics.js');
+      const exercise=async (mode)=>{
+        const r=recorder(),commands=[];
+        let resume;
+        const port=liveReader(r,async cmd=>{
+          commands.push(cmd);
+          if(mode==='deny'&&cmd==='live:begin')return 'no';
+          if(mode==='late'&&cmd==='live:begin')await new Promise(done=>resume=done);
+          if(mode==='slow'&&/^live:[0-9]/.test(cmd))await new Promise(done=>resume=done);
+          if(mode==='drop'&&/^live:[0-9]/.test(cmd))throw Error(marker);
+          return 'yes';
+        });
+        await port.start();
+        r.begin();
+        const prior=r.start('play.requested');
+        await port.offer();
+        const pending=port.start();
+        if(mode==='late'){port.close();r.clear();resume();}
+        await pending;
+        r.log(prior,'play.failed');
+        const id=r.start('play.requested');
+        r.log(id,marker);
+        r.log(id,'output.failed');
+        if(mode==='burst')for(let n=0;n<40;n++)r.log(id,'control.sent');
+        const now=Date.now;
+        if(mode==='expire')Date.now=()=>now()+300001;
+        try{
+          const write=port.tick();
+          if(mode==='slow'){
+            r.log(id,'media.started');
+            await port.tick();
+            port.close();
+            resume();
+          }
+          await write;
+        }finally{Date.now=now;}
+        if(mode==='ok')port.close();
+        await port.tick();
+        return {commands,ended:!port.active};
+      };
+      const cases={};
+      for(const mode of ['ok','deny','expire','late','drop','slow','burst'])
+        cases[mode]=await exercise(mode);
+      return cases;
+    },canary);
+    assert(!JSON.stringify(evidence).includes(canary));
+    for(const [mode,{commands,ended}] of Object.entries(evidence)){
+      assert(ended,mode);
+      assert.deepEqual(commands.slice(0,2),['live:available','live:begin']);
+      const sent=commands.filter(s=>/^live:[0-9]/.test(s));
+      if(['ok','drop','slow'].includes(mode)){
+        assert.equal(sent.length,1);
+        assert.match(sent[0],/^live:\d+,1,0\/\d+,1,\d+$/);
+      }else assert.equal(sent.length,0,mode);
+      if(mode==='ok')assert.equal(commands.at(-1),'live:end');
+      else if(mode!=='deny')assert.equal(commands.at(-1),'live:loss');
+    }
     const before=await page.evaluate(()=>localStorage.getItem('mpx.sound.v1'));
     await click('Enable diagnostics');
     assert.equal(await root.locator('li').count(),0);
