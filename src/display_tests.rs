@@ -425,7 +425,11 @@ fn checked_store_rejects_stale_unavailable_and_replaced_sources() {
     stale.version = "0".repeat(64);
     assert!(build(&v.publication, vec![stale]).is_err());
     let mut wrong = source();
-    wrong.cover.as_mut().unwrap().1 = "1".repeat(64);
+    // A valid stored object for another source cannot replace this association.
+    let alternate = [PNG, &[1]].concat();
+    let digest = sha256(&alternate);
+    storage::store(&f.state.join("art").join(&digest), &alternate).unwrap();
+    wrong.cover.as_mut().unwrap().1 = digest;
     assert!(build(&v.publication, vec![wrong]).unwrap().descriptors()[0]
         .artwork
         .is_none());
