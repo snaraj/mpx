@@ -540,6 +540,36 @@ fn coarse_media_rechecks_the_requested_bytes_after_a_warm_read() {
 }
 
 #[test]
+fn coarse_prepare_keeps_the_table_but_rechecks_even_the_last_byte() {
+    let f = Fixture::new();
+    let checks = crate::catalog::RangeChecks::default();
+    let mut bytes = vec![0; 131_073];
+    // A second recording of the same length needs its own verified table.
+    for last in [1, 2] {
+        bytes[131_072] = last;
+        let hash = sha256(&bytes);
+        let size = bytes.len() as u64;
+        let prepare = || {
+            let file = fs::File::open(f.media.join("track")).unwrap();
+            checks.read(&file, &hash, size, 0..0)
+        };
+        f.put("track", &bytes);
+        assert_eq!(prepare(), Ok(vec![]));
+        checks.assert_table_retained(&hash, || {
+            assert_eq!(prepare(), Ok(vec![]));
+            f.put("track", &bytes[..131_072]);
+            assert_eq!(prepare(), Err("unavailable"));
+            bytes[131_072] = 0;
+            f.put("track", &bytes);
+            assert_eq!(prepare(), Err("changed"));
+            bytes[131_072] = last;
+            f.put("track", &bytes);
+            assert_eq!(prepare(), Ok(vec![]));
+        });
+    }
+}
+
+#[test]
 fn prepared_hash_rechecks_the_root_but_browsing_works_offline() {
     for defer in [false, true] {
         let f = Fixture::new();
