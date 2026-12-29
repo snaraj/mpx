@@ -137,3 +137,24 @@
   #soundSheet #soundHelp { padding-inline:4px }
   .snd-enable { gap:5px }
 }
+
+/* A quiet indicator remains visible after closing the session viewer. */
+#settings.recording::before { content:""; position:absolute; top:2px; right:0; width:7px; height:7px; background:var(--orange); border-radius:50% }
+#soundSheet.diagnosing :is(.snd-tools,.snd-graph) { display:none }
+#soundSheet .diag h3 { font:normal 24px/1.2 Georgia,serif; margin:0 auto 0 0; letter-spacing:-.5px }
+.diag p { margin:12px 0; line-height:1.5; max-width:68ch; color:var(--muted) }
+.diag-row:not([hidden]) { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:12px }
+.diag-row span { margin-right:auto; font:12px var(--mono) }
+.diag-row :is(select,input) { flex:1 1 148px; max-width:100% }
+.diag-row a { padding:9px; color:inherit; text-decoration:underline }
+.diag .diag-status { color:var(--ink); font-weight:600; overflow-wrap:anywhere }
+.diag ol { margin:0 0 12px; padding:0; max-height:min(32vh,280px); overflow:auto; background:#f2f0e8 }
+.diag li { display:grid; grid-template-columns:96px 1fr auto; gap:6px; border-bottom:1px solid var(--line); padding:9px 10px; align-items:baseline }
+.diag li :is(span:first-child,small) { font:12px var(--mono); color:#57574f }
+.diag li.diag-failure { border-left:3px solid var(--orange); color:#8b3417 }
+#soundSheet .diag textarea { display:block; width:100%; height:145px; font:12px/1.5 var(--mono); margin-bottom:10px }
+@media(max-width:580px){
+  .diag li { grid-template-columns:84px 1fr; padding:8px }
+  .diag li small { grid-column:2; overflow-wrap:anywhere }
+  .diag-row span { width:100% }
+}

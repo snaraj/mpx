@@ -159,6 +159,61 @@ class LocalLibrary(unittest.TestCase):
         self.assertEqual(control("play", paused)["error"], "missing")
         self.assertEqual(request("state")["result"], paused)
 
+    def test_missing_and_replaced_folder_preserves_selection(self):
+        # A directory rename models a missing mount. Never touch a real drive.
+        original_time = self.track.stat().st_mtime_ns
+        self.host("index", self.media, self.index)
+        catalog = self.catalog.read_bytes()
+        row, = self.items()
+        original = recording(1)
+        digest = hashlib.sha256(original).hexdigest()
+        self.assertEqual(row["sha256"], digest)
+
+        def call(op, **fields):
+            return self.host("serve", self.index, data=message(op, **fields))
+
+        def state():
+            return json.loads(call("state"))["result"]
+
+        queue = json.loads(call("control", action="enqueue", client="desk",
+                                track=row["id"], rev=state()["rev"]))["result"]
+        self.assertEqual(queue["queue"], [row["id"]])
+
+        def check(*errors):
+            self.assertEqual(self.items(), [row])
+            wire = call("read_binary", track=row["id"], sha256=digest, offset=44, count=512)
+            if errors:
+                # Exactly one error and no payload, including any cached original bytes.
+                self.assertFalse(wire.startswith(b"\0MPX"), "disconnected input returned audio")
+                reply = json.loads(wire)
+                self.assertIn(reply["error"], errors)
+                self.assertEqual(reply, {"ok": False, "error": reply["error"]})
+            else:
+                self.assertEqual(wire[:8], b"\0MPX" + (512).to_bytes(4, "big"))
+                self.assertEqual(wire[8:520], original[44:556])
+                trailer = json.loads(wire[520:])["result"]
+                self.assertEqual((trailer["track"], trailer["offset"], trailer["size"], trailer["sha256"]),
+                                 (row["id"], 44, len(original), digest))
+            self.assertEqual(state(), queue)
+            self.assertTrue(self.catalog.read_bytes() == catalog)
+
+        check()
+        away = self.media.rename(self.root / "Disconnected")
+        check("unavailable", "missing")
+        self.track.parent.mkdir(parents=True)
+        self.track.write_bytes(recording(2))
+        other_time = self.track.stat().st_mtime_ns
+        check("changed")
+        self.host("index", self.media, self.index, fail=True)
+        check("changed")
+        self.assertTrue(self.track.read_bytes() == recording(2))
+        self.assertEqual(self.track.stat().st_mtime_ns, other_time)
+        self.media.rename(self.root / "Other")
+        away.rename(self.media)
+        check()
+        self.assertTrue(self.track.read_bytes() == original)
+        self.assertEqual(self.track.stat().st_mtime_ns, original_time)
+
     def test_open_player_observes_rescan(self):
         self.host("index", self.media, self.index)
         command = [os.environ["MPX_TEST_BINARY"], "serve", self.index]

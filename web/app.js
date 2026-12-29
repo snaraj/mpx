@@ -174,7 +174,16 @@ const journal=collectionHistory(audio,path=>{
     playlist:isLocal?!!playingCopy:!!state.playlist};
 },notify,()=>output.drain());
 const sound=listening(audio,notify,journal,{createInsights,renderInsights});
+const report=sound.diagnostics;
+let pendingPlay=0;
+// The source picker shares this window's recorder. A rescan and a later
+// collection reload are separate operations, even if both succeed.
+export function scanStarted(){
+  const id=report.start('catalog.scan');
+  return ok=>report.log(id,ok?'catalog.scanned':'catalog.failed');
+}
 const output=continuous({
+  diagnostics:report,
   route:sound.route,played:journal.played,
   read:temporary.read,warm:temporary.warm,next:successor,
   tick(){
@@ -186,6 +195,7 @@ const output=continuous({
   advance:joinNext,
   end(){
     if(!current)return;
+    report.log(report.current,'play.ended');
     stopOutput();
     if(isLocal){
       lastSeconds=0;
@@ -197,6 +207,7 @@ const output=continuous({
     updateControls();
   },
   fail(error,seconds,cursor){
+    report.log(report.current,'play.failed');
     journal.cut('interrupted');
     // A stream admitted for checked playback may have failed a CRC or
     // digest. Never reopen it via unchecked native playback. Device errors
@@ -225,6 +236,7 @@ function stopOutput(reason='unknown'){
   temporary.warm(null);
 }
 function pauseOutput(){
+  if(!stopped()||nativeAttempt)report.log(report.current,'play.paused');
   nativeAttempt=null;
   if(output.transitioning)stopOutput();
   else if(output.active)output.pause();
@@ -852,6 +864,8 @@ function reusable(page,generation){
     });
 }
 async function browse(retry=true){
+  const op=report.start('catalog.begin');
+  let verdict='catalog.ready';
   // A reconnect can replace saved copies with library rows while a folio is open.
   if($('panel').open&&$('panel').querySelector('[data-explore]:not([data-explore=lyrics]),.artist-back'))$('panel').close();
   const tick=++serial;
@@ -909,6 +923,7 @@ async function browse(retry=true){
       });
     }
   }catch(error){
+    verdict='catalog.failed';
     if(tick!==serial)return;
     fetching=false;
     if(error===changedPage){
@@ -929,7 +944,7 @@ async function browse(retry=true){
       render();
       $('empty').textContent='Local storage unavailable.';
     }
-  }
+  }finally{report.log(op,tick===serial?verdict:'catalog.cancelled');}
 }
 async function track(key) {
   if(!cache.has(key))cache.set(key,await call('detail',{track:key}));
@@ -983,10 +998,15 @@ function cancelPreparation(){
   old?.controller.abort();
 }
 async function preparePlayback(t){
+  const operation=pendingPlay||report.start('play.requested');
+  pendingPlay=operation;
+  report.log(operation,'prepare.begin');
   const job=preparing={turn:state,controller:new AbortController()};
   try{
     job.record=await queueDetail(t,job.controller.signal);
+    report.log(operation,preparing===job?'prepare.ready':'prepare.cancelled');
   }catch(e){
+    report.log(operation,preparing!==job?'prepare.cancelled':e.code==='changed'?'prepare.changed':'prepare.failed');
     if(preparing!==job)return;
     // Latch the failure until the server acknowledges pause. Play retries
     // explicitly, rather than rehashing on each poll or queue edit.
@@ -1296,6 +1316,7 @@ function liveNative(job){
 }
 function stopFailedNative(job){
   if(!liveNative(job))return;
+  report.log(job.operation,'media.failed');
   nativeAttempt=null;
   if(isLocal)return notify('Unable to play. Check the source or codec.');
   // NotSupportedError can reject play() without populating audio.error.
@@ -1312,6 +1333,8 @@ function stopFailedNative(job){
 // The Mac player first attempts a verified copy for custom-scheme failures.
 const nativeFailure=stopFailedNative;
 async function nativePlay(seconds,session){
+  const operation=report.current;
+  report.log(operation,'media.open');
   const tick=loading;
   let job;
   try{
@@ -1328,20 +1351,27 @@ async function nativePlay(seconds,session){
     outputSettings();
     if(!platform.consent(session))return;
     sound.media();
-    job=nativeAttempt={tick,item:current,src:audio.src,local:isLocal,turn:state};
+    job=nativeAttempt={tick,item:current,src:audio.src,local:isLocal,turn:state,operation};
     await audio.play();
+    if(liveNative(job))report.log(operation,'media.started');
   }catch(e){
-    if(e.name==='AbortError'||tick!==loading||(job&&!liveNative(job)))return;
+    if(e.name==='AbortError'||tick!==loading||(job&&!liveNative(job))){
+      report.log(operation,'play.cancelled');return;
+    }
     if(job&&(audio.error||e.name==='NotSupportedError'))return nativeFailure(job);
+    report.log(operation,e.name==='NotAllowedError'?'media.denied':'media.failed');
     notify('Press Play here to enable audio, or check codec support.');
   }
 }
 async function play(session){
-  if(!current||!platform.consent(session))return;
+  const operation=pendingPlay&&pendingPlay===report.current?pendingPlay:report.start('play.requested');
+  pendingPlay=0;
+  if(!current||!platform.consent(session)){report.log(operation,'play.blocked');return;}
   if(!isLocal){
     checkOutput();
-    if(!outputLease||!ownsTurn()||!loadedTurn()||pendingEnd)return;
+    if(!outputLease||!ownsTurn()||!loadedTurn()||pendingEnd){report.log(operation,'play.blocked');return;}
     if(failedTurn()){
+      report.log(operation,'play.blocked');
       pendingPause=state;
       settle();
       return notify(failedRecording);
@@ -1520,6 +1550,9 @@ function pauseFromControl(){
 }
 async function command(action,params={},{acceptAdd=false}={}) {
   if(changing)return false;
+  const operation=action==='play'||action==='select'||action==='take'?
+    report.start('play.requested'):0;
+  report.log(operation,'control.sent');
   const advancing=pendingEnd&&['select','next'].includes(action)?pendingEnd:null;
   changing=true;
   const stamp=requestTime();
@@ -1532,12 +1565,15 @@ async function command(action,params={},{acceptAdd=false}={}) {
       if(ms!==null&&ms>checkpoint())params={...params,...cursorFields(),position_ms:ms};
     }
     result=await call('control',{action,client:id,rev:state.rev,...params});
+    report.log(operation,'control.reply');
+    if(operation&&result?.playing&&result.owner===id)pendingPlay=operation;
     // Applying a contradictory success would immediately settle another
     // pending Pause. Leave recovery to a fresh poll instead.
     if(pause&&(result?.playing!==false||result.rev!==pause.turn.rev+1||
               !sameTurn(pause.turn,result)||remaining(stamp)<=0))
       throw Error('Pause was not confirmed.');
   }catch(e){
+    report.log(operation,'control.failed');
     // A conflict or a lost reply is ambiguous. Only a later state poll may
     // retry an end, using the latest queue and the same owner/occurrence.
     if(advancing&&advancing===pendingEnd&&sameTurn(advancing,state)&&ownsTurn()&&
@@ -1622,8 +1658,9 @@ async function start(t,local=view==='saved',copy=null,session=null) {
     recoverLibrary=false;
     if(online&&state.owner===id&&state.playing)await command('pause');
     if(!platform.accepts(session))return updateControls();
+    pendingPlay=report.start('play.requested');
     try{if(await load(t,true)){playingCopy=copy;void play(session);updateControls();}}
-    catch{notify('Offline copy unavailable. Reopen Offline to refresh.');}
+    catch{report.log(pendingPlay,'prepare.failed');pendingPlay=0;notify('Offline copy unavailable. Reopen Offline to refresh.');}
   }else return command('select',{track:t.id,here:!remote()});
 }
 function syncBoundary(){
@@ -2055,6 +2092,7 @@ audio.onseeked=()=>{
 };
 audio.onpause=audio.onplay=updateControls;
 audio.onended=()=>{
+  if(audio.ended)report.log(nativeAttempt?.operation,'play.ended');
   if(output.active)return;
   if(isLocal){if(audio.ended)adjacent(1,true);return;}
   rememberEnd();

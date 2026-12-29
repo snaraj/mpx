@@ -1,5 +1,7 @@
 # MPX on macOS
 
+[Diagnose a playback problem](diagnostics.md) in **Settings → Developer**. Recording starts off.
+
 Open the signed MPX.app from Applications or Spotlight. A configured server opens by default. A standalone build opens its own folder. Select the connection status for library details, scanning and access to older local copies. Each has its own queue and editing scope. Keep a network folder mounted while listening to it. The hosted source requires its existing private connection. Previously saved copies play from **Offline** when a source is unavailable.
 
 ## Add music

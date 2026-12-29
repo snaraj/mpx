@@ -375,7 +375,9 @@ function queueChanged(){
   checkpoint();
 }
 const sound=listening(audio,notify);
+const report=sound.diagnostics;
 const engine=continuous({
+  diagnostics:report,
   route:sound.route,
   next:successor,
   read:async (item,signal)=>async (start,end,rangeSignal=signal)=>{
@@ -388,6 +390,7 @@ const engine=continuous({
   advance,end:advance,tick,
   fail(error,seconds,cursor){
     if(!current||mediaURL)return;
+    report.log(report.current,'play.failed');
     // Once decoding starts, a rejected frame must never reach another
     // decoder. Unsupported formats are handled before starting the engine.
     playRequested=false;
@@ -552,6 +555,8 @@ function loadNative(metadata=false){
   }
 }
 function playNative(){
+  const op=report.current;
+  report.log(op,'media.open');
   if(!mediaURL)loadNative();
   // WebKit can stall for seconds after repeated pause/play across tasks.
   // Keep first play and ordinary gestures synchronous. Only a rapid resume
@@ -564,12 +569,15 @@ function playNative(){
     audio.play().then(()=>{
       if(attempt!==nativeAttempt)return;
       nativeAttempt=null;
+      report.log(op,'media.started');
       if(!audio.paused&&!audio.ended&&!audio.error)platform.sync(true);
     },error=>{
       // Even on the same URL a newer play may already have succeeded.
       if(attempt!==nativeAttempt)return;
       retireNative();
       playRequested=false;
+      report.log(op,error.name==='AbortError'?'play.cancelled':
+        error.name==='NotAllowedError'?'media.denied':'media.failed');
       if(error.name==='AbortError')return;
       platform.reset();
       controls();
@@ -580,6 +588,7 @@ function playNative(){
   else begin();
 }
 function play(){
+  report.start('play.requested');
   passive=false;
   playRequested=true;
   if(engine.active)engine.resume();
@@ -604,6 +613,7 @@ function start(t,sequence=t.release.tracks,restoreAt=null){
 }
 function pause(){
   if(paused()&&!nativeAttempt)return;
+  report.log(report.current,'play.paused');
   platform.sync();
   playRequested=false;
   if(engine.active){
@@ -625,6 +635,7 @@ function toggle(){
   if(wantsPlay())pause();else play();
 }
 function advance(joined=null){
+  report.log(report.current,'play.ended');
   const next=joined||successor();
   if(!next){
     retireNative();
@@ -722,6 +733,7 @@ audio.onseeked=()=>{if(mediaURL){platform.sync();checkpointPlayback();}};
 audio.onended=()=>{if(mediaURL&&current&&audio.ended)advance();};
 audio.onerror=()=>{
   if(mediaURL&&current&&audio.error){
+    report.log(report.current,'media.failed');
     retireNative();
     playRequested=false;
     platform.reset();
@@ -889,6 +901,7 @@ async function openFiles(files){
   }
   tracks.sort((a,b)=>collator.compare(relative(a),relative(b)));
   if(busy)return;
+  const op=report.start('catalog.begin');
   const previous=$('status').textContent;
   setBusy(true);
   $('status').textContent='Reading '+tracks.length+'…';
@@ -898,7 +911,9 @@ async function openFiles(files){
     checkpointPlayback();
     linked=false;
     install(rows);
+    report.log(op,'catalog.ready');
   }catch(error){
+    report.log(op,'catalog.failed');
     $('status').textContent=previous;
     notify(error instanceof SourceUnavailable
       ?'Could not read a track. Reconnect the drive and choose the folder again.'

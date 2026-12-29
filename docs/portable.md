@@ -1,5 +1,7 @@
 # Portable options
 
+[Diagnose a playback problem](diagnostics.md) in **Settings → Developer**. Recording starts off.
+
 ## Open a folder on Mac or Windows
 
 Use the `MPX-<TAG>-portable.html` download from a [verified MPX build](release.md#choose-a-download).

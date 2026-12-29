@@ -82,6 +82,10 @@ activation and retain the preceding pin and image for rollback.
 
 ## Publish a verified private alpha
 
+Local selection and `--plan` work without a publication. Check the
+[private destination requirements](release.md#publish-and-verify) before
+pushing any tag. A public source repository cannot receive a new preview.
+
 Use the same environment as the full build. Set `MPX_PRIVATE_REPO` to your exact private repository name in owner/mpx form. Use an already authenticated GitHub CLI and the same push remote. After review, merge verification and signing, push the annotated alpha tag through the existing protected tag workflow. Do not install a checkout hook or expose a build runner.
 
 Run `make publish-preview` from the trusted checkout as the next step of that local workflow. It requires a v0 alpha tag, a private non-fork repository, administrator access, the exact main revision and a matching remote signed tag object. It regenerates the notes, uploads only the eight verified files to a draft, downloads every file and compares every byte before publishing as a prerelease. It repeats the comparison on the published release. Manual selection is inert. Nightly and stable publication are refused.

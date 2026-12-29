@@ -6,7 +6,7 @@ const {setTimeout:delay}=require('node:timers/promises');
 const {attach,origin}=require('../tools/client.cjs');
 const {fixtures,fixtureBridge}=require('./gapless.cjs');
 
-const tabs=['Equalizer','Filters','Stereo','Dynamics','Effects','Presets','Compare','Devices','History','Icon'];
+const tabs=['Equalizer','Filters','Stereo','Dynamics','Effects','Presets','Compare','Devices','History','Icon','Developer'];
 const name='A&<svg onload="__x=1">';
 
 function guardOutput(){

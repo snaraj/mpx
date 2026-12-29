@@ -16,6 +16,19 @@ Full tags, artwork and bytes are fetched on demand. The resident search index sh
 
 A full scan computes hashes before publication. With `--defer-hash`, preparation verifies the selected version before ranges are served. Cached checksums are bound to the copy ID and file signature. The scanner checks these signatures on reads and uses the same file descriptor during verification. This assumes trusted storage. Signature checks cannot detect a malicious device that lies about file identity.
 
+On macOS and Linux, a remounted image can repeat directory and file IDs.
+When a file's change and modification times both land on whole seconds,
+MPX hashes it at scan time even with `--defer-hash`. Reusing an unchanged
+file stamp requires a matching digest. If an older deferred entry has no
+digest, reconnect the original source and scan it again before playing.
+
+For these recordings, preparation or a first uncached read verifies the
+entire file. One running server keeps the last verified recording's
+128 KiB block checksums for files up to 2 GiB. Each range reads and
+checks the overlapping blocks before returning bytes. Larger recordings
+require another full pass per request. No open handle holds the mount
+between requests. [Check readability separately from browsing](ci.md#can-the-selected-recording-still-be-read).
+
 The old SQLite databases remain a separate compatibility format. A one-time private export maps stable identities and playback state. The Rust runtime checks the manifest and startup transaction before it publishes a migrated catalog. Keep the old databases and local browser profiles for rollback.
 
 ## Transport and playback
