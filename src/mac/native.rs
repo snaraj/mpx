@@ -133,6 +133,86 @@ pub(super) unsafe fn restore_icon() {
     }
 }
 
+// The app offers no input channel from the recipient. Only a foreground
+// player with a real pipe gets a native confirmation prompt. Consume that
+// capability once so late messages cannot be replayed into a new session.
+thread_local! {
+    static FEED: RefCell<Option<super::live::Feed>> = const {RefCell::new(None)};
+}
+
+fn revoke(view: Id, clean: bool) {
+    FEED.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.as_ref().is_some_and(|f| f.owns(view as usize)) {
+            if let Some(f) = slot.take() {
+                f.end(clean);
+            }
+        }
+    });
+}
+
+unsafe extern "C" fn expire(receiver: Id, sel: Id, timer: Id) {
+    tasks::expire(receiver, sel, timer);
+    FEED.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.as_ref().is_some_and(|f| f.expired()) {
+            if let Some(f) = slot.take() {
+                f.end(false);
+            }
+        }
+    });
+}
+
+unsafe fn share(view: Id, frame: Id, action: &str) -> bool {
+    let owner = view as usize;
+    if action == "available" {
+        return FEED.with(|cell| cell.borrow().as_ref().is_some_and(|f| f.available()));
+    }
+    if action == "begin" {
+        // Taking the option first also prevents nested prompts during runModal.
+        let candidate = FEED.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.as_ref().is_some_and(|f| f.available()) {
+                slot.take()
+            } else {
+                None
+            }
+        });
+        let Some(mut feed) = candidate else {
+            return false;
+        };
+        let window = msg!(Id, view, c"window");
+        if msg!(Bool, window, c"isKeyWindow") != YES {
+            return false;
+        }
+        let alert = msg!(Id, class(c"NSAlert"), c"new");
+        msg!((),alert,c"setMessageText:",Id=>string("Share new diagnostic events for up to 5 minutes?"));
+        msg!((),alert,c"setInformativeText:",Id=>string("The program connected to standard output at launch can keep or forward stage names and relative times. Only continue if you chose and trust that reader. Stop in Settings → Developer."));
+        msg!(Id,alert,c"addButtonWithTitle:",Id=>string("Cancel"));
+        msg!(Id,alert,c"addButtonWithTitle:",Id=>string("Share live"));
+        let accepted = msg!(isize, alert, c"runModal") == 1001;
+        objc_release(alert);
+        if !accepted || live_frame(view, frame).is_none() || !feed.begin(owner) {
+            return false;
+        }
+        FEED.with(|cell| *cell.borrow_mut() = Some(feed));
+        return true;
+    }
+    if action == "end" || action == "loss" {
+        revoke(view, action == "end");
+        return false;
+    }
+    let ok = FEED.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .is_some_and(|f| f.batch(owner, action))
+    });
+    if !ok {
+        revoke(view, false);
+    }
+    ok
+}
+
 fn request_tag(raw: &str) -> Option<u32> {
     if raw.is_empty()
         || raw.len() > 10
@@ -155,6 +235,11 @@ unsafe extern "C" fn message(delegate: Id, _: Id, _: Id, message: Id, block: Id)
         reply(block, None);
         return;
     };
+    if let Some(action) = body.strip_prefix("live:") {
+        let ok = share(view, msg!(Id, message, c"frameInfo"), action);
+        reply(block, Some(if ok { "yes" } else { "no" }));
+        return;
+    }
     match body.as_str() {
         "controller" | "switch" if both || body == "controller" => {
             // Let the reply return to WebKit before tearing down its view.
@@ -248,6 +333,9 @@ unsafe extern "C" fn navigate(_: Id, _: Id, view: Id, action: Id, decision: Id) 
         && player(view).is_some_and(|(source, _)| {
             url_string(msg!(Id, request, c"URL")).as_deref() == Some(source.document())
         });
+    if allow {
+        revoke(view, false);
+    }
     decide(decision, allow);
 }
 
@@ -327,6 +415,7 @@ const FRAME: Rect = Rect {
 };
 
 unsafe fn detach(view: Id) {
+    revoke(view, false);
     msg!((),view,c"setAllMediaPlaybackSuspended:completionHandler:",Bool=>YES,Id=>NIL);
     msg!((), view, c"stopLoading");
     tasks::discard(view);
@@ -475,6 +564,7 @@ unsafe extern "C" fn last_closed(_: Id, _: Id, _: Id) -> Bool {
 unsafe extern "C" fn terminating(_: Id, _: Id, _: Id) {
     let windows = APP.with(|app| app.borrow().windows.clone());
     for window in windows {
+        revoke(window.view, false);
         tasks::discard(window.view);
     }
     event("player_closed");
@@ -485,6 +575,7 @@ unsafe extern "C" fn failed(_: Id, _: Id, _: Id, _: Id, _: Id) {
 }
 
 unsafe extern "C" fn crashed(_: Id, _: Id, view: Id) {
+    revoke(view, false);
     event("interface_error");
     tasks::discard(view);
 }
@@ -495,7 +586,7 @@ unsafe extern "C" fn ready(_: Id, _: Id, _: Id, _: Id) {
 
 unsafe fn delegate() -> Result<Id> {
     let cls = delegate_class()?;
-    method(cls, c"expireRequests:", tasks::expire as *const (), c"v@:@")?;
+    method(cls, c"expireRequests:", expire as *const (), c"v@:@")?;
     method(
         cls,
         c"webView:startURLSchemeTask:",
@@ -647,6 +738,12 @@ pub(super) fn run(folder: bool, hosted: bool) -> Result<()> {
             std::env::var_os("MPX_DESKTOP_EVENTS").as_deref() == Some(std::ffi::OsStr::new("1")),
             Ordering::Relaxed,
         );
+        if !EVENTS.load(Ordering::Relaxed)
+            && std::env::var_os("MPX_DIAGNOSTICS_PIPE").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
+            FEED.with(|cell| *cell.borrow_mut() = super::live::Feed::inherited());
+        }
         event("player_start");
         pool(|| {
             let app = application();

@@ -144,6 +144,7 @@ export function recorder(){
     get remaining(){if(rows)age();return rows?Math.max(0,until-last):0;},
     get current(){return rows&&!stopped?current:0;},
     get version(){return revision;},
+    get serial(){return serial;},
     get size(){return seq;},
     get faults(){return faults;},
     get on(){return !!rows;}
@@ -169,11 +170,82 @@ function project(events,lost,critical){
     text:['MPX · Selected events',gap,...summary,'Audio at the speakers is unverified.'].join('\n')};
 }
 
+// Only the Mac host can grant a one-way live pipe. Drain after user consent
+// from the UI timer. Producers and the audio path know nothing of the reader.
+export function liveReader(store,send){
+  let active,offered=false,message='',generation=0;
+  async function post(command){
+    try{return await send('live:'+command)==='yes';}catch{return false;}
+  }
+  async function offer(){
+    const current=++generation;
+    const available=await post('available');
+    if(current===generation&&store.enabled())offered=available;
+  }
+  function close(incomplete=false){
+    generation++;
+    offered=false;
+    const s=active;
+    active=null;
+    if(!s)return;
+    const lost=incomplete||s.busy||s.after!==store.size;
+    message=lost?'Sharing interrupted. The reader may have an incomplete report.':'Sharing ended. The reader may keep received events.';
+    void post(lost?'loss':'end');
+  }
+  async function start(){
+    if(active||!offered||!store.enabled())return;
+    offered=false;
+    const current=++generation;
+    message='Confirm sharing in the Mac prompt.';
+    const allowed=await post('begin');
+    if(current!==generation||!store.enabled()||document.hidden){
+      if(allowed)void post('loss');
+      message='Sharing ended.';
+      return;
+    }
+    if(!allowed){message='No live reader connected.';return;}
+    active={after:store.size,base:store.serial,zero:store.elapsed,busy:false};
+    message='';
+  }
+  async function tick(){
+    const s=active;
+    if(!s)return;
+    if(!store.enabled()||document.hidden||store.elapsed-s.zero>=ttl){close();return;}
+    if(s.busy||s.after===store.size)return;
+    const total=store.size;
+    if(total-s.after>32){close(true);return;}
+    const events=store.read().filter(e=>e.seq>s.after);
+    if(total-s.after!==events.length){close(true);return;}
+    s.after=total;
+    const rows=events.filter(e=>e.id>s.base).map(e=>
+      [e.ms-s.zero,e.id-s.base,codes.indexOf(e.code)].join(','));
+    if(!rows.length)return;
+    s.busy=true;
+    const ok=await post(rows.join('/'));
+    s.busy=false;
+    if(!ok&&s===active)close(true);
+  }
+  return {offer,start,tick,close,get offered(){return offered;},
+    get active(){return !!active;},get note(){return message;},
+    get seconds(){return active?Math.max(0,Math.ceil(Math.min(store.remaining,ttl-store.elapsed+active.zero)/1000)):0;}};
+}
+
 // UI runs on the main thread. Producers never schedule UI, I/O or timers.
-export function diagnostics(entry,explain,reindex,playing){
+export function diagnostics(entry,explain,reindex,playing,
+    host=location.protocol==='mpx:'&&window.webkit?.messageHandlers?.mpx){
   const store=recorder();
+  const live=host?liveReader(store,line=>host.postMessage(line)):null;
   let timer,refresh,detach;
+  function endSharing(){
+    live?.close();
+    entry.classList.remove('sharing');
+  }
+  if(live)document.addEventListener('visibilitychange',()=>{
+    if(document.hidden){endSharing();if(store.on)tick();}
+    else if(store.enabled())void live.offer();
+  });
   function shutdown(){
+    endSharing();
     clearInterval(timer);
     timer=null;
     entry.removeAttribute('aria-description');
@@ -185,7 +257,11 @@ export function diagnostics(entry,explain,reindex,playing){
     const left=store.remaining;
     if(!store.on)return shutdown();
     entry.classList.toggle('recording',left>0);
-    if(left)entry.setAttribute('aria-description','Diagnostics recording');
+    if(live){
+      void live.tick();
+      entry.classList.toggle('sharing',live.active);
+    }
+    if(left)entry.setAttribute('aria-description',live?.active?'Sharing live diagnostics':'Diagnostics recording');
     else entry.removeAttribute('aria-description');
     refresh?.(false,left);
   }
@@ -215,6 +291,7 @@ export function diagnostics(entry,explain,reindex,playing){
       store.begin();
       if(!store.on){state.textContent='Diagnostics unavailable.';return;}
       if(playing())store.start('play.active');
+      void live?.offer();
       timer=setInterval(tick,500);
       tick();
     });
@@ -223,15 +300,24 @@ export function diagnostics(entry,explain,reindex,playing){
     const notice=node('p','Off by default. Capture stage names and timings in this window for 15 minutes. Only the last five minutes can be reviewed. No earlier activity, track names or audio. Nothing is uploaded.');
     const controls=node('div',null,'diag-row');
     const stop=action('Stop','Freeze this view. Earlier events still expire after five minutes.',()=>{
-      store.stop();tick();
+      endSharing();store.stop();tick();
     });
     const clear=action('Clear','Erase events and any preview. Capture continues only if it was running.',()=>{
       if(!store.enabled())return shutdown();
       // Clearing must not restart the consent timer.
-      store.clear();search.value='';dismiss();tick();
+      endSharing();store.clear();
+      search.value='';dismiss();tick();
     });
     head.append(title,toggle);
     controls.append(state,stop,clear);
+    const share=action('Share live','Send only new operations to the program you chose at launch. It may keep or forward them.',()=>{
+      if(live.active)endSharing();
+      else void live.start().then(tick);
+      tick();
+    });
+    const shared=node('p');
+    shared.setAttribute('role','status');
+    if(live)controls.append(share,shared);
     const panel=node('div');
     const filters=node('div',null,'diag-row');
     const select=node('select');
@@ -356,6 +442,13 @@ export function diagnostics(entry,explain,reindex,playing){
       const seconds=Math.ceil(left/1000);
       state.textContent=left?'Recording · '+Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')+' left':'Stopped · events expire after 5 min';
       stop.hidden=!left;
+      if(live){
+        share.hidden=!left||(!live.active&&!live.offered);
+        share.textContent=live.active?'End sharing':'Share live';
+        shared.textContent=live.active?'Sharing new events · '+live.seconds+' s left':
+          live.offered?'Share new operations for up to five minutes with the reader you chose at launch.':live.note;
+        shared.hidden=!shared.textContent;
+      }
       if(expiry)valid();
       if(seen!==store.version)update();
     };

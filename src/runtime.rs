@@ -21,6 +21,18 @@ pub(crate) use bootstrap::{collection_label, publish_catalog, resume_catalog};
 mod linux;
 #[cfg(unix)]
 use activity::Activity;
+#[cfg(unix)]
+pub(crate) use activity::stderr as report_publication;
+
+#[cfg(not(unix))]
+pub(crate) fn report_publication(line: &str) {
+    // No portable nonblocking readiness check for redirected standard error.
+    // A missing progress line is preferable to stalling catalog startup.
+    use std::io::IsTerminal;
+    if io::stderr().is_terminal() {
+        let _ = io::stderr().write(line.as_bytes());
+    }
+}
 
 const IO: &str = "unavailable";
 const MAX_LINE: usize = 65_536;

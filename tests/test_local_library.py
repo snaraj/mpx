@@ -50,6 +50,38 @@ class LocalLibrary(unittest.TestCase):
         line = self.host("serve", self.index, data=message("search", limit=32))
         return json.loads(line)["result"]["items"]
 
+    @unittest.skipUnless(os.name == "posix", "Unix publication log readiness")
+    def test_publication_survives_closed_or_full_log_pipe(self):
+        # Each case needs a fresh catalog. An unchanged scan skips publication.
+        command = [os.environ["MPX_TEST_BINARY"], "index", self.media]
+        for state in ("full", "closed"):
+            with self.subTest(state=state):
+                self.index = self.root / state
+                reader, writer = os.pipe()
+                try:
+                    if state == "closed":
+                        os.close(reader)
+                        reader = None
+                    else:
+                        os.set_blocking(writer, False)
+                        for chunk in (bytes(4096), b"x"):
+                            with self.assertRaises(BlockingIOError):
+                                for _ in range(65536):
+                                    os.write(writer, chunk)
+                        os.set_blocking(writer, True)
+                    result = subprocess.run([*command, self.index], input=b"", stdout=subprocess.PIPE,
+                                            stderr=writer, timeout=5)
+                    self.assertEqual(result.returncode, 0)
+                finally:
+                    os.close(writer)
+                    if reader is not None:
+                        os.close(reader)
+                row, = self.items()
+                self.check_selection(row, recording(1))
+        result = subprocess.run([*command, self.root / "normal"], capture_output=True,
+                                timeout=5, check=True)
+        self.assertEqual(json.loads(result.stderr)["event"], "catalog_published")
+
     def selection(self, track, digest):
         def request(op, **fields):
             return message(op, protocol=1, **fields)
