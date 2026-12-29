@@ -1,5 +1,7 @@
 # Playback options
 
+[Diagnose a playback problem](diagnostics.md) in **Settings → Developer**. Recording starts off.
+
 To listen to files already on your device, start with the portable player.
 For an indexed collection, use the Mac app or connect to an existing private
 library. Check the [files included with your build](release.md#choose-a-download)

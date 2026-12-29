@@ -26,7 +26,7 @@ PUBLIC = {
          ".gitignore", ".gitattributes"),
     ".github": ("pull_request_template.md",),
     ".github/ISSUE_TEMPLATE": ("work-item.md",),
-    "docs": ("observability.md", "display.md", "track-options.svg", "icon.md", "listener.md", "guide.html", "updates.md", "project.md", "history.md", "scale.md", "media-controls.md", "listening-tools.md", "android.md", "release.md", "alpha.md", "recovery.md", "offline.md", "gapless.md", "continuity.md", "continuous.md", "device.md", "flux.md", "playback-validation.md", "gallery.md",
+    "docs": ("observability.md", "display.md", "track-options.svg", "version.svg", "chart.svg", "diagnostics.md", "icon.md", "listener.md", "guide.html", "updates.md", "project.md", "history.md", "scale.md", "media-controls.md", "listening-tools.md", "android.md", "release.md", "alpha.md", "recovery.md", "offline.md", "gapless.md", "continuity.md", "continuous.md", "device.md", "flux.md", "playback-validation.md", "gallery.md",
              "architecture.md", "organizing.md", "portable.md", "storage.md", "ci.md", "listening-research.md",
              "macos.md", "ownership.md", "transfer.md", "verification.md", "cluster.md", "container.md", "threat-model.md"),
     "docs/icon": ("colors.tokens.json", "wizard.txt", "six.png", "wizard-day.png", "wizard-night.png",
@@ -40,7 +40,7 @@ PUBLIC = {
     "src/runtime": ("listener.rs", "listener_tests.rs", "activity.rs", "metrics.rs", "bootstrap.rs", "linux.rs", "proxy.rs", "tests.rs"),
     "mpx": ("__init__.py", "__main__.py", "catalog.py", "probe.py",
             "service.py", "sleeves.py", "runtime.py"),
-    "tests": ("test_display.py", "test_icon.py", "test_updates.py", "insights.cjs", "history.cjs", "test_scale.py", "weight.cjs", "listening.cjs", "dsp.cjs", "profiles.cjs", "sound-check.cjs", "test_intake_transfer.py", "intake.cjs", "toolbar.cjs", "test_distribution.py", "test_android.py", "test_rehearse.py", "automatic.cjs", "normal-play.cjs", "blocks.cjs", "rolling.cjs", "queue-store.cjs", "copy-isolation.cjs", "queue-player.cjs",
+    "tests": ("diagnostics.cjs", "test_display.py", "test_icon.py", "test_updates.py", "insights.cjs", "history.cjs", "test_scale.py", "weight.cjs", "listening.cjs", "dsp.cjs", "profiles.cjs", "sound-check.cjs", "test_intake_transfer.py", "intake.cjs", "toolbar.cjs", "test_distribution.py", "test_android.py", "test_rehearse.py", "automatic.cjs", "normal-play.cjs", "blocks.cjs", "rolling.cjs", "queue-store.cjs", "copy-isolation.cjs", "queue-player.cjs",
               "test_check.py", "test_recovery.py", "gapless.cjs", "offline.cjs", "test_watch.py", "test_openmetrics.py", "stress.py", "join.py", "test_flux_plan.py",
              "__init__.py", "visual.cjs", "large.cjs", "organize.cjs", "test_folder.py", "test_local_library.py", "test_migration.py", "collection.cjs", "slow.cjs", "lyric-versions.cjs", "portable.cjs", "portable-resume.cjs", "test_portable.py", "player.cjs", "test_probe.py", "test_server.py",
               "test_transfer.py", "test_runtime.py", "test_reconcile.py", "test_image.py", "recovery.cjs"),
@@ -58,7 +58,7 @@ PUBLIC = {
     "deploy/mpx-storage/templates": ("_helpers.tpl", "claims.yaml"),
     "deploy/mpx": ("values.schema.json", "Chart.yaml", "values.yaml"),
     "deploy/mpx/templates": ("_helpers.tpl", "deployment.yaml", "networkpolicy.yaml"),
-    "web": ("favicon.svg", "wizard.png", "insights.css", "history.js", "insights.js", "sound.js", "guide.js", "icons.js", "sound.css", "dsp.js", "profiles.js", "intake.js", "intake.css", "gapless.js", "app.js", "visual.js", "organize.js", "organize.css", "lists.js", "lists.css", "explore.js", "explore.css", "sources.js", "portable.js", "index.html", "local.js", "style.css"),
+    "web": ("diagnostics.js", "favicon.svg", "wizard.png", "insights.css", "history.js", "insights.js", "sound.js", "guide.js", "icons.js", "sound.css", "dsp.js", "profiles.js", "intake.js", "intake.css", "gapless.js", "app.js", "visual.js", "organize.js", "organize.css", "lists.js", "lists.css", "explore.js", "explore.css", "sources.js", "portable.js", "index.html", "local.js", "style.css"),
 }
 
 
