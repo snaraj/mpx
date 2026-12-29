@@ -18,7 +18,9 @@ Music Library Management and Streaming
 
 </div>
 
-This guide covers the development tree. Private previews vary by build.
+This guide covers the development tree. [Historical downloads](https://github.com/snaraj/mpx/releases)
+belong to their tags. [New previews](docs/release.md#publish-and-verify)
+require an authorized private destination.
 
 | Where is your music? | Start here |
 | --- | --- |
@@ -30,8 +32,8 @@ Portable starts in **Session only**. Reloading clears the selection.
 On your own device, choose **Keep offline**, then **Save on this device**.
 Wait for **Saved in this browser**.
 
-For screenshots and a silent tour, find `MPX-<TAG>-guide.zip` in your
-[preview’s assets](https://github.com/snaraj/mpx/releases), unzip it and open
+For screenshots and a silent tour, find `MPX-<TAG>-guide.zip` among
+the assets for your exact build, unzip it and open
 `index.html`. Some builds omit the guide. Read the
 [playlist walkthrough](docs/project.md#make-a-playlist) here. Screenshots
 ship in the matching ZIP. [Guide source](docs/guide.html) ·
@@ -130,7 +132,7 @@ Keep the originals backed up.
 
 ## Project roadmap
 
-MPX is in private preview. You can [index albums and make playlists](docs/project.md)
+MPX is in alpha testing. You can [index albums and make playlists](docs/project.md)
 or [play local files](docs/portable.md). No complete playback path is fully
 supported yet. Recognizing a file, decoding it and measuring sound at a
 [physical output](docs/playback-validation.md#physical-device-checklist) are separate tests.
