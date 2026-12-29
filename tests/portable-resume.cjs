@@ -3,6 +3,8 @@
 // fulfilled play() are insufficient evidence that WebKit's clock advanced.
 const assert=require('node:assert/strict');
 const path=require('node:path');
+const fs=require('node:fs');
+const os=require('node:os');
 const {pathToFileURL}=require('node:url');
 const {childEnv}=require('../tools/client.cjs');
 const {chromium,webkit}=require('playwright');
@@ -191,6 +193,65 @@ async function interruptions(page){
   console.log('Gesture, stale promises, Stop, Pause, page departure, skip and unload passed');
 }
 
+// Real picker files in a fresh browser. Simulate a drive disappearing
+// during a replacement, then retry the same folder explicitly.
+async function folderPlayer(page){
+  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'MPX & 音-'));
+  const files=[silence(1,'First'),silence(2,'Second')];
+  try{
+    for(const {name,buffer} of files)fs.writeFileSync(path.join(tmp,name),buffer);
+    const ready=()=>page.waitForFunction(()=>!document.getElementById('openFolder').disabled);
+    const choose=async action=>{
+      const [picker]=await Promise.all([page.waitForEvent('filechooser'),action()]);
+      await picker.setFiles(tmp);
+      await ready();
+    };
+    await page.goto(html);
+    await ready();
+    assert.ok(await page.isVisible('#openFolder'));
+    await choose(()=>page.click('#openFolder'));
+    assert.equal(await page.textContent('#status'),'1 release · 2 tracks');
+    await page.click('#play');
+    await page.waitForFunction(()=>document.querySelector('audio').currentTime>.08);
+    for(let i=0;i<2;i++)await page.click('[aria-label="Queue Second"]');
+    await page.click('#next');
+    await page.waitForFunction(()=>document.querySelector('#song').textContent==='Second'&&
+      document.querySelector('audio').currentTime>.08);
+    await page.click('#toggle');
+    const src=await page.getAttribute('audio','src');
+    assert.ok(src);
+    for(const failure of ['missing','short']){
+      await page.evaluate(failure=>{
+        const read=Blob.prototype.arrayBuffer;
+        Blob.prototype.arrayBuffer=async function(){
+          Blob.prototype.arrayBuffer=read;
+          if(failure==='missing')throw new DOMException('Disconnected','NotReadableError');
+          return new ArrayBuffer(1);
+        };
+      },failure);
+      await choose(()=>page.click('#openFolder'));
+      assert.equal(await page.textContent('#count'),'1','Interrupted selection replaced the queue');
+      assert.equal(await page.getAttribute('audio','src'),src);
+      assert.match(await page.textContent('#notice'),/Reconnect/);
+    }
+    await choose(()=>page.click('#openFolder'));
+    assert.equal(await page.textContent('#count'),'');
+    assert.equal(await page.textContent('#song'),'First');
+    assert.equal(await page.getAttribute('audio','src'),null);
+    await page.reload();
+    await ready();
+    assert.ok(await page.isVisible('#welcome'));
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'openFolder');
+    await choose(()=>page.keyboard.press('Enter'));
+    assert.equal(await page.textContent('#status'),'1 release · 2 tracks');
+    for(const {name,buffer} of files)assert.deepEqual(fs.readFileSync(path.join(tmp,name)),buffer);
+    console.log('Offline folder, skip, repeats, interrupted reads, retry and session reopen passed');
+  }finally{
+    await page.close();
+    fs.rmSync(tmp,{recursive:true,force:true});
+  }
+}
+
 async function check(browserType){
   console.log(browserType.name());
   const browser=await browserType.launch({headless:true,env:childEnv(),...(browserType===chromium?{
@@ -207,6 +268,13 @@ async function check(browserType){
       errors.push('External request');
       return r.abort();
     });
+    const preview=await browser.newPage({javaScriptEnabled:false,offline:true,serviceWorkers:'block'});
+    await preview.route('**/*',r=>r.request().url()===html?r.continue():r.abort());
+    await preview.goto(html);
+    assert.ok(await preview.isVisible('#startup'));
+    for(const selector of ['#settings','#pickers','.dropHint'])assert.ok(await preview.isHidden(selector));
+    await preview.close();
+    await folderPlayer(await ctx.newPage());
     const page=await ctx.newPage();
     await open(page);
     await clock(page);

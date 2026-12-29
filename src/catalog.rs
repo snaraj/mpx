@@ -1302,6 +1302,27 @@ fn small(f: &mut File, maximum: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 impl Scanner<'_> {
+    // A remount can repeat a coarse stamp. Recheck both indexed and
+    // previously prepared digests before reusing this recording.
+    fn check_retained(&self, row: &Prior, path: &Path) -> Result<()> {
+        let saved = frame_at(&self.old.as_ref().ok_or(IO)?.0, row.offset)?;
+        let entry = parse(&saved.bytes)?;
+        let data = entry.get("data").ok_or(IO)?;
+        let expected = if row.hashed {
+            string(data, "sha256")?.to_owned()
+        } else if let Some(hash) = cached(self.dir, string(data, "version")?)? {
+            hash
+        } else {
+            return Ok(());
+        };
+        self.media.snapshot(path, &row.sig, |f| {
+            if digest(f).map_err(|_| IO)? != expected {
+                return Err(CHANGED);
+            }
+            Ok(())
+        })
+    }
+
     // The source signature is unchanged, but the folder image or digest
     // policy changed. Preserve tags, edition and cursor. If a probe is still
     // necessary, carry the previously verified file hash into that path.
@@ -1431,10 +1452,19 @@ impl Scanner<'_> {
             #[cfg(windows)]
             let sig = file_stamp(&handle)?;
             let rel = path.to_str().ok_or(BAD)?;
+            #[cfg(unix)]
+            let weak = coarse(&m);
+            #[cfg(windows)]
+            let weak = false;
+            if weak {
+                if let Some(row) = self.paths.get(rel).filter(|r| r.sig.as_ref() == sig) {
+                    self.check_retained(row, &path)?;
+                }
+            }
             let reusable = self.paths.get(rel).is_some_and(|row| {
                 row.sig.as_ref() == sig
                     && row.folder.as_ref() == folder
-                    && (self.defer || row.hashed)
+                    && ((self.defer && !weak) || row.hashed)
             });
             let Some(out) = writer.as_deref_mut() else {
                 if !reusable {
@@ -1476,7 +1506,10 @@ impl Scanner<'_> {
                     sig: row.sig.to_string(),
                     hash: String::new(),
                 };
-                if key.sig == sig && self.refresh(out, row, &folder, side.as_deref(), &mut key)? {
+                if (!weak || row.hashed)
+                    && key.sig == sig
+                    && self.refresh(out, row, &folder, side.as_deref(), &mut key)?
+                {
                     self.reused += 1;
                     self.count += 1;
                     continue;
@@ -1499,7 +1532,7 @@ impl Scanner<'_> {
             }
             let info = self.media.snapshot(&path, &sig, |f| {
                 let meta = probe::probe(f, &format!(".{ext}"))?;
-                if !self.defer && key.hash.is_empty() {
+                if (!self.defer || weak) && key.hash.is_empty() {
                     f.rewind().map_err(|_| IO)?;
                     key.hash = digest(f).map_err(|_| IO)?;
                 }
@@ -1860,7 +1893,94 @@ pub(crate) enum ReadStep {
     Unavailable,
 }
 
+// Keep the last recording's block checksums, never a source handle or audio.
+// An equal path, size and timestamp cannot authorize bytes after a remount.
+#[cfg(unix)]
+struct Checked {
+    hash: String,
+    size: u64,
+    blocks: Vec<String>,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+pub(crate) struct RangeChecks(Mutex<Option<Arc<Checked>>>);
+
+#[cfg(unix)]
+impl RangeChecks {
+    // Preparation (an empty range) always rechecks the entire recording.
+    // A warm read still verifies every overlapping block from this descriptor.
+    pub(crate) fn read(
+        &self,
+        file: &File,
+        hash: &str,
+        size: u64,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>> {
+        const BLOCK: u64 = 128 * 1024;
+        if range.start > range.end
+            || range.end > size
+            || range.end - range.start > crate::transport::MAX_BLOCK as u64
+        {
+            return Err(BAD);
+        }
+        let cached = self
+            .0
+            .lock()
+            .map_err(|_| IO)?
+            .clone()
+            .filter(|c| !range.is_empty() && c.hash == hash && c.size == size);
+        let mut whole = crate::codec::Sha256::new();
+        let mut blocks = Vec::new();
+        let mut result = Vec::with_capacity((range.end - range.start) as usize);
+        let mut block = vec![0; BLOCK as usize];
+        let mut start = if cached.is_some() {
+            range.start / BLOCK * BLOCK
+        } else {
+            0
+        };
+        let end = if cached.is_some() { range.end } else { size };
+        while start < end {
+            let next = start.saturating_add(BLOCK).min(size);
+            let bytes = &mut block[..(next - start) as usize];
+            file.read_exact_at(bytes, start).map_err(|_| IO)?;
+            if let Some(c) = &cached {
+                if c.blocks.get((start / BLOCK) as usize) != Some(&sha256(bytes)) {
+                    return Err(CHANGED);
+                }
+            } else {
+                whole.update(bytes);
+                // Above 2 GiB stream the check without retaining a table.
+                if size <= 2 << 30 {
+                    blocks.push(sha256(bytes));
+                }
+            }
+            let lo = range.start.max(start);
+            let hi = range.end.min(next);
+            if lo < hi {
+                result.extend_from_slice(&bytes[(lo - start) as usize..(hi - start) as usize]);
+            }
+            start = next;
+        }
+        if cached.is_none() {
+            if whole.finish() != hash {
+                return Err(CHANGED);
+            }
+            if !blocks.is_empty() {
+                *self.0.lock().map_err(|_| IO)? = Some(Arc::new(Checked {
+                    hash: hash.into(),
+                    size,
+                    blocks,
+                }));
+            }
+        }
+        Ok(result)
+    }
+}
+
 pub struct Engine {
+    #[cfg(unix)]
+    checks: RangeChecks,
     dir: PathBuf,
     current: Arc<Mutex<Arc<Index>>>,
     loading: Mutex<()>,
@@ -2012,6 +2132,8 @@ impl Engine {
         let index = Index::read(dir, expected)?;
         Ok(Self {
             dir: dir.into(),
+            #[cfg(unix)]
+            checks: RangeChecks::default(),
             current: Arc::new(Mutex::new(Arc::new(index))),
             loading: Mutex::new(()),
             #[cfg(unix)]
@@ -2124,8 +2246,16 @@ impl Engine {
         // and first-time hashing already check it around their own I/O.
         let known = |hash: String| {
             if prepare {
-                idx.media()?
-                    .snapshot(row.rel.as_ref(), &row.sig, |_| Ok(()))?;
+                idx.media()?.snapshot(row.rel.as_ref(), &row.sig, |_file| {
+                    #[cfg(unix)]
+                    {
+                        let m = _file.metadata().map_err(|_| IO)?;
+                        if coarse(&m) {
+                            self.checks.read(_file, &hash, m.len(), 0..0)?;
+                        }
+                    }
+                    Ok(())
+                })?;
             }
             Ok(hash)
         };
@@ -2145,9 +2275,15 @@ impl Engine {
         if !prepare {
             return Ok(String::new());
         }
-        let h = idx
-            .media()?
-            .snapshot(row.rel.as_ref(), &row.sig, |f| digest(f).map_err(|_| IO))?;
+        let h = idx.media()?.snapshot(row.rel.as_ref(), &row.sig, |f| {
+            // Older deferred catalogs have no anchor for an ambiguous stamp.
+            // Require an explicit scan of the selected source first.
+            #[cfg(unix)]
+            if coarse(&f.metadata().map_err(|_| IO)?) {
+                return Err(CHANGED);
+            }
+            digest(f).map_err(|_| IO)
+        })?;
         store(&path, h.as_bytes())?;
         Ok(h)
     }
@@ -2245,7 +2381,18 @@ impl Engine {
         observe(ReadStep::Reading);
         let bytes = index.media().and_then(|media| {
             media.snapshot(r.rel.as_ref(), &r.sig, |f| {
-                let mut buf = vec![0; count.min(size - offset) as usize];
+                let length = count.min(size - offset);
+                #[cfg(unix)]
+                {
+                    let m = f.metadata().map_err(|_| IO)?;
+                    if m.len() != size {
+                        return Err(CHANGED);
+                    }
+                    if coarse(&m) {
+                        return self.checks.read(f, &hash, size, offset..offset + length);
+                    }
+                }
+                let mut buf = vec![0; length as usize];
                 f.read_exact_at(&mut buf, offset).map_err(|_| IO)?;
                 Ok(buf)
             })

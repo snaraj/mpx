@@ -35,7 +35,8 @@ WELCOME = """
     <div class="kicker">Portable player</div>
     <h1>Open your<br>collection</h1>
     <p>Choose a music folder or tracks.<span class="dropHint"> You can also drop them here.</span> Your files stay on this device and are opened read-only.</p>
-    <div id="pickers">
+    <p id="startup">If the controls stay unavailable, open a verified copy in Safari on Mac or Microsoft Edge on Windows. The player needs local JavaScript.</p>
+    <div id="pickers" hidden>
       <button id="openFolder"><svg viewBox="0 0 24 24"><path d="M2 6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2zM2 10h20"/></svg>Open folder</button>
       <button id="openFiles">Choose files</button>
     </div>
@@ -52,6 +53,7 @@ WELCOME = """
 # These additions only style file selection, the opening sleeve and local queue.
 EXTRA = """
 body:has(#welcome:not([hidden])) main{padding-bottom:40px}
+body:has(#startup:not([hidden])) :is(#settings,.intro small,.intro p:not(#startup)){display:none}
 #welcome{display:grid;grid-template-columns:49% 51%;align-items:center;min-height:calc(100svh - 142px);padding:48px 0}
 #welcome .sleeve{width:72%;max-width:460px}
 .print{position:absolute;inset:0;background:#eadfc3;overflow:hidden;isolation:isolate;border-radius:3px;box-shadow:3px 8px 8px #34261024,6px 20px 38px #41290730;container-type:inline-size}
@@ -211,6 +213,7 @@ def render():
              module("guide.js", "{explain,settingsHelp,sectionsHelp,tuningHelp,bandHelp,iconHelp}") +
              ";\nconst {icons,picture,choose,available}=" +
              module("icons.js", "{icons,picture,choose,available}") +
+             ";\nconst diagnostics=" + module("diagnostics.js", "diagnostics") +
              ";\nreturn " + module("sound.js", "listening") + ";\n})();\n")
     player = sound + (UI / "portable.js").read_text(encoding="utf-8")
     js = ("(() => {\n'use strict';\nconst continuous=(() => {\n" + engine +

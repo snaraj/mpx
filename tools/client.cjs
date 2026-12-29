@@ -8,7 +8,7 @@ const origin = 'https://mpx.invalid';
 const folderOrigin = 'https://folder.mpx.invalid';
 const files = {
   '/history.js':'history.js','/insights.js':'insights.js','/insights.css':'insights.css',
-  '/guide.js':'guide.js','/icons.js':'icons.js','/sound.js':'sound.js','/sound.css':'sound.css','/dsp.js':'dsp.js','/profiles.js':'profiles.js',
+  '/diagnostics.js':'diagnostics.js','/guide.js':'guide.js','/icons.js':'icons.js','/sound.js':'sound.js','/sound.css':'sound.css','/dsp.js':'dsp.js','/profiles.js':'profiles.js',
   '/gapless.js':'gapless.js','/visual.js':'visual.js','/organize.js':'organize.js','/organize.css':'organize.css',
   '/explore.js':'explore.js','/lists.js':'lists.js','/explore.css':'explore.css',
   '/lists.css':'lists.css','/sources.js':'sources.js','/intake.js':'intake.js','/intake.css':'intake.css','/':'index.html','/style.css':'style.css','/app.js':'app.js','/local.js':'local.js',
@@ -227,5 +227,5 @@ if(require.main===module) {
     ctx.on('close',()=>bridge.close());
     const page=ctx.pages()[0] || await ctx.newPage();
     await page.goto(origin);
-  })().catch(()=>{console.error('Player could not start. Check the local Playwright installation and close any existing MPX window.');process.exitCode=1;});
+  })().catch(()=>{console.error('Player could not start. Check the local Playwright installation and close any existing MPX window. For a separate session, open the MPX Portable HTML file in a browser.');process.exitCode=1;});
 }

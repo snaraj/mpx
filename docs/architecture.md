@@ -16,11 +16,26 @@ Full tags, artwork and bytes are fetched on demand. The resident search index sh
 
 A full scan computes hashes before publication. With `--defer-hash`, preparation verifies the selected version before ranges are served. Cached checksums are bound to the copy ID and file signature. The scanner checks these signatures on reads and uses the same file descriptor during verification. This assumes trusted storage. Signature checks cannot detect a malicious device that lies about file identity.
 
+On macOS and Linux, a remounted image can repeat directory and file IDs.
+When a file's change and modification times both land on whole seconds,
+MPX hashes it at scan time even with `--defer-hash`. Reusing an unchanged
+file stamp requires a matching digest. If an older deferred entry has no
+digest, reconnect the original source and scan it again before playing.
+
+For these recordings, preparation or a first uncached read verifies the
+entire file. One running server keeps the last verified recording's
+128 KiB block checksums for files up to 2 GiB. Each range reads and
+checks the overlapping blocks before returning bytes. Larger recordings
+require another full pass per request. No open handle holds the mount
+between requests. [Check readability separately from browsing](ci.md#can-the-selected-recording-still-be-read).
+
 The old SQLite databases remain a separate compatibility format. A one-time private export maps stable identities and playback state. The Rust runtime checks the manifest and startup transaction before it publishes a migrated catalog. Keep the old databases and local browser profiles for rollback.
 
 ## Transport and playback
 
-For this prototype the process boundary supplies access control. Any client with pipe access can read the collection and control its transport. The backend accepts operations for catalog search, detail, artist credits, lyrics, artwork, bounded original-byte reads, state and commands. There are no remote shell, media write, delete or arbitrary file-path operations. The native macOS app uses a constrained WebKit scheme with fixed operations. A separate local Chromium test harness intercepts requests on a reserved synthetic origin. It maps fixed routes to the local interface and the private pipe. No website is deployed. Browser automation is a temporary adapter for testing the client contract across platforms.
+For this prototype the process boundary supplies access control. Any client with pipe access can read the collection and control its transport. The backend accepts operations for catalog search, detail, artist credits, lyrics, artwork, bounded original-byte reads, state and commands. There are no remote shell, media write, delete or arbitrary file-path operations. The native macOS app uses a constrained WebKit scheme with fixed operations. A separate local Chromium test harness intercepts requests on a reserved synthetic origin. It maps fixed routes to the local interface and the private pipe. No website is deployed. The [legacy desktop launcher](portable.md#legacy-desktop-compatibility-launcher) also needs this browser automation at runtime.
+
+The [standalone HTML player](portable.md#open-a-folder-on-mac-or-windows) instead uses the browser’s file picker, local blobs and audio decoder. Its collection and queue live in that page, with an optional copy in browser storage. It opens no pipe, server or external helper. Automation drives its development tests only.
 
 Commands carry a revision. A stale command fails rather than overwriting a newer selection. A queue may contain repeated copies. Opening a second controller leaves ownership unchanged. Selecting a new recording can claim the output. A disconnected controller recovers a snapshot on reconnect. The transport describes requested state. The active player refreshes a 15-second lease. If it disappears, the next state check releases its output and pauses playback while retaining the queue. [Position checkpoints and explicit takeover](continuity.md) follow the active media clock. The server cannot confirm audible output.
 

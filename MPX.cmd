@@ -14,6 +14,6 @@ if not errorlevel 1 exit /b 0
 pause
 exit /b 1
 :missing
-echo MPX requires a local Python 3.12+ runtime.
+echo The legacy player needs Python 3.12+. For a separate session, open the MPX Portable HTML file in Microsoft Edge.
 pause
 exit /b 1

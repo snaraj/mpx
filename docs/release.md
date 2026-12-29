@@ -2,6 +2,15 @@
 
 The preview is a testable subset of MPX. Attaching files to a release, verifying the player, and proving a live deployment are separate steps. Never include the operator's installed app, development ZIP, catalog, staging directory, source tar, private settings, diagnostic logs or personal media in the release.
 
+Public downloads document earlier builds. Use the guide and verifier from
+the matching revision. An old tag, an asset listing or a prerelease badge
+does not authorize a new upload.
+
+A **local candidate** stays in the private build directory. Retain the
+checksum receipt and test results separately from its files. If there is no
+authorized private destination, finish local verification and stop.
+Record the result as local qualification only.
+
 ## Build on a trusted Mac
 
 For each approved release merge, include a fresh **Apple Silicon Mac ZIP** built from the exact signed source. Keep the configured app installed separately. Use a clean Apple Silicon checkout and the prerequisites in [CI](ci.md). Configure the private delivery environment there. Set `MPX_HEAD` to the full signed source revision, `MPX_BASE` to its reviewed base and `ALPHA_NUMBER` to the next unused number for this version. Run the following in the repository root.
@@ -82,13 +91,30 @@ python3 -IB tools/distribute.py "$MPX_HEAD" --number "$ALPHA_NUMBER" \
   --verify "$CANDIDATE" --expected "$EXPECTED" --notes "$NOTES" --merge "$MERGE_SHA"
 ```
 
-This repeats verification and requires a two-parent merge with the signed source as its second parent and the exact same tree. It creates the notes exclusively. The first heading supplies the title. Operators can prepend a reviewed summary in a separate publication draft. Preserve the generated download table, checksum and commit IDs. Keep the notes outside the candidate. These local commands do not create tags, publish, install the app or tell you which version is running.
+This repeats verification and requires a two-parent merge with the signed source as its second parent and the exact same tree. It creates the notes exclusively. The first heading supplies the title. Keep any additional summary separate. The private publisher compares the draft against the generated notes, including the download table, checksum and commit IDs. Keep the notes outside the candidate. These local commands do not create tags, publish, install the app or tell you which version is running.
 
 For local nightly candidates use `python3 -IB tools/distribute.py "$MPX_HEAD" --channel nightly --number "$N"` and include the same channel on verification. The tag is `v<VERSION>-nightly.<N>`. Alpha remains the default. The neutral app has a separate build sequence per application version. Its first build component spans 100–199 for nightly and 200–299 for alpha. The remaining components encode the last four digits of the number in pairs. For example, alpha.5 uses `200.0.5`. Only the disposable archive copy of the plist changes. Verify older candidates with the verifier at their original source revision.
 
 ## Publish and verify
 
-Use only the private repository and an owner-authorized prerelease. Check there is no previous tag with this name. Target the approved merge whose Git tree matches the signed head. Record the exact source revision, merge commit, checks and platform limitations. Include exactly the six or eight verified files. Download the attached files again into a fresh private directory and repeat verification. Do not reuse a published tag or overwrite assets.
+Before pushing a tag or creating a draft, confirm owner authorization and
+check the exact push destination. Require both `private: true` and
+`visibility: private` in the repository metadata. **Stop** on a public,
+unknown or inconsistent result. Keep the package offline. Never change
+visibility, reuse a published tag or replace old files to proceed.
+
+The six-file package qualifies locally. The [private alpha publisher](updates.md#publish-a-verified-private-alpha)
+requires all eight files, including the verified image and guide. The
+image source must be the sole parent of the signed revision that changes
+only the deployment pin. Check the archive digest and chart render
+against that pin. Use a fresh versioned tag signed over the reviewed
+merge, source revision, PR number and independent checksum digest.
+
+Record publication only after the publisher has compared the notes and
+all eight downloaded files against the verified snapshot in both the
+draft and the published prerelease. Keep the source, merge, checks and
+platform limitations with the receipt. For deployment evidence, separately
+[verify the running image and playback](updates.md#follow-a-local-release-channel).
 
 Keep optional [Android](android.md) builds separate until built, signed and tested on a device. The [ARM64 service](container.md) is a separate download only in the eight-file release. A chart does not include a container image or generate storage credentials.
 

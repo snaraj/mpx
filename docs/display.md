@@ -38,6 +38,56 @@ enrollment, signing authority, operator access or device UI is included.
    preview store. Publish trusted descriptors together with the exact authorized
    device, library, visit, publication digest, track ID and recording version.
 
+## Prepare a page in memory
+
+The optional [publisher store](../src/catalog/display/store.rs) reads only
+the pinned catalog and its private, digest-named art files. Use it on a
+trusted offline host. It never starts automatically. Prepare one page at a
+time, off the playback worker.
+
+1. Independently authorize offline preparation. Pass the publication digest
+   and 1–32 distinct `store::Witness` values to `Publication::prepare_page`.
+   Each contains a track ID, a recording version and optionally the approved
+   origin and encoded image digest. Omit the cover witness for text only.
+   Supply a `current` callback that checks preparation authority and any
+   expiry. Interrupt outstanding work on withdrawal.
+2. Supply a trusted bounded decoder. On macOS build the ImageIO adapter
+   above. Authenticate the installed helper once, protect its directory
+   and executable against replacement, and give its absolute path to
+   [`raster::Decoder::new`](../src/catalog/display/raster.rs). Never use
+   a path from a catalog, client or environment variable. The helper
+   must be the single-process adapter with no descendants. Use
+   `|encoded| decoder.decode(encoded, current)` with the same fast,
+   shared withdrawal check used during preparation. Keep withdrawal
+   permanent. The adapter polls during the decode. It clears
+   the child environment, caps the input and frame, checks EOF, and
+   stops and reaps a stalled helper after a ten-second budget per image.
+   The decoder sees only encoded cover bytes. Other hosts must supply a
+   separately validated adapter or keep covers unavailable.
+3. The store checks source and origin per row before reuse. A decoder
+   failure, missing artwork, invalid witness association or overlarge
+   file leaves that row without artwork. A changed catalog, stale recording
+   version, duplicate recording or withdrawal aborts the page. Decode
+   each distinct source at most once per preparation. Up to 32 unique
+   RGB rasters occupy at most 1,572,864 bytes, excluding descriptors,
+   reader and decoder memory. The store retains no encoded images.
+4. Use `descriptors` only on the trusted publisher. Separately approve
+   the current peer, visit and exact rows as described below. Supply
+   that authorization to `Store::approve`. Never copy the descriptor
+   list into an approval without that independent decision. A subset
+   can omit artwork. Adding or substituting a picture fails. Read
+   `StoredPage::metadata` and `StoredPage::preview` by approved slot.
+   On the first preview for each approved slot, check dimensions, length
+   and digest, then recheck authority before committing. The page borrows
+   these immutable pixels for later reads of the same slot. Every read
+   checks the visit, deadline, withdrawal and current catalog. Changing
+   pages discards all 32 possible references. No recording or encoded
+   image is reopened. The general `Page::preview` callback still validates
+   every response from its external reader.
+5. Withdraw and drop the page and discard the store on loss of eligibility.
+   Retire visible client content independently. The store provides no
+   route, peer authentication or additional listening permission.
+
 ## Serve an approved page
 
 The host must authenticate the peer, check current display authority, enforce

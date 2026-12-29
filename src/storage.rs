@@ -57,6 +57,11 @@ pub(crate) fn catalog_stamp(dir: &Path) -> Result<String> {
 pub fn identity(m: &Metadata) -> String {
     format!("{}/{}", m.dev(), m.ino())
 }
+// Some mounted images give every entry only whole-second timestamps.
+// After a remount, device and inode numbers can recur too.
+pub(crate) fn coarse(m: &Metadata) -> bool {
+    m.mtime_nsec() == 0 && m.ctime_nsec() == 0
+}
 pub fn signature(m: &Metadata) -> String {
     format!(
         "{}/{}/{}/{}",

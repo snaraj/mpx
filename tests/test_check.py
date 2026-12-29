@@ -196,6 +196,8 @@ class NativeBuilds(unittest.TestCase):
                 ("native-import-tests", ["--edition=2021", "-Dwarnings", "--test"])])
             self.assertEqual(self.executed, [
                 ["--quiet"], ["--ignored", "--exact", "mac::assets::tests::embedded_player_javascript_parses"],
+                ["--ignored", "--exact", "catalog::display::raster::tests::pipe_lifecycle"],
+                ["--ignored", "--exact", "catalog_tests::display_tests::mac_store_end_to_end"],
                 ["--ignored", "--nocapture", "synthetic_100k"],
                 ["--ignored", "--nocapture", "full_catalog_100k"]])
             self.compiles.clear()
@@ -251,12 +253,14 @@ class NativeBuilds(unittest.TestCase):
         self.assertEqual(calls, [
             (".", None), ("--quiet", None),
             ("mac::assets::tests::embedded_player_javascript_parses", None),
+            ("catalog::display::raster::tests::pipe_lifecycle", 120),
+            ("catalog_tests::display_tests::mac_store_end_to_end", 120),
             ("mac::intake::tests::reviewed_copy_round_trip", None),
             ("audio_tests::verify_audio", 120), ("synthetic_100k", None),
             ("full_catalog_100k", None),
             ("mac::intake::tests::hosted_copy_through_fixture_launcher", 30),
             ("packaging/smoke.sh", None), ("tests.test_one", None)])
-        self.assertEqual(verified, [name for name, _ in calls[2:5]])
+        self.assertEqual(verified, [name for name, _ in calls[2:7]])
 
     def test_lookup_timeout_and_invalid_outputs_stop_before_testing(self):
         self.lookup.side_effect = subprocess.TimeoutExpired("rustc", 30)

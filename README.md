@@ -5,9 +5,12 @@
   <img src="docs/icon/wizard-day.gif" width="96" height="96" alt="The MPX wizard with musical notes drifting from his pipe.">
 </picture>
 
-# MPX 0.4.0
+# MPX 0.5.0
 
 Music Library Management and Streaming
+
+[![Source version 0.5.0](docs/version.svg)](src/version.rs)
+[![Helm chart 0.6.0](docs/chart.svg)](deploy/mpx/Chart.yaml)
 
 **[Portable](docs/portable.md)** · [Mac](docs/macos.md) · [Android](docs/android.md) · [Add an album](docs/project.md#add-an-album) · [Playlists](docs/project.md#make-a-playlist) · [Roadmap](#project-roadmap) · [Builds](docs/release.md#choose-a-download)
 
@@ -15,20 +18,23 @@ Music Library Management and Streaming
 
 </div>
 
-This guide covers the development tree. Private previews vary by build.
+This guide covers the development tree. [Historical downloads](https://github.com/snaraj/mpx/releases)
+belong to their tags. [New previews](docs/release.md#publish-and-verify)
+require an authorized private destination.
 
 | Where is your music? | Start here |
 | --- | --- |
-| Files on this device | Open [MPX Portable](docs/portable.md) in a browser. Drop tracks or a folder onto the opening screen, or use **Choose files**. Tap a track to play it. |
-| A folder on a Mac | Open the [standalone app](docs/macos.md#start-without-private-configuration) and select the folder. A configured app opens its existing library. |
+| A folder on Mac or Windows, without an install | Open the [Portable HTML file](docs/portable.md#open-a-folder-on-mac-or-windows) in Safari on Mac or Microsoft Edge on Windows. Choose **Open folder**, select a music folder and press **Play**. |
+| Tracks on this device | Open [MPX Portable](docs/portable.md) in a browser. Drop tracks onto the opening screen or use **Choose files**. Tap a track to play it. |
+| An indexed folder on a Mac | Open the [standalone app](docs/macos.md#start-without-private-configuration) and select the folder. A configured app opens its existing library. |
 | An indexed collection | [Build an index](#start-with-a-music-folder) or use an existing [private library](docs/project.md). |
 
 Portable starts in **Session only**. Reloading clears the selection.
 On your own device, choose **Keep offline**, then **Save on this device**.
 Wait for **Saved in this browser**.
 
-For screenshots and a silent tour, find `MPX-<TAG>-guide.zip` in your
-[preview’s assets](https://github.com/snaraj/mpx/releases), unzip it and open
+For screenshots and a silent tour, find `MPX-<TAG>-guide.zip` among
+the assets for your exact build, unzip it and open
 `index.html`. Some builds omit the guide. Read the
 [playlist walkthrough](docs/project.md#make-a-playlist) here. Screenshots
 ship in the matching ZIP. [Guide source](docs/guide.html) ·
@@ -57,7 +63,9 @@ printf '%s\n' '{"op":"search","limit":1}' | .local/mpx-native serve "$PWD/.local
 `serve` reads and writes JSON lines over standard input and output.
 Keep responses private. [Rescan after adding files](docs/project.md#add-an-album).
 On slow storage, add `--defer-hash` to the end of the `index` command to
-delay full verification until first use.
+delay full verification until first use. If file timestamps have only
+whole seconds, MPX checks those recordings [during the scan](docs/architecture.md#storage-and-search)
+even with this option.
 
 ### Windows folder host
 
@@ -127,7 +135,7 @@ Keep the originals backed up.
 
 ## Project roadmap
 
-MPX is in private preview. You can [index albums and make playlists](docs/project.md)
+MPX is in alpha testing. You can [index albums and make playlists](docs/project.md)
 or [play local files](docs/portable.md). No complete playback path is fully
 supported yet. Recognizing a file, decoding it and measuring sound at a
 [physical output](docs/playback-validation.md#physical-device-checklist) are separate tests.
@@ -142,6 +150,19 @@ supported yet. Recognizing a file, decoding it and measuring sound at a
 | Unsupported | Public sharing links. Hosted libraries require authorized access. |
 
 See the [live roadmap](https://github.com/snaraj/mpx/issues/61) for changes since this revision.
+
+## When Play is silent
+
+Open **Settings → Developer → Enable diagnostics** and try the same action
+again. Use [Preview report](docs/diagnostics.md) to share just that attempt
+with a person or tool you choose. Recording starts off. Nothing uploads.
+
+## Run your own library
+
+Start with [one library](docs/cluster.md). For declarative updates, follow
+[the Flux guide](docs/flux.md). For optional server summaries and dashboard
+examples, see [operator observability](docs/observability.md). Each works
+independently. Listening requires no monitoring account or collector.
 
 ## Release versions
 

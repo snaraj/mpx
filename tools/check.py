@@ -26,7 +26,7 @@ PUBLIC = {
          ".gitignore", ".gitattributes"),
     ".github": ("pull_request_template.md",),
     ".github/ISSUE_TEMPLATE": ("work-item.md",),
-    "docs": ("observability.md", "display.md", "track-options.svg", "icon.md", "listener.md", "guide.html", "updates.md", "project.md", "history.md", "scale.md", "media-controls.md", "listening-tools.md", "android.md", "release.md", "alpha.md", "recovery.md", "offline.md", "gapless.md", "continuity.md", "continuous.md", "device.md", "flux.md", "playback-validation.md", "gallery.md",
+    "docs": ("observability.md", "display.md", "track-options.svg", "version.svg", "chart.svg", "diagnostics.md", "icon.md", "listener.md", "guide.html", "updates.md", "project.md", "history.md", "scale.md", "media-controls.md", "listening-tools.md", "android.md", "release.md", "alpha.md", "recovery.md", "offline.md", "gapless.md", "continuity.md", "continuous.md", "device.md", "flux.md", "playback-validation.md", "gallery.md",
              "architecture.md", "organizing.md", "portable.md", "storage.md", "ci.md", "listening-research.md",
              "macos.md", "ownership.md", "transfer.md", "verification.md", "cluster.md", "container.md", "threat-model.md"),
     "docs/icon": ("colors.tokens.json", "wizard.txt", "six.png", "wizard-day.png", "wizard-night.png",
@@ -34,13 +34,14 @@ PUBLIC = {
     "src": ("windows.rs", "windows_acl.rs", "session_cli.rs", "version.rs", "wizard.rs", "continuous.rs", "output.rs", "transport.rs", "intake_transfer.rs",
              "audio_tests.rs", "catalog.rs", "catalog_tests.rs", "codec.rs", "desktop.rs", "display_tests.rs", "extra.rs", "flac.rs", "json.rs", "mac.rs", "main.rs", "organize.rs", "playlists.rs", "probe.rs", "room.rs", "runtime.rs", "scale_tests.rs", "storage.rs"),
     "src/catalog": ("display.rs",),
+    "src/catalog/display": ("raster.rs", "store.rs"),
     "src/mac": ("intake.rs", "tags.rs", "publish.rs", "choose.rs", "assets.rs", "bridge.rs", "native.rs", "objc.rs", "tasks.rs"),
     "src/probe": ("aac.rs", "aiff.rs", "ape.rs", "asf.rs", "flac.rs", "mp3.rs", "mp4.rs", "ogg.rs", "tests.rs", "wave.rs"),
     "src/runtime/listener": ("selection.rs",),
     "src/runtime": ("listener.rs", "listener_tests.rs", "activity.rs", "metrics.rs", "bootstrap.rs", "linux.rs", "proxy.rs", "tests.rs"),
     "mpx": ("__init__.py", "__main__.py", "catalog.py", "probe.py",
             "service.py", "sleeves.py", "runtime.py"),
-    "tests": ("test_display.py", "test_icon.py", "test_updates.py", "insights.cjs", "history.cjs", "test_scale.py", "weight.cjs", "listening.cjs", "dsp.cjs", "profiles.cjs", "sound-check.cjs", "test_intake_transfer.py", "intake.cjs", "toolbar.cjs", "test_distribution.py", "test_android.py", "test_rehearse.py", "automatic.cjs", "normal-play.cjs", "blocks.cjs", "rolling.cjs", "queue-store.cjs", "copy-isolation.cjs", "queue-player.cjs",
+    "tests": ("diagnostics.cjs", "test_display.py", "test_icon.py", "test_updates.py", "insights.cjs", "history.cjs", "test_scale.py", "weight.cjs", "listening.cjs", "dsp.cjs", "profiles.cjs", "sound-check.cjs", "test_intake_transfer.py", "intake.cjs", "toolbar.cjs", "test_distribution.py", "test_android.py", "test_rehearse.py", "automatic.cjs", "normal-play.cjs", "blocks.cjs", "rolling.cjs", "queue-store.cjs", "copy-isolation.cjs", "queue-player.cjs",
               "test_check.py", "test_recovery.py", "gapless.cjs", "offline.cjs", "test_watch.py", "test_openmetrics.py", "stress.py", "join.py", "test_flux_plan.py",
              "__init__.py", "visual.cjs", "large.cjs", "organize.cjs", "test_folder.py", "test_local_library.py", "test_migration.py", "collection.cjs", "slow.cjs", "lyric-versions.cjs", "portable.cjs", "portable-resume.cjs", "test_portable.py", "player.cjs", "test_probe.py", "test_server.py",
               "test_transfer.py", "test_runtime.py", "test_reconcile.py", "test_image.py", "recovery.cjs"),
@@ -58,7 +59,7 @@ PUBLIC = {
     "deploy/mpx-storage/templates": ("_helpers.tpl", "claims.yaml"),
     "deploy/mpx": ("values.schema.json", "Chart.yaml", "values.yaml"),
     "deploy/mpx/templates": ("_helpers.tpl", "deployment.yaml", "networkpolicy.yaml"),
-    "web": ("favicon.svg", "wizard.png", "insights.css", "history.js", "insights.js", "sound.js", "guide.js", "icons.js", "sound.css", "dsp.js", "profiles.js", "intake.js", "intake.css", "gapless.js", "app.js", "visual.js", "organize.js", "organize.css", "lists.js", "lists.css", "explore.js", "explore.css", "sources.js", "portable.js", "index.html", "local.js", "style.css"),
+    "web": ("diagnostics.js", "favicon.svg", "wizard.png", "insights.css", "history.js", "insights.js", "sound.js", "guide.js", "icons.js", "sound.css", "dsp.js", "profiles.js", "intake.js", "intake.css", "gapless.js", "app.js", "visual.js", "organize.js", "organize.css", "lists.js", "lists.css", "explore.js", "explore.css", "sources.js", "portable.js", "index.html", "local.js", "style.css"),
 }
 
 
@@ -377,6 +378,14 @@ def native(work, env, *, test=False, jobs="auto", timing=None):
             syntax.check_returncode()
             if "1 passed;" not in syntax.stdout:
                 raise SystemExit("Missing Mac embedded player syntax check")
+            for case in ("catalog::display::raster::tests::pipe_lifecycle",
+                         "catalog_tests::display_tests::mac_store_end_to_end"):
+                result = subprocess.run([out, "--ignored", "--exact", case], cwd=work, env=env,
+                                        stdout=subprocess.PIPE, text=True, timeout=120)
+                print(result.stdout, end="")
+                result.check_returncode()
+                if "1 passed;" not in result.stdout:
+                    raise SystemExit("Missing offline display check")
             demo = ROOT / ".local/demo"
             if demo.is_dir() and not demo.is_symlink():
                 paths = sorted(path for path in demo.glob("*/*.flac")

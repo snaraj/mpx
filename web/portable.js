@@ -76,10 +76,20 @@ function picture(t,view,offset,size){
   if(mime&&length>=12&&p+length<=size&&(!t.art||view.getUint32(0)===3))
     t.art=t.file.slice(offset+p,offset+p+length,mime);
 }
+// Metadata is optional. Losing the source while reading it must not
+// replace a working collection and its queue with unreadable tracks.
+class SourceUnavailable extends Error {}
+async function readSource(file,offset,size){
+  try{
+    const bytes=await file.slice(offset,offset+size).arrayBuffer();
+    if(bytes.byteLength===size)return new DataView(bytes);
+  }catch{/* Treat a rejected read like a short read. */}
+  throw new SourceUnavailable();
+}
 async function flac(t,head){
   async function read(offset,size){
     if(offset+size<=head.byteLength)return new DataView(head.buffer,offset,size);
-    return new DataView(await t.file.slice(offset,offset+size).arrayBuffer());
+    return readSource(t.file,offset,size);
   }
   let p=4;
   for(let i=0;i<128&&p+4<=t.file.size&&p<64*1024*1024;i++){
@@ -97,7 +107,8 @@ async function flac(t,head){
     }
     if(kind===4&&n<=1024*1024)comments(await read(p,n),t);
     if(kind===6&&n>=32){
-      try{picture(t,await read(p,Math.min(n,4096)),p,n);}catch{/* Skip a malformed picture. */}
+      const header=await read(p,Math.min(n,4096));
+      try{picture(t,header,p,n);}catch{/* Skip a malformed picture. */}
     }
     if(block>>>31)break;
     p+=n;
@@ -162,11 +173,14 @@ function wave(t,v){
 async function inspect(file,images,dir=folder(file)){
   const t={file,size:file.size,mime:file.type,tags:Object.create(null),format:ext(file).toUpperCase()};
   try{
-    const v=new DataView(await file.slice(0,65536).arrayBuffer());
+    const v=await readSource(file,0,Math.min(file.size,65536));
     if(text(v,0,4)==='fLaC'){t.mime='audio/flac';await flac(t,v);}
     else if(text(v,0,3)==='ID3')id3(t,v);
     else if(text(v,0,4)==='RIFF'&&text(v,8,4)==='WAVE')wave(t,v);
-  }catch{/* Incomplete metadata must not prevent trying the native decoder. */}
+  }catch(error){
+    if(error instanceof SourceUnavailable)throw error;
+    // Incomplete metadata must not prevent trying the native decoder.
+  }
   t.audio={sample_rate:t.rate,channels:t.channels,bits:t.bits,duration:t.duration};
   const get=key=>t.tags[key]?.[0]||'';
   t.dir=dir;
@@ -361,7 +375,9 @@ function queueChanged(){
   checkpoint();
 }
 const sound=listening(audio,notify);
+const report=sound.diagnostics;
 const engine=continuous({
+  diagnostics:report,
   route:sound.route,
   next:successor,
   read:async (item,signal)=>async (start,end,rangeSignal=signal)=>{
@@ -374,6 +390,7 @@ const engine=continuous({
   advance,end:advance,tick,
   fail(error,seconds,cursor){
     if(!current||mediaURL)return;
+    report.log(report.current,'play.failed');
     // Once decoding starts, a rejected frame must never reach another
     // decoder. Unsupported formats are handled before starting the engine.
     playRequested=false;
@@ -538,6 +555,8 @@ function loadNative(metadata=false){
   }
 }
 function playNative(){
+  const op=report.current;
+  report.log(op,'media.open');
   if(!mediaURL)loadNative();
   // WebKit can stall for seconds after repeated pause/play across tasks.
   // Keep first play and ordinary gestures synchronous. Only a rapid resume
@@ -550,12 +569,15 @@ function playNative(){
     audio.play().then(()=>{
       if(attempt!==nativeAttempt)return;
       nativeAttempt=null;
+      report.log(op,'media.started');
       if(!audio.paused&&!audio.ended&&!audio.error)platform.sync(true);
     },error=>{
       // Even on the same URL a newer play may already have succeeded.
       if(attempt!==nativeAttempt)return;
       retireNative();
       playRequested=false;
+      report.log(op,error.name==='AbortError'?'play.cancelled':
+        error.name==='NotAllowedError'?'media.denied':'media.failed');
       if(error.name==='AbortError')return;
       platform.reset();
       controls();
@@ -566,6 +588,7 @@ function playNative(){
   else begin();
 }
 function play(){
+  report.start('play.requested');
   passive=false;
   playRequested=true;
   if(engine.active)engine.resume();
@@ -590,6 +613,7 @@ function start(t,sequence=t.release.tracks,restoreAt=null){
 }
 function pause(){
   if(paused()&&!nativeAttempt)return;
+  report.log(report.current,'play.paused');
   platform.sync();
   playRequested=false;
   if(engine.active){
@@ -611,6 +635,7 @@ function toggle(){
   if(wantsPlay())pause();else play();
 }
 function advance(joined=null){
+  report.log(report.current,'play.ended');
   const next=joined||successor();
   if(!next){
     retireNative();
@@ -708,6 +733,7 @@ audio.onseeked=()=>{if(mediaURL){platform.sync();checkpointPlayback();}};
 audio.onended=()=>{if(mediaURL&&current&&audio.ended)advance();};
 audio.onerror=()=>{
   if(mediaURL&&current&&audio.error){
+    report.log(report.current,'media.failed');
     retireNative();
     playRequested=false;
     platform.reset();
@@ -848,16 +874,21 @@ function install(tracks,state=null){
 }
 // Limit concurrent metadata reads on both import and restore.
 async function inspectAll(files,read,report=true){
-  let index=0,done=0;
+  let index=0,done=0,cancelled=false;
   const rows=new Array(files.length);
   async function worker(){
-    while(index<files.length){
+    while(!cancelled&&index<files.length){
       const i=index++;
       rows[i]=await read(files[i]);
-      if(report&&++done%100===0)$('status').textContent=done+' / '+files.length;
+      if(!cancelled&&report&&++done%100===0)$('status').textContent=done+' / '+files.length;
     }
   }
-  await Promise.all(Array.from({length:Math.min(6,files.length)},worker));
+  try{
+    await Promise.all(Array.from({length:Math.min(6,files.length)},worker));
+  }catch(error){
+    cancelled=true; // Late reads must not update progress for a new selection.
+    throw error;
+  }
   return rows;
 }
 async function openFiles(files){
@@ -870,6 +901,7 @@ async function openFiles(files){
   }
   tracks.sort((a,b)=>collator.compare(relative(a),relative(b)));
   if(busy)return;
+  const op=report.start('catalog.begin');
   const previous=$('status').textContent;
   setBusy(true);
   $('status').textContent='Reading '+tracks.length+'…';
@@ -879,9 +911,13 @@ async function openFiles(files){
     checkpointPlayback();
     linked=false;
     install(rows);
-  }catch{
+    report.log(op,'catalog.ready');
+  }catch(error){
+    report.log(op,'catalog.failed');
     $('status').textContent=previous;
-    notify('Could not open this selection. Try another folder or a smaller batch.');
+    notify(error instanceof SourceUnavailable
+      ?'Could not read a track. Reconnect the drive and choose the folder again.'
+      :'Could not open this selection. Try another folder or a smaller batch.');
   }finally{
     setBusy(false);
   }
@@ -1170,7 +1206,6 @@ $('manage').onclick=()=>{
   }
   body.append(actions);
 };
-void restore();
 $('files').accept=[...formats,...pictures].map(name=>'.'+name).join(',');
 $('openFolder').hidden=!('webkitdirectory' in $('folder'));
 for(const name of ['folder','files']){
@@ -1182,6 +1217,12 @@ for(const name of ['folder','files']){
     if(!busy)void openFiles(files);
   };
 }
+$('startup').hidden=true;
+$('pickers').hidden=false;
+void restore().then(()=>{
+  if(!library.length&&!$('openFolder').hidden&&document.activeElement===document.body)
+    $('openFolder').focus({preventScroll:true});
+});
 // Read the drag data store only inside the drop event. A failed directory
 // traversal must never become a partially opened selection.
 async function* children(entry){
