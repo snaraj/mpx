@@ -176,6 +176,9 @@ withdrawal latch and must perform only a short, non-reentrant assignment.
 Recheck the current authenticated visit at transport and presentation.
 On source change, suspension, permission loss or restart, withdraw, interrupt
 I/O, discard pending work and clear all copies, including visible pixels.
+A withdrawn page rejects late work before consulting the catalog again.
+Do not retry it when the mount returns. Active requests still check the
+publication and recheck withdrawal at commit.
 A catalog change detected before commit rejects the result. Never reissue old
 approvals on restart. Fall back to the existing text shelf on failure.
 
