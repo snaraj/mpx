@@ -55,9 +55,12 @@ fn single<'a>(tags: &'a V, keys: &[&str]) -> Result<Option<&'a str>> {
             let text = one.as_str().ok_or(BAD)?;
             // The ordinary label check already excludes embeddings, overrides
             // and isolates. Reject direction marks in the optional fields too.
-            if text
-                .chars()
-                .any(|c| matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}'))
+            // Treat a zero-width space as whitespace for the blank-label
+            // check only. Never strip it from meaningful original text.
+            if text.chars().all(|c| c.is_whitespace() || c == '\u{200b}')
+                || text
+                    .chars()
+                    .any(|c| matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}'))
             {
                 return Err(BAD);
             }

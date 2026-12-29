@@ -149,7 +149,8 @@ the original page path when those fields have no separate approval.
    scalar or unsupported requested label rejects the page.
    Additional labels reject Unicode bidirectional controls, including the
    Arabic, left-to-right and right-to-left marks. Ordinary right-to-left
-   text remains valid. Do not rewrite the original tag to force a match.
+   text remains valid. A zero-width space alone cannot supply a label.
+   Keep it inside actual text. Do not rewrite a tag to force a match.
 3. `OriginalsPage::metadata` has the same document shape and limit as the
    ordinary page. With the respective approval, a single original `disc`
    or `track` tag may fill an absent `discNumber` or `trackNumber`. Preserve

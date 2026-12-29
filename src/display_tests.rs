@@ -1121,6 +1121,7 @@ mod original_labels {
             &["catalog_number=A\u{200f}B"],
             &["disc=1\u{061c}2"],
             &["track=5\u{200f}"],
+            &["media= \u{200b} "],
             &["media= "],
             &[long.as_str()],
         ] {
@@ -1143,13 +1144,13 @@ mod original_labels {
 
     #[test]
     fn originals_keep_right_to_left_text_and_joiners() {
-        trial(&[&["media=قرص", "catalog_number=א\u{200d}ב"]], |t| {
+        trial(&[&["media=قرص\u{200b}أ", "catalog_number=א\u{200d}ב"]], |t| {
             let mut owner = Issuer::default();
             let (p, _, d) = t.request(&mut owner, &[0], vec![ALL]);
             let (visit, mut page) = p.admit_originals(d).unwrap();
             let mut called = false;
             page.originals(&visit, 0, |original| {
-                assert_eq!(original.media, Some("قرص"));
+                assert_eq!(original.media, Some("قرص\u{200b}أ"));
                 assert_eq!(original.catalog_number, Some("א\u{200d}ב"));
                 called = true;
             })
