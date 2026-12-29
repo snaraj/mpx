@@ -35,6 +35,80 @@ fn cover(origin: Origin) -> Artwork {
         height: 1,
     }
 }
+// Reconstruct a checksummed, pre-origin MPXIDX02 snapshot independently of
+// the scanner. The two covers deliberately have identical bytes.
+#[test]
+fn earlier_cover_origins_require_originals_on_an_unchanged_scan() {
+    for defer in [false, true] {
+        let f = Fixture::new();
+        f.put("cover.png", PNG);
+        for (file, embedded) in [("a.flac", true), ("b.flac", false)] {
+            f.put(
+                file,
+                &flac(&["album=One", "artist=A", "artist=B"], embedded),
+            );
+        }
+        assert_eq!(f.scan(defer), Ok(2));
+        let path = f.state.join("library.mpx");
+        let current = fs::read(&path).unwrap();
+        let length = |pos| u32::from_le_bytes(current[pos..pos + 4].try_into().unwrap()) as usize;
+        let mut pos = 8 + 68 + length(8) + 8;
+        let mut earlier = current[..pos].to_vec();
+        for _ in 0..2 {
+            let end = pos + 68 + length(pos);
+            let frame = std::str::from_utf8(&current[pos + 68..end]).unwrap();
+            let V::Object(mut row) = json::parse(frame).unwrap() else {
+                panic!()
+            };
+            assert!(row.remove("embedded").is_some());
+            let body = V::Object(row).stringify();
+            earlier.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            earlier.extend_from_slice(sha256(body.as_bytes()).as_bytes());
+            earlier.extend_from_slice(body.as_bytes());
+            pos = end;
+        }
+        earlier.extend_from_slice(&current[pos..]);
+        storage::store(&path, &earlier).unwrap();
+        let visible = |expected: bool| {
+            let (view, visit, mut rows) = publisher(&f);
+            rows[0].artwork = Some(cover(Origin::Embedded));
+            rows[1].artwork = Some(cover(Origin::External));
+            let (mut page, _) = view.approve(visit.clone(), rows).unwrap();
+            for (slot, origin) in ["embedded", "external"].iter().enumerate() {
+                page.metadata(&visit, slot, |s| {
+                    let value = json::parse(s).unwrap();
+                    let art = value.get("art").unwrap();
+                    if expected {
+                        assert_eq!(art.get("origin").and_then(V::as_str), Some(*origin));
+                    } else {
+                        assert_eq!(art, &V::Null);
+                    }
+                })
+                .unwrap();
+            }
+        };
+        if !defer {
+            visible(false);
+        }
+        assert_eq!(f.scan(defer), Ok(2));
+        // This also checks cursor, recording/version, tags, digest and release.
+        assert_eq!(fs::read(&path).unwrap(), current);
+        let stamp = storage::signature(&path.metadata().unwrap());
+        assert_eq!(f.scan(defer), Ok(2));
+        assert_eq!(storage::signature(&path.metadata().unwrap()), stamp);
+        // Published display also requires complete recording digests.
+        if defer {
+            assert_eq!(f.scan(false), Ok(2));
+        }
+        visible(true);
+        f.put("cover.jpg", JPEG);
+        assert_eq!(f.scan(defer), Ok(2));
+        let result = search(&f.open(), "");
+        assert_eq!(text(&items(&result)[0], "cover"), sha256(PNG));
+        assert_eq!(text(&items(&result)[1], "cover"), sha256(JPEG));
+    }
+}
+
 #[test]
 fn keeps_source_order_without_media() {
     let f = Fixture::new();

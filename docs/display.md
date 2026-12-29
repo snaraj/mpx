@@ -5,6 +5,16 @@ boundary for a trusted publisher and host. The [selected listener](listener.md)
 still supports exactly three scopes. It cannot request these pages. No endpoint,
 enrollment, signing authority, operator access or device UI is included.
 
+## Rescan older catalogs
+
+An earlier catalog can have a cover checksum without a record of where
+the picture came from. The next scan reads those recordings again, even
+if their timestamps and folder artwork are unchanged. Allow for this
+one-time read before preparing a publication. The scanner retains verified
+recording checksums. Run a full scan before publishing a deferred catalog.
+A new snapshot needs a new publication pin and separate display approval.
+Never fill in a missing origin from a matching image checksum.
+
 ## Prepare covers offline
 
 1. Start with a complete, immutable publication and an independent source
