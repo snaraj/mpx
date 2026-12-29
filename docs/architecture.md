@@ -24,8 +24,10 @@ digest, reconnect the original source and scan it again before playing.
 
 For these recordings, preparation or a first uncached read verifies the
 entire file. One running server keeps the last verified recording's
-128 KiB block checksums for files up to 2 GiB. Each range reads and
-checks the overlapping blocks before returning bytes. Larger recordings
+128 KiB block checksums for files up to 2 GiB. Preparing that recording
+again rereads every byte and checks the full digest. A matching digest
+and length let MPX reuse the block checksums. Each range reads and checks
+the overlapping blocks before returning bytes. Larger recordings
 require another full pass per request. No open handle holds the mount
 between requests. [Check readability separately from browsing](ci.md#can-the-selected-recording-still-be-read).
 
