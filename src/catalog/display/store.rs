@@ -1,5 +1,8 @@
 //! Offline publisher for one page. Only a trusted host supplies witnesses,
 //! fetches descriptors and grants an independent visit. No persistent cache.
+#[path = "issuer.rs"]
+pub mod issuer;
+
 use super::{
     hex, prepare, string, Approval, Artwork, Origin, Page, Publication, Result, Visit, Withdrawal,
     BAD, CHANGED,

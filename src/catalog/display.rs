@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+pub use store::issuer;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -84,13 +85,19 @@ struct Tile {
     art: Option<Artwork>,
 }
 
+#[derive(Default)]
+struct Latch {
+    withdrawn: bool,
+    wall: Option<issuer::Window>,
+}
+
 #[derive(Clone)]
-pub struct Withdrawal(Arc<Mutex<bool>>);
+pub struct Withdrawal(Arc<Mutex<Latch>>);
 
 impl Withdrawal {
     /// Serialize with the final commit, never with the preview read.
     pub fn withdraw(&self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).withdrawn = true;
     }
 }
 
@@ -160,13 +167,25 @@ impl Publication {
 }
 
 impl Page<'_> {
-    fn checked(&self, visit: &Visit) -> Result<std::sync::MutexGuard<'_, bool>> {
+    fn checked(&self, visit: &Visit) -> Result<std::sync::MutexGuard<'_, Latch>> {
         if visit != &self.visit {
             return Err(BAD);
         }
-        self.publication.engine.active(true)?;
-        let stopped = self.stop.0.lock().map_err(|_| CHANGED)?;
-        if *stopped || Instant::now() >= self.visit.deadline {
+        // A temporarily missing mount can return with the original stamp.
+        // Once this visit observes a loss of currency it cannot revive.
+        self.publication
+            .engine
+            .active(true)
+            .inspect_err(|_| self.stop.withdraw())?;
+        let mut stopped = self.stop.0.lock().map_err(|_| CHANGED)?;
+        if stopped.withdrawn
+            || Instant::now() >= self.visit.deadline
+            || stopped
+                .wall
+                .as_mut()
+                .is_some_and(|w| !w.current(std::time::SystemTime::now()))
+        {
+            stopped.withdrawn = true;
             return Err(CHANGED);
         }
         Ok(stopped)
