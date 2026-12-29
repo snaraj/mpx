@@ -2051,3 +2051,482 @@ mod large_editions {
         });
     }
 }
+
+mod original_labels {
+    use super::*;
+    use crate::display::issuer::originals::{FieldGrant, Fields, OriginalsDecision};
+
+    const ALL: Fields = Fields {
+        disc: true,
+        track: true,
+        catalog_number: true,
+        media: true,
+    };
+    const FIRST: &[&str] = &[
+        "title=One",
+        "artist=Group",
+        "edition=First",
+        "version=Mono",
+        "DISC=02/03",
+        "TRACK=007/010",
+        "CATALOGNUMBER=CT-001",
+        "MEDIA=Vinyl",
+        "comment=Unrelated",
+    ];
+    const SECOND: &[&str] = &[
+        "title=Two",
+        "disc=03",
+        "track=008",
+        "catalog_number=CT-002",
+        "media=CD",
+    ];
+
+    struct Trial<'a> {
+        files: Fixture,
+        store: display::store::Store<'a>,
+        peer: Peer,
+        cutoff: Instant,
+    }
+
+    fn trial(tags: &[&[&str]], check: impl FnOnce(Trial<'_>)) {
+        let files = Fixture::new();
+        for (i, row) in tags.iter().enumerate() {
+            files.put(&format!("{i:02}.flac"), &flac(row, true));
+        }
+        files.index(false, tags.len());
+        let (view, visit, rows) = publisher(&files);
+        let peer = attached(&files, &visit);
+        let store = view
+            .prepare_page(
+                &visit.publication,
+                rows.iter().map(|r| witness(r, Origin::Embedded)).collect(),
+                || true,
+                |_| Ok((1, 1, vec![12, 34, 56])),
+            )
+            .unwrap();
+        assert_eq!(store.descriptors().len(), tags.len());
+        assert!(store.descriptors().iter().all(|r| r.artwork.is_some()));
+        fs::rename(&files.media, files.root.join("offline")).unwrap();
+        fs::rename(files.state.join("art"), files.root.join("encoded")).unwrap();
+        check(Trial {
+            files,
+            store,
+            peer,
+            cutoff: visit.deadline,
+        });
+    }
+
+    impl Trial<'_> {
+        fn request(
+            &self,
+            issuer: &mut Issuer,
+            slots: &[usize],
+            fields: Vec<Fields>,
+        ) -> (Pending<'_>, display::Withdrawal, OriginalsDecision) {
+            let (pending, stop) = issuer
+                .begin(&self.store, self.peer.clone(), slots, self.cutoff)
+                .unwrap();
+            let rows: Vec<_> = slots
+                .iter()
+                .map(|&i| self.store.descriptors()[i].clone())
+                .collect();
+            let page = consent(&pending, &self.peer, &rows);
+            let fields = fields
+                .into_iter()
+                .zip(&rows)
+                .map(|(permit, row)| FieldGrant {
+                    track: row.track.clone(),
+                    version: row.version.clone(),
+                    permit,
+                })
+                .collect();
+            (pending, stop, OriginalsDecision { page, fields })
+        }
+
+        fn ordinary(&self, issuer: &mut Issuer, slot: usize) -> String {
+            let (p, _, d) = self.request(issuer, &[slot], vec![]);
+            let (v, mut page) = p.admit(d.page).unwrap();
+            let mut document = None;
+            page.metadata(&v, 0, |s| document = Some(s.to_owned()))
+                .unwrap();
+            document.unwrap()
+        }
+    }
+
+    #[test]
+    fn originals_exact_field_matrix_keeps_default_and_art_unchanged() {
+        trial(&[FIRST], |t| {
+            let mut issuer = Issuer::default();
+            let baseline = t.ordinary(&mut issuer, 0);
+            let ordinary = json::parse(&baseline).unwrap();
+            assert_eq!(ordinary.get("schema").and_then(V::as_u64), Some(1));
+            assert_eq!(ordinary.get("discNumber"), Some(&V::Null));
+            assert_eq!(ordinary.get("trackNumber"), Some(&V::Null));
+            assert_eq!(text(&ordinary, "edition"), "First");
+            assert_eq!(text(&ordinary, "releaseVersion"), "Mono");
+            for original in ["02/03", "007/010", "CT-001", "Vinyl", "Unrelated"] {
+                assert!(!baseline.contains(original));
+            }
+            for mask in 0..16 {
+                let permit = Fields {
+                    disc: mask & 1 != 0,
+                    track: mask & 2 != 0,
+                    catalog_number: mask & 4 != 0,
+                    media: mask & 8 != 0,
+                };
+                let (p, _, d) = t.request(&mut issuer, &[0], vec![permit]);
+                let (visit, mut page) = p.admit_originals(d).unwrap();
+                let mut reference = ordinary.clone();
+                let V::Object(ref mut doc) = reference else {
+                    panic!()
+                };
+                if permit.disc {
+                    *doc.get_mut("discNumber").unwrap() = "02/03".into();
+                }
+                if permit.track {
+                    *doc.get_mut("trackNumber").unwrap() = "007/010".into();
+                }
+                let mut calls = 0;
+                page.metadata(&visit, 0, |s| {
+                    assert_eq!(s, reference.stringify());
+                    calls += 1;
+                })
+                .unwrap();
+                page.preview(&visit, 0, |p| {
+                    assert_eq!(p.unwrap(), [12, 34, 56]);
+                    calls += 1;
+                })
+                .unwrap();
+                let result = page.originals(&visit, 0, |x| {
+                    assert!(permit.catalog_number || permit.media);
+                    assert_eq!(x.catalog_number, permit.catalog_number.then_some("CT-001"));
+                    assert_eq!(x.media, permit.media.then_some("Vinyl"));
+                    calls += 1;
+                });
+                assert_eq!(result.is_ok(), mask & 12 != 0);
+                assert_eq!(calls, 2 + usize::from(mask & 12 != 0));
+            }
+            assert_eq!(t.ordinary(&mut issuer, 0), baseline);
+        });
+    }
+
+    #[test]
+    fn originals_bind_permissions_to_visible_order_and_keep_catalog_fields_separate() {
+        trial(
+            &[FIRST, SECOND, &["catalog number=CT-003", "media=Digital"]],
+            |t| {
+                let mut issuer = Issuer::default();
+                let slots = [1, 2, 0];
+                let grants = vec![
+                    Fields {
+                        track: true,
+                        catalog_number: true,
+                        ..Fields::default()
+                    },
+                    ALL,
+                    Fields {
+                        disc: true,
+                        media: true,
+                        ..Fields::default()
+                    },
+                ];
+                let (p, _, mut d) = t.request(&mut issuer, &slots, grants);
+                // Authorize supplementary fields but explicitly narrow previews.
+                d.page.rows[0].artwork = None;
+                let (visit, mut page) = p.admit_originals(d).unwrap();
+                let mut calls = 0;
+                for (slot, (disc, track, catalog, media)) in [
+                    (None, Some("008"), Some("CT-002"), None),
+                    (None, None, Some("CT-003"), Some("Digital")),
+                    (Some("02/03"), None, None, Some("Vinyl")),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    page.metadata(&visit, slot, |s| {
+                        let doc = json::parse(s).unwrap();
+                        assert_eq!(
+                            text(&doc, "track"),
+                            t.store.descriptors()[slots[slot]].track
+                        );
+                        assert_eq!(doc.get("discNumber").and_then(V::as_str), disc);
+                        assert_eq!(doc.get("trackNumber").and_then(V::as_str), track);
+                        assert_eq!(doc.get("art") == Some(&V::Null), slot == 0);
+                        if slot < 2 {
+                            assert_eq!(doc.get("edition"), Some(&V::Null));
+                            assert_eq!(doc.get("releaseVersion"), Some(&V::Null));
+                        }
+                        assert!(!s.contains("CT-") && !s.contains("Digital"));
+                        calls += 1;
+                    })
+                    .unwrap();
+                    page.originals(&visit, slot, |x| {
+                        assert_eq!(x.catalog_number, catalog);
+                        assert_eq!(x.media, media);
+                        calls += 1;
+                    })
+                    .unwrap();
+                    page.preview(&visit, slot, |p| {
+                        assert_eq!(p.is_some(), slot != 0);
+                        calls += 1;
+                    })
+                    .unwrap();
+                }
+                assert_eq!(calls, 9);
+                assert!(page.originals(&visit, 3, |_| panic!()).is_err());
+            },
+        );
+    }
+
+    #[test]
+    fn originals_never_infer_from_canonical_or_unrelated_labels() {
+        trial(
+            &[
+                &[
+                    "discnumber=01",
+                    "tracknumber=B7",
+                    "edition=Legacy",
+                    "version=Live",
+                ],
+                &[
+                    "title=Track 3",
+                    "disc_no=2",
+                    "track_no=3",
+                    "catalogue=Not approved",
+                    "format=DVD",
+                ],
+            ],
+            |t| {
+                let mut issuer = Issuer::default();
+                let baseline = [t.ordinary(&mut issuer, 0), t.ordinary(&mut issuer, 1)];
+                let (p, _, d) = t.request(&mut issuer, &[0, 1], vec![ALL; 2]);
+                let (visit, mut page) = p.admit_originals(d).unwrap();
+                let mut calls = 0;
+                for (i, original) in baseline.iter().enumerate() {
+                    page.metadata(&visit, i, |s| {
+                        assert_eq!(s, original.as_str());
+                        let doc = json::parse(s).unwrap();
+                        assert_eq!(
+                            doc.get("discNumber").and_then(V::as_str),
+                            (i == 0).then_some("01")
+                        );
+                        assert_eq!(
+                            doc.get("trackNumber").and_then(V::as_str),
+                            (i == 0).then_some("B7")
+                        );
+                        calls += 1;
+                    })
+                    .unwrap();
+                    page.originals(&visit, i, |x| {
+                        assert!(x.media.is_none() && x.catalog_number.is_none());
+                        calls += 1;
+                    })
+                    .unwrap();
+                }
+                assert_eq!(calls, 4);
+            },
+        );
+    }
+
+    #[test]
+    fn originals_refuse_collisions_and_bad_requested_labels_without_poisoning_defaults() {
+        let long = format!("media={}", "x".repeat(121));
+        for tags in [
+            &["discnumber=1", "disc=2"][..],
+            &["discnumber=1", "disc=1"],
+            &["tracknumber=1", "track=2"],
+            &["track=1", "track=1"],
+            &["disc=1", "disc=2"],
+            &["catalognumber=A", "catalog_number=A"],
+            &["catalog_number=A", "catalog number=B"],
+            &["catalog number=X", "catalog number=Y"],
+            &["media=CD", "media=LP"],
+            &["catalog_number=bad\u{202e}value"],
+            &["media=A\u{200e}B"],
+            &["catalog_number=A\u{200f}B"],
+            &["disc=1\u{061c}2"],
+            &["track=5\u{200f}"],
+            &["media= \u{200b} "],
+            &["media= "],
+            &[long.as_str()],
+        ] {
+            trial(&[FIRST, tags], |t| {
+                let mut issuer = Issuer::default();
+                let baseline = t.ordinary(&mut issuer, 1);
+                let (p, _, d) = t.request(&mut issuer, &[0, 1], vec![ALL; 2]);
+                assert!(p.admit_originals(d).is_err());
+                // The unrequested row stays on the ordinary projection.
+                let (p, _, d) = t.request(&mut issuer, &[0, 1], vec![ALL, Fields::default()]);
+                let (visit, mut page) = p.admit_originals(d).unwrap();
+                let mut encoded = None;
+                page.metadata(&visit, 1, |s| encoded = Some(s.to_owned()))
+                    .unwrap();
+                assert_eq!(encoded.unwrap(), baseline);
+                assert!(page.originals(&visit, 1, |_| panic!()).is_err());
+            });
+        }
+    }
+
+    #[test]
+    fn originals_keep_right_to_left_text_and_joiners() {
+        trial(&[&["media=قرص\u{200b}أ", "catalog_number=א\u{200d}ב"]], |t| {
+            let mut owner = Issuer::default();
+            let (p, _, d) = t.request(&mut owner, &[0], vec![ALL]);
+            let (visit, mut page) = p.admit_originals(d).unwrap();
+            let mut called = false;
+            page.originals(&visit, 0, |original| {
+                assert_eq!(original.media, Some("قرص\u{200b}أ"));
+                assert_eq!(original.catalog_number, Some("א\u{200d}ב"));
+                called = true;
+            })
+            .unwrap();
+            assert!(called);
+        });
+    }
+
+    #[test]
+    fn originals_never_consult_unapproved_siblings() {
+        trial(
+            &[&[
+                "disc=09",
+                "track=1",
+                "track=2",
+                "catalognumber=X",
+                "catalog_number=Y",
+                "media=Shellac",
+            ]],
+            |t| {
+                let mut issuer = Issuer::default();
+                let permit = Fields {
+                    disc: true,
+                    media: true,
+                    ..Fields::default()
+                };
+                let (p, _, d) = t.request(&mut issuer, &[0], vec![permit]);
+                let (v, mut page) = p.admit_originals(d).unwrap();
+                let mut calls = 0;
+                page.metadata(&v, 0, |s| {
+                    let doc = json::parse(s).unwrap();
+                    assert_eq!(text(&doc, "discNumber"), "09");
+                    assert_eq!(doc.get("trackNumber"), Some(&V::Null));
+                    calls += 1;
+                })
+                .unwrap();
+                page.originals(&v, 0, |x| {
+                    assert_eq!(x.media, Some("Shellac"));
+                    assert!(x.catalog_number.is_none());
+                    calls += 1;
+                })
+                .unwrap();
+                assert_eq!(calls, 2);
+            },
+        );
+    }
+
+    #[test]
+    fn originals_fail_closed_on_mismatched_order_scope_or_expiry() {
+        trial(&[FIRST, SECOND], |t| {
+            let mut issuer = Issuer::default();
+            for case in 0..16 {
+                let (p, stop, mut d) =
+                    t.request(&mut issuer, &[1, 0], vec![ALL, Fields::default()]);
+                match case {
+                    0 => d.fields.clear(),
+                    1 => d.fields.truncate(1),
+                    2 => d.fields.push(d.fields[0].clone()),
+                    3 => d.page.rows.swap(0, 1),
+                    4 => d.page.peer.device.push('x'),
+                    5 => d.page.peer.library.push('x'),
+                    6 => d.page.peer.publication.push('x'),
+                    7 => d.page.peer.generation.push('x'),
+                    8 => d.page.challenge.push('x'),
+                    9 => d.page.rows[0].version.push('x'),
+                    10 => d.page.expires = SystemTime::UNIX_EPOCH,
+                    11 => d.page.expires = SystemTime::now() + Duration::from_secs(600),
+                    12 => stop.withdraw(),
+                    13 => d.fields.swap(0, 1),
+                    14 => d.fields[1].track.push('x'),
+                    15 => d.fields[0].version.push('x'),
+                    _ => unreachable!(),
+                }
+                assert!(p.admit_originals(d).is_err(), "invalid case {case}");
+            }
+            let (_, _, stale) = t.request(&mut issuer, &[0], vec![ALL]);
+            let (p, _, _) = t.request(&mut issuer, &[0], vec![ALL]);
+            assert!(p.admit_originals(stale).is_err());
+        });
+    }
+
+    #[test]
+    fn originals_limit_applies_only_to_opted_in_pages() {
+        trial(&[FIRST; 17], |t| {
+            let mut issuer = Issuer::default();
+            let slots: Vec<_> = (0..17).collect();
+            let (p, _, d) = t.request(&mut issuer, &slots, vec![ALL; 17]);
+            assert!(p.admit_originals(d).is_err());
+            let (p, _, d) = t.request(&mut issuer, &slots, vec![]);
+            assert!(p.admit(d.page).is_ok());
+            let (p, _, d) = t.request(&mut issuer, &slots[..16], vec![ALL; 16]);
+            let (v, mut page) = p.admit_originals(d).unwrap();
+            let mut called = false;
+            page.originals(&v, 15, |x| {
+                called = true;
+                assert_eq!(x.catalog_number, Some("CT-001"));
+            })
+            .unwrap();
+            assert!(called);
+        });
+    }
+
+    #[test]
+    fn originals_retire_on_narrowing_withdrawal_replacement_and_drop() {
+        trial(&[FIRST, SECOND], |t| {
+            let mut issuer = Issuer::default();
+            let (p, old_stop, d) = t.request(&mut issuer, &[0], vec![ALL]);
+            let (old, mut first) = p.admit_originals(d).unwrap();
+            let mut reads = 0;
+            first.originals(&old, 0, |_| reads += 1).unwrap();
+            let narrow = Fields {
+                media: true,
+                ..Fields::default()
+            };
+            let (p, stop, d) = t.request(&mut issuer, &[0], vec![narrow]);
+            let (v, mut second) = p.admit_originals(d).unwrap();
+            assert!(first.originals(&old, 0, |_| panic!()).is_err());
+            assert!(first.metadata(&old, 0, |_| panic!()).is_err());
+            assert!(first.preview(&old, 0, |_| panic!()).is_err());
+            assert!(second.originals(&old, 0, |_| panic!()).is_err());
+            old_stop.withdraw();
+            second
+                .originals(&v, 0, |x| {
+                    assert_eq!(x.media, Some("Vinyl"));
+                    assert!(x.catalog_number.is_none());
+                    reads += 1;
+                })
+                .unwrap();
+            second
+                .metadata(&v, 0, |s| {
+                    let doc = json::parse(s).unwrap();
+                    assert_eq!(doc.get("discNumber"), Some(&V::Null));
+                    assert_eq!(doc.get("trackNumber"), Some(&V::Null));
+                    reads += 1;
+                })
+                .unwrap();
+            assert_eq!(reads, 3);
+            stop.withdraw();
+            assert!(second.originals(&v, 0, |_| panic!()).is_err());
+            let (p, _, d) = t.request(&mut issuer, &[0], vec![ALL]);
+            let (v, mut page) = p.admit_originals(d).unwrap();
+            drop(issuer);
+            assert!(page.originals(&v, 0, |_| panic!()).is_err());
+            let mut fresh = Issuer::default();
+            let (p, _, d) = t.request(&mut fresh, &[1], vec![ALL]);
+            let (v, mut last) = p.admit_originals(d).unwrap();
+            let file = t.files.state.join("library.mpx");
+            storage::store(&file, &fs::read(&file).unwrap()).unwrap();
+            assert!(last.originals(&v, 0, |_| panic!()).is_err());
+            assert!(last.metadata(&v, 0, |_| panic!()).is_err());
+            assert!(last.preview(&v, 0, |_| panic!()).is_err());
+        });
+    }
+}

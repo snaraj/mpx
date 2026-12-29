@@ -4,6 +4,9 @@
 #[path = "album.rs"]
 pub mod album;
 
+#[path = "originals.rs"]
+pub mod originals;
+
 use super::{Approval, Result, Store, StoredPage, Visit, Withdrawal, BAD, CHANGED};
 use crate::storage::nonce;
 use std::time::{Duration, Instant, SystemTime};
