@@ -84,6 +84,88 @@ class LocalLibrary(unittest.TestCase):
                              (row["id"], offset, len(original), digest))
         self.assertEqual(wire.read(), b"")
 
+    def timing_fixture(self):
+        self.host("index", self.media, self.index)
+        row, = self.items()
+        track, digest = row["id"], row["sha256"]
+        intro = (message("capabilities", protocol=1) + message("state", protocol=1, session=1)
+                 + message("search", protocol=1, query="", limit=32)
+                 + message("detail", protocol=1, track=track, prepare=True))
+        request = dict(protocol=1, track=track, sha256=digest, offset=17, count=131072)
+        return ("listener", self.index, "demo", "1", "60"), intro, request
+
+    def test_range_timing_requires_both_opt_ins_and_stays_on_one_reply(self):
+        args, intro, request = self.timing_fixture()
+        pin = hashlib.sha256(self.catalog.read_bytes()).hexdigest()
+        block = self.track.read_bytes()[17:17 + 131072]
+        ordinary = message("read_binary", **request)
+        timed = message("read_binary", **request, diagnostics_v1=True)
+        baseline = None
+        for profile in (("--selected",), ("--published", pin)):
+            for switch in ((), ("--timing",)):
+                wire = io.BytesIO(self.host(*args, *profile, *switch, data=intro + ordinary + timed + ordinary))
+                for _ in range(4):
+                    setup = json.loads(wire.readline())
+                    self.assertEqual(set(setup), {"ok", "result"})
+                    self.assertTrue(setup["ok"])
+                for requested in (False, True, False):
+                    self.assertEqual(wire.read(8), b"\0MPX" + len(block).to_bytes(4, "big"))
+                    self.assertTrue(wire.read(len(block)) == block)
+                    line = wire.readline()
+                    self.assertLessEqual(len(line), 512)
+                    self.assertTrue(line.endswith(b"\n"))
+                    if baseline is None:
+                        baseline = line
+                        self.assertEqual(set(json.loads(line)), {"ok", "result"})
+                    if requested and switch:
+                        timing = json.loads(line)["diagnostics_v1"]
+                        self.assertEqual(set(timing), {"server_us"})
+                        us = timing["server_us"]
+                        self.assertIs(type(us), int)
+                        self.assertTrue(0 <= us <= 30_000_000)
+                        prefix = b'{"diagnostics_v1":{"server_us":' + str(us).encode() + b'},'
+                        self.assertEqual(line, prefix + baseline[1:])
+                    else:
+                        self.assertEqual(line, baseline)
+                self.assertEqual(wire.read(), b"")
+
+    def test_range_timing_preserves_denials_and_retirement(self):
+        args, intro, request = self.timing_fixture()
+        timed = message("read_binary", **request, diagnostics_v1=True)
+        caps = message("capabilities", protocol=1)
+        for flags in (("--timing",), ("--control", "--timing"), ("--timing", "--selected"),
+                      ("--selected", "--timing", "--timing"), ("--published", "0" * 64, "--timing")):
+            self.host(*args, *flags, data=caps, fail=True)
+        for flags in ((), ("--control",)):
+            output = self.host(*args, *flags, data=caps + timed)
+            self.assertEqual(json.loads(output.splitlines()[-1]), {"ok": False, "error": "forbidden"})
+        # Malformed or out-of-scope timing never reaches a second range.
+        bad = [message("read_binary", **request, diagnostics_v1=value)
+               for value in (False, None, "true", 1, {}, ["private-marker"])]
+        bad.extend((
+            timed.replace(b"{", b'{"diagnostics_v1":true,', 1),
+            message("read_binary", **request, diagnostics_v1=True, client="private-marker"),
+            message("read_binary", **dict(request, sha256="0" * 64), diagnostics_v1=True),
+            message("read_binary", **dict(request, offset=999999), diagnostics_v1=True),
+            message("read_binary", **dict(request, count=131073), diagnostics_v1=True),
+            message("read_binary", **dict(request, protocol=2), diagnostics_v1=True),
+            message("detail", protocol=1, track=request["track"], prepare=True, diagnostics_v1=True),
+        ))
+        for switch in ((), ("--timing",)):
+            output = self.host(*args, "--selected", *switch, data=message(
+                "capabilities", protocol=1, diagnostics_v1=True) + caps)
+            self.assertEqual(json.loads(output), {"ok": False, "error": "forbidden"})
+            for invalid in bad:
+                output = self.host(*args, "--selected", *switch, data=intro + invalid + timed)
+                self.assertNotIn(b"\0MPX", output)
+                self.assertNotIn(b"diagnostics_v1", output)
+                self.assertNotIn(b"private-marker", output)
+                lines = output.splitlines()
+                self.assertEqual(len(lines), 5)
+                denial = json.loads(lines[-1])
+                self.assertEqual(set(denial), {"ok", "error"})
+                self.assertFalse(denial["ok"])
+
     def test_reopen_replace_and_remove(self):
         self.host("index", self.media, self.index)
         before = self.catalog.read_bytes()

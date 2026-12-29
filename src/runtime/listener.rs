@@ -24,11 +24,17 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         Selected,
         Published(&'a str),
     }
-    let mode = match args {
-        [_, _, _, _] => Mode::Observer,
-        [_, _, _, _, flag] if flag == "--control" => Mode::Control,
-        [_, _, _, _, flag] if flag == "--selected" => Mode::Selected,
-        [_, _, _, _, flag, pin] if flag == "--published" => Mode::Published(pin),
+    let (mode, timing) = match args {
+        [_, _, _, _] => (Mode::Observer, false),
+        [_, _, _, _, flag] if flag == "--control" => (Mode::Control, false),
+        [_, _, _, _, flag] if flag == "--selected" => (Mode::Selected, false),
+        [_, _, _, _, flag, opt] if flag == "--selected" && opt == "--timing" => {
+            (Mode::Selected, true)
+        }
+        [_, _, _, _, flag, pin] if flag == "--published" => (Mode::Published(pin), false),
+        [_, _, _, _, flag, pin, opt] if flag == "--published" && opt == "--timing" => {
+            (Mode::Published(pin), true)
+        }
         _ => return Err(BAD),
     };
     let dir = storage::local(Path::new(&args[0]))?;
@@ -50,7 +56,9 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let input = io::stdin().lock();
     let output = io::stdout().lock();
     if matches!(mode, Mode::Selected | Mode::Published(_)) {
-        selection::Selected::new(channel)?.stdio(input, output)
+        selection::Selected::new(channel)?
+            .with_timing(timing)
+            .stdio(input, output)
     } else {
         channel.stdio(input, output)
     }
@@ -89,6 +97,11 @@ fn success(value: Value) -> Frame {
     object([("ok", true.into()), ("result", value)])
         .stringify()
         .into()
+}
+
+enum Admission {
+    Standard(&'static [&'static str]),
+    SelectedTiming,
 }
 
 impl<'a> Listener<'a> {
@@ -196,13 +209,13 @@ impl<'a> Listener<'a> {
         dispatch: impl FnOnce(&Engine, &Value) -> Result<Frame>,
     ) -> Result<Frame> {
         self.authorized(line, dispatch, |_| {
-            Ok(&[
+            Ok(Admission::Standard(&[
                 "catalog.read",
                 "art.read",
                 "audio.read",
                 "session.observe",
                 "playlist.read",
-            ])
+            ]))
         })
     }
 
@@ -212,16 +225,29 @@ impl<'a> Listener<'a> {
         &mut self,
         line: &[u8],
         dispatch: impl FnOnce(&Engine, &Value) -> Result<Frame>,
-        admit: impl FnOnce(&Value) -> Result<&'static [&'static str]>,
+        admit: impl FnOnce(&Value) -> Result<Admission>,
     ) -> Result<Frame> {
         self.live()?;
         if line.len() > super::MAX_LINE || !line.ends_with(b"\n") {
             return Err(BAD);
         }
         let request = json::parse(std::str::from_utf8(line).map_err(|_| BAD)?)?;
-        let scopes = admit(&request)?;
+        let admission = admit(&request)?;
         let Value::Object(mut fields) = request else {
             return Err(BAD);
+        };
+        // Only the selected profile admits the exact timing request. Strip
+        // this non-routing field before the ordinary listener allowlist.
+        let scopes = match admission {
+            Admission::Standard(scopes) => scopes,
+            Admission::SelectedTiming => {
+                if fields.get("op").and_then(Value::as_str) != Some(transport::READ)
+                    || fields.remove("diagnostics_v1") != Some(Value::Bool(true))
+                {
+                    return Err(DENIED);
+                }
+                selection::SCOPES
+            }
         };
         if fields.remove("protocol").and_then(|p| p.as_u64()) != Some(VERSION) {
             self.negotiated = false;
@@ -648,7 +674,7 @@ mod offline {
                 if input != &step.request || line[..line.len() - 1].contains(&b'\n') {
                     return Err(DENIED);
                 }
-                Ok(self.scopes)
+                Ok(Admission::Standard(self.scopes))
             })?;
             step.expected.check(&frame)?;
             Ok(frame)

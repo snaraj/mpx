@@ -9,6 +9,11 @@ range request? Did it read media? Did it flush a reply? A successful search
 can coexist with an unavailable recording. Even a successful flush leaves
 client verification, decoding and output unknown.
 
+For the separate [selected listener timing option](listener.md#measure-one-selected-range),
+a trusted operator and the client can both opt in to measure server handling
+during one successful range. That measurement travels only in the reply.
+It does not enable collection or add any metric labels.
+
 ## Enable one resident server
 
 This option applies to the native Linux resident server. A standalone player,
