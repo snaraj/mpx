@@ -24,8 +24,9 @@ require an authorized private destination.
 
 | Where is your music? | Start here |
 | --- | --- |
-| Files on this device | Open [MPX Portable](docs/portable.md) in a browser. Drop tracks or a folder onto the opening screen, or use **Choose files**. Tap a track to play it. |
-| A folder on a Mac | Open the [standalone app](docs/macos.md#start-without-private-configuration) and select the folder. A configured app opens its existing library. |
+| A folder on Mac or Windows, without an install | Open the [Portable HTML file](docs/portable.md#open-a-folder-on-mac-or-windows) in Safari on Mac or Microsoft Edge on Windows. Choose **Open folder**, select a music folder and press **Play**. |
+| Tracks on this device | Open [MPX Portable](docs/portable.md) in a browser. Drop tracks onto the opening screen or use **Choose files**. Tap a track to play it. |
+| An indexed folder on a Mac | Open the [standalone app](docs/macos.md#start-without-private-configuration) and select the folder. A configured app opens its existing library. |
 | An indexed collection | [Build an index](#start-with-a-music-folder) or use an existing [private library](docs/project.md). |
 
 Portable starts in **Session only**. Reloading clears the selection.

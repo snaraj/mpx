@@ -10,7 +10,7 @@ if [ ! -x "$python" ]; then
     python=$(command -v python3 || :)
 fi
 if [ -z "$python" ]; then
-    printf '%s\n' 'MPX requires a local Python 3.12+ runtime.' >&2
+    printf '%s\n' 'The legacy player needs Python 3.12+. For a separate session, open the MPX Portable HTML file in Safari.' >&2
     exit 1
 fi
 exec "$python" -I -B "$app/tools/portable.py" "$@"
