@@ -1,4 +1,5 @@
 import {explain,settingsHelp,sectionsHelp,tuningHelp,bandHelp,iconHelp} from './guide.js';
+import {diagnostics} from './diagnostics.js';
 import {rack,response,compareLevels} from './dsp.js';
 import {flat,frequencies,profiles,validate} from './profiles.js';
 import {icons,picture,choose,available} from './icons.js';
@@ -873,10 +874,15 @@ export function listening(audio,report=()=>{},journal=null,insights=null){
         'Recording off. Previously saved intervals stay here until cleared.';
     },signal);
   }
+  const incident=diagnostics(entry,explain,()=>guide.index(),()=>
+    document.getElementById('toggle')?.getAttribute('aria-label')==='Pause');
   const sections={Equalizer:eq,Filters:filters,Stereo:stereo,Dynamics:dynamics,Effects:effects,Presets:presets,Compare:compare,Devices:devices};
   if(journal)sections.History=historySettings;
   if(available)sections.Icon=icon;
+  sections.Developer=()=>incident.mount(body);
   function render(){
+    incident.hide();
+    sheet.classList.toggle('diagnosing',tab==='Developer');
     deviceObserver?.abort();
     ++reading;suggestion=null;
     preview=null;
@@ -987,6 +993,7 @@ export function listening(audio,report=()=>{},journal=null,insights=null){
     if(sheet.open)return;
     deviceObserver?.abort();
     ++reading;suggestion=null;
+    incident.hide();
     guide.close();
     sheet.remove();
     cancelAnimationFrame(frame);
@@ -996,6 +1003,6 @@ export function listening(audio,report=()=>{},journal=null,insights=null){
     entry.focus({preventScroll:true});
   };
   addEventListener('resize',()=>{if(sheet.open){guide.resize();paint();}});
-  return {route,media,lease,pause,volume:gate,
+  return {route,media,lease,pause,volume:gate,diagnostics:incident.store,
     mediaReady:()=>!legacy||legacy.connected&&legacy.ctx.state==='running'&&!blocked};
 }

@@ -5,9 +5,12 @@
   <img src="docs/icon/wizard-day.gif" width="96" height="96" alt="The MPX wizard with musical notes drifting from his pipe.">
 </picture>
 
-# MPX 0.4.0
+# MPX 0.5.0
 
 Music Library Management and Streaming
+
+[![Source version 0.5.0](docs/version.svg)](src/version.rs)
+[![Helm chart 0.6.0](docs/chart.svg)](deploy/mpx/Chart.yaml)
 
 **[Portable](docs/portable.md)** · [Mac](docs/macos.md) · [Android](docs/android.md) · [Add an album](docs/project.md#add-an-album) · [Playlists](docs/project.md#make-a-playlist) · [Roadmap](#project-roadmap) · [Builds](docs/release.md#choose-a-download)
 
@@ -15,7 +18,9 @@ Music Library Management and Streaming
 
 </div>
 
-This guide covers the development tree. Private previews vary by build.
+This guide covers the development tree. [Historical downloads](https://github.com/snaraj/mpx/releases)
+belong to their tags. [New previews](docs/release.md#publish-and-verify)
+require an authorized private destination.
 
 | Where is your music? | Start here |
 | --- | --- |
@@ -27,8 +32,8 @@ Portable starts in **Session only**. Reloading clears the selection.
 On your own device, choose **Keep offline**, then **Save on this device**.
 Wait for **Saved in this browser**.
 
-For screenshots and a silent tour, find `MPX-<TAG>-guide.zip` in your
-[preview’s assets](https://github.com/snaraj/mpx/releases), unzip it and open
+For screenshots and a silent tour, find `MPX-<TAG>-guide.zip` among
+the assets for your exact build, unzip it and open
 `index.html`. Some builds omit the guide. Read the
 [playlist walkthrough](docs/project.md#make-a-playlist) here. Screenshots
 ship in the matching ZIP. [Guide source](docs/guide.html) ·
@@ -129,7 +134,7 @@ Keep the originals backed up.
 
 ## Project roadmap
 
-MPX is in private preview. You can [index albums and make playlists](docs/project.md)
+MPX is in alpha testing. You can [index albums and make playlists](docs/project.md)
 or [play local files](docs/portable.md). No complete playback path is fully
 supported yet. Recognizing a file, decoding it and measuring sound at a
 [physical output](docs/playback-validation.md#physical-device-checklist) are separate tests.
@@ -144,6 +149,19 @@ supported yet. Recognizing a file, decoding it and measuring sound at a
 | Unsupported | Public sharing links. Hosted libraries require authorized access. |
 
 See the [live roadmap](https://github.com/snaraj/mpx/issues/61) for changes since this revision.
+
+## When Play is silent
+
+Open **Settings → Developer → Enable diagnostics** and try the same action
+again. Use [Preview report](docs/diagnostics.md) to share just that attempt
+with a person or tool you choose. Recording starts off. Nothing uploads.
+
+## Run your own library
+
+Start with [one library](docs/cluster.md). For declarative updates, follow
+[the Flux guide](docs/flux.md). For optional server summaries and dashboard
+examples, see [operator observability](docs/observability.md). Each works
+independently. Listening requires no monitoring account or collector.
 
 ## Release versions
 

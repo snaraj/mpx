@@ -21,6 +21,22 @@ REV, MERGE, PRIOR, DIGEST = "1"*40, "2"*40, "3"*40, "d"*64
 TAG = "v0.3.0-alpha.5"
 
 
+class SourceBadges(unittest.TestCase):
+    def test_badges_match_source_and_chart(self):
+        import re
+        import xml.etree.ElementTree as xml
+        readme = (u.ROOT / "README.md").read_text()
+        for badge, label, file, pattern in (
+                ("version", "Source version", "src/version.rs", r'VERSION: &str = "([0-9.]+)"'),
+                ("chart", "Helm chart", "deploy/mpx/Chart.yaml", r"^version: ([0-9.]+)$")):
+            number = re.search(pattern, (u.ROOT / file).read_text(), re.M)[1]
+            path = f"docs/{badge}.svg"
+            self.assertIn(f"[![{label} {number}]({path})]({file})", readme)
+            image = xml.parse(u.ROOT / path).getroot()
+            self.assertEqual(image.findall(".//{*}text")[-1].text, number)
+            self.assertIn(number, image.get("aria-label"))
+
+
 @unittest.skipUnless(sys.platform == "darwin", "Mac build publication uses renamex_np")
 class MacPublication(unittest.TestCase):
     def setUp(self):
@@ -219,7 +235,10 @@ class Updates(unittest.TestCase):
                         u.dist.portable_name(meta), *u.dist.extra_names(meta), *charts])
         assets = [dict(id=i, state="uploaded", name=n, size=len(n))
                   for i,n in enumerate(names, 1)]
-        for fault in ("private", "tag", "notes", "missing", "bytes", "none"):
+        refused = {"public": (False, "public"), "flag": (False, "private"),
+                   "visibility": (True, "public")}
+        for fault in (*refused, "public_after_readback", "local_only", "tag", "notes", "missing",
+                      "bytes", "none"):
             with self.subTest(fault=fault), ExitStack() as stack:
                 folder = Path(stack.enter_context(tempfile.TemporaryDirectory()))
                 for name in names:
@@ -242,7 +261,10 @@ class Updates(unittest.TestCase):
                         name = names[int(path.split("/")[-1])-1]
                         return b"wrong" if fault == "bytes" else name.encode()
                     if path == "":
-                        result = dict(private=fault!="private", visibility="private", archived=False,
+                        private, visibility = refused.get(fault, (True, "private"))
+                        if fault == "public_after_readback" and any("/assets/" in c[4] for c in calls):
+                            private, visibility = refused["public"]
+                        result = dict(private=private, visibility=visibility, archived=False,
                                       fork=False, full_name=repo, permissions=dict(admin=True))
                     elif path == "/branches/main":
                         result = {"commit":{"sha":MERGE}}
@@ -263,7 +285,8 @@ class Updates(unittest.TestCase):
                 stack.enter_context(patch.dict(os.environ, {"MPX_PRIVATE_REPO":repo, "GH_HOST":"github.com"}))
                 stack.enter_context(patch.object(u, "git", side_effect=lambda *a:remote if a[0]=="remote" else REV))
                 stack.enter_context(patch.object(u, "signed_digest", return_value=DIGEST))
-                stack.enter_context(patch.object(u.dist, "verify", return_value=PRIOR))
+                stack.enter_context(patch.object(u.dist, "verify",
+                                                 return_value=None if fault == "local_only" else PRIOR))
                 stack.enter_context(patch.object(u.dist, "release_notes", return_value="notes"))
                 stack.enter_context(patch.object(u.subprocess, "check_output", side_effect=simulate))
                 if fault == "none":
@@ -277,7 +300,15 @@ class Updates(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         u.publish(args, meta, folder, charts, "signers")
                     self.assertFalse(any("PATCH" in c for c in calls))
-                    if fault in ("private","tag"):
+                    if fault == "local_only":
+                        self.assertEqual(calls, [])
+                    elif fault in refused:
+                        self.assertEqual(calls, [["gh", "api", "--hostname", "github.com", "repos/" + repo]])
+                    elif fault == "public_after_readback":
+                        self.assertEqual(len(releases), 1)
+                        self.assertTrue(draft["draft"])
+                        self.assertEqual(sum("/assets/" in c[4] for c in calls), len(names))
+                    elif fault == "tag":
                         self.assertEqual(releases, [])
 
 

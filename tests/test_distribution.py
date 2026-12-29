@@ -352,6 +352,17 @@ fi
         with self.assertRaisesRegex(ValueError, "candidate files"):
             pkg["verify"](self.work, stage, meta, charts, digest)
 
+        # A separately pinned six-file candidate can still be verified offline.
+        (stage / image).unlink()
+        manifest = stage / "SHA256SUMS"
+        local = pkg["sums"](stage, [p.name for p in stage.iterdir() if p != manifest])
+        manifest.write_bytes(local)
+        with patch.dict(pkg["verify"].__globals__, verify_app=Mock(), check_chart=Mock(),
+                        html=Mock(return_value=b"portable")):
+            with self.assertRaisesRegex(ValueError, "retained build"):
+                pkg["verify"](self.work, stage, meta, charts, digest)
+            self.assertIsNone(pkg["verify"](self.work, stage, meta, charts, pkg["sha"](local)))
+
     def test_notes_refuse_existing_files_and_candidate_alias(self):
         alias = self.work / "alias"
         alias.symlink_to(self.chart, target_is_directory=True)
