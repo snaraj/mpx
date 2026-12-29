@@ -48,6 +48,8 @@ class Clock:
                     self.invalid = True
                 self.playback = True
             if line == b"All local gates passed at " + self.revision:
+                if self.finished:
+                    self.invalid = True
                 self.finished = True
         # Each lane prints its buffered log after it stops. Never add these
         # durations to the containing phase or treat receipt as exact start.
@@ -55,6 +57,8 @@ class Clock:
         if match and len(self.overlap) >= 4096:
             self.invalid = True
         elif match:
+            if match[1] == b"FAILED":
+                self.invalid = True
             self.overlap.append([elapsed, round(float(match[2]) * 1e9), match[1] == b"passed"])
 
     def event(self, name, elapsed, workers=0):

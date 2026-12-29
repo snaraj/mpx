@@ -452,7 +452,10 @@ class GateClock(unittest.TestCase):
         lines = ["Verifying " + self.sha, "PASS mpx/source", "PASS mpx/contract", "PASS mpx/playback",
                  "PASS mpx/arm64", "PASS mpx/manifests", "All local gates passed at " + self.sha]
         for values in [lines, *[lines[:i] + lines[i+1:] for i in range(len(lines))],
-                       lines[:2] + lines[1:], lines[:-1] + [lines[-1].replace(self.sha, "b"*40)]]:
+                       lines[:2] + lines[1:], lines + lines[-1:],
+                       lines[:3] + ["== lane: FAILED in 0.1s"] + lines[3:],
+                       lines[:3] + lines[4:5] + lines[3:4] + lines[5:],
+                       lines[:-1] + [lines[-1].replace(self.sha, "b"*40)]]:
             clock = self.timing.Clock("verify", self.sha)
             for i, line in enumerate(values):
                 clock.observe(line.encode(), i)

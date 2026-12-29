@@ -226,7 +226,8 @@ revision, on the same machine, reversing order on a second pair. Check
 the actual test counts, skips, worker counts and artifacts in both logs.
 
 - Keep make's exit status. Every timing boundary is informational. Missing,
-  repeated or out-of-order boundaries invalidate the corresponding comparison.
+  repeated or out-of-order boundaries and failed lanes invalidate the
+  corresponding comparison.
   Never publish a check from the JSON. An interruption can leave no report.
 - `initial_ns` plus the non-overlapping span lengths equals `elapsed_ns`.
   These are local monotonic log receipt times sampled every 20 ms. Output
@@ -234,6 +235,10 @@ the actual test counts, skips, worker counts and artifacts in both logs.
   and source checks share one span. Parallel tests share a wall interval.
   `overlapping_steps` holds receipt time, reported duration in ns (rounded
   to tenths of a second) and success. Do not sum it into wall time.
+  `workers` records a reported batch limit. A null value means the
+  observer had no count. For Client record the lane limit separately
+  from the tested scheduler and local processor count. It can differ
+  from how many jobs were running at one time.
 - The transport interval includes setup, archive streaming and receipt.
   Remote markers bound validation, compilation, tests, image and smoke
   checks as observed here. They cannot measure remote CPU. Local child
