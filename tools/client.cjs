@@ -227,5 +227,5 @@ if(require.main===module) {
     ctx.on('close',()=>bridge.close());
     const page=ctx.pages()[0] || await ctx.newPage();
     await page.goto(origin);
-  })().catch(()=>{console.error('Player could not start. Check the local Playwright installation and close any existing MPX window.');process.exitCode=1;});
+  })().catch(()=>{console.error('Player could not start. Check the local Playwright installation and close any existing MPX window. For a separate session, open the MPX Portable HTML file in a browser.');process.exitCode=1;});
 }

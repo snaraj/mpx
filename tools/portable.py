@@ -346,7 +346,8 @@ def launch(root, profile):
     bundled = RUNTIME / 'bin' / node_name
     node = str(bundled) if bundled.is_file() else shutil.which(node_name)
     if not node or not (APP / 'tools' / 'client.cjs').is_file():
-        raise Problem('The player needs Node and tools/client.cjs. Use --index-only for scanning.')
+        raise Problem('The legacy player needs Node and tools/client.cjs. Use --index-only for scanning. '
+                      'For a separate session, open the MPX Portable HTML file in a browser.')
     keys = ('PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'TZ', 'DISPLAY', 'XDG_RUNTIME_DIR',
             'WAYLAND_DISPLAY', 'SYSTEMROOT', 'WINDIR', 'USERPROFILE', 'LOCALAPPDATA',
             'APPDATA', 'TEMP', 'TMP', 'NODE_PATH', 'PLAYWRIGHT_BROWSERS_PATH')

@@ -60,6 +60,48 @@ operations. Windows flushes staged files and uses write-through renames.
 The recovery test simulates interruption before the final rename and does
 not establish power-loss behavior.
 
+#### Can the selected recording still be read?
+
+A search can return a saved catalog entry after a volume disappears. To
+check the source, request a short `read_binary` range with the selected
+track ID and SHA-256. Verify the frame length, bytes and trailer against
+a known fixture. If MPX reports `missing`, `unavailable` or `changed`,
+discard that read. Reconnect the original source and check again before
+resuming. A matching folder or volume name does not establish identity.
+
+On macOS or Linux, build the host and run the same synthetic suite from
+the repository root. Use the PowerShell commands above on Windows.
+
+```sh
+make native
+MPX_TEST_BINARY="$PWD/.local/mpx-native" python3 -IB tests/test_local_library.py -v
+```
+
+The disconnect case enqueues a recording, moves the source aside and puts
+a different folder with an equal-length recording at the same path. It
+checks the catalog, queue and actual bytes before and after restoring the
+original. This models disconnection on one filesystem. It cannot qualify
+a physical drive, read-only mount or network share.
+
+| Native folder host | Storage contract | Separate qualification |
+| --- | --- | --- |
+| macOS and Linux | Unix directory handles, device and inode identity, file timestamps and length. Keep the private index on writable storage outside the media. | Test each fixed disk, removable disk, read-only mount and network filesystem separately. A remount can change the recorded identity. |
+| Windows | A disk-letter root must report fixed storage. Handles pin directories and file identity includes volume and file index. The test target is local NTFS. | UNC paths, mapped network drives and drive types reported as removable are refused. A USB connection alone does not determine the drive type. |
+| iOS and Android | No native folder server in this suite. | Client playback does not establish server support. |
+
+For a mount trial, use disposable synthetic media only. Record OS, native
+build revision, filesystem, access mode and fixture digest. Time the first
+and repeat index, first page and verified range separately. Eject the test
+volume, check browsing and read refusal, then attach a different test volume
+with the same name and check again. Restore the original and verify its
+bytes or record an identity refusal. Compare source contents, catalog bytes
+and queue after every change. Keep unavailable conditions explicit and
+record mounted images separately from physical media. Keep one `serve`
+process open through this sequence too. Read a range before eject, repeat
+it on the replacement and confirm that a warm cache still refuses changed
+bytes. Test full and deferred scans. See [storage and search](architecture.md#storage-and-search)
+for how whole-second timestamps affect these checks.
+
 ### Native build concurrency
 
 After the manifest, scan and compiler input audit, `make check` can compile the
@@ -195,6 +237,65 @@ the private archive, image and evidence. Keep those artifacts off GitHub.
    Follow the [restricted development procedure](cluster.md). Record admission,
    rollout, playback and rollback evidence separately. No public release,
    persistent deployment or production reconciliation is implied.
+
+## Optional local gate timing
+
+Use this only for a trusted checkout that is already eligible to run the
+entire gate above. Keep the log and JSON private. Set `PRIVATE` to an
+existing private directory outside both repositories. Use a fresh directory for
+each run. The subshell refuses to overwrite a prior report. No result is
+uploaded or reused.
+
+```sh
+(
+  umask 077
+  set -C
+  python3 -IB tools/gate_clock.py delivery "$PRIVATE/delivery.log" > "$PRIVATE/delivery.json"
+)
+```
+
+For the Client equivalent, run the next command **from the Client root**.
+Set `SERVER` to the trusted server checkout. The full Client gate plays
+two short test signals. Check the local console and idle output first.
+Do not start if the route is busy or uncertain.
+
+```sh
+(
+  umask 077
+  set -C
+  python3 -IB "$SERVER/tools/gate_clock.py" verify "$PRIVATE/client.log" > "$PRIVATE/client.json"
+)
+```
+
+The optional argument `--lock-fd 3` waits on a cooperative Unix file lock
+on a regular file opened by the caller, for example with `3<"$QUEUE"` for an existing
+queue file. Use one lock only. A null wait means admission was outside
+the observer. Compare `MPX_CHECK_JOBS=1` with the usual setting at the same
+revision, on the same machine, reversing order on a second pair. Check
+the actual test counts, skips, worker counts and artifacts in both logs.
+
+- Keep make's exit status. Every timing boundary is informational. Missing,
+  repeated or out-of-order boundaries and failed lanes invalidate the
+  corresponding comparison.
+  Never publish a check from the JSON. An interruption can leave no report.
+- `initial_ns` plus the non-overlapping span lengths equals `elapsed_ns`.
+  These are local monotonic log receipt times sampled every 20 ms. Output
+  buffering, transport and host contention add uncertainty. Client snapshot
+  and source checks share one span. Parallel tests share a wall interval.
+  `overlapping_steps` holds receipt time, reported duration in ns (rounded
+  to tenths of a second) and success. Do not sum it into wall time.
+  `workers` records a reported batch limit. A null value means the
+  observer had no count. For Client record the lane limit separately
+  from the tested scheduler and local processor count. It can differ
+  from how many jobs were running at one time.
+- The transport interval includes setup, archive streaming and receipt.
+  Remote markers bound validation, compilation, tests, image and smoke
+  checks as observed here. They cannot measure remote CPU. Local child
+  CPU seconds and block operations cover the full job. Zero block counts
+  do not prove that no I/O occurred. Status publication is outside make.
+- Use an independent stopwatch around the same invocation. Include lock
+  wait and observer startup in that comparison. To remove instrumentation,
+  run the ordinary make target with `MPX_STAGE_CLOCK` unset.
 
 ## Reporting
 

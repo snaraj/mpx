@@ -514,6 +514,32 @@ fn deferred_hash_requires_boolean_prepare_and_tracks_only_its_generation() {
 }
 
 #[test]
+fn coarse_media_rechecks_the_requested_bytes_after_a_warm_read() {
+    let f = Fixture::new();
+    let original: Vec<u8> = (0..262_187).map(|i| (i % 251) as u8).collect();
+    f.put("track", &original);
+    let hash = sha256(&original);
+    let checks = crate::catalog::RangeChecks::default();
+    let read = |range| {
+        let file = fs::File::open(f.media.join("track")).unwrap();
+        checks.read(&file, &hash, original.len() as u64, range)
+    };
+    let boundary = 131_072;
+    let across = || read(boundary - 4..boundary + 4);
+    assert_eq!(across().unwrap(), original[131_068..131_076]);
+    assert_eq!(read(262_144..262_187).unwrap(), original[262_144..]);
+
+    let mut other = original.clone();
+    other[131_073] ^= 1;
+    f.put("track", &other);
+    assert_eq!(across(), Err("changed"));
+    assert_eq!(read(0..0), Err("changed"));
+    f.put("track", &original);
+    assert_eq!(across().unwrap(), original[131_068..131_076]);
+    assert!(read(0..0).unwrap().is_empty());
+}
+
+#[test]
 fn prepared_hash_rechecks_the_root_but_browsing_works_offline() {
     for defer in [false, true] {
         let f = Fixture::new();
