@@ -294,13 +294,14 @@ any short final block, before consuming the range.
 | missing, invalid or range | Correct the selection or input. |
 | busy or unavailable | Back off, preserve local state and check the source. |
 
-During a rescan, a new audio read, state query or playback command can
-return `changed` while another reader validates a replacement catalog.
-Discard the rejected request. Stop using buffered data for that attempt,
-then check the current session and recording before resuming. Never replay
-a queue edit automatically. A request already admitted on the previous
-snapshot can still finish. The first reader loading a new catalog can
-still wait for validation.
+A running server loads and checks a replacement catalog before the scan
+publishes it, so requests normally continue through a rescan. When the server
+could not get ready in time, a new audio read, state query or playback command
+can return `changed` while another reader validates the replacement, and the
+first reader waits for that validation. Discard the rejected request. Stop
+using buffered data for that attempt, then check the current session and
+recording before resuming. Never replay a queue edit automatically. A request
+already admitted on the previous snapshot can still finish.
 
 The existing [operator protocol](architecture.md) remains separate and
 unchanged. To reproduce the isolated grant and conflict tests, run the

@@ -37,6 +37,9 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         Mode::Published(pin) => Engine::open_published(&dir, pin)?,
         _ => Engine::open(&dir)?,
     };
+    if !matches!(mode, Mode::Published(_)) {
+        engine.stay_ready();
+    }
     let mut channel = Listener::new(
         &engine,
         &args[1],

@@ -18,10 +18,16 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+#[cfg(unix)]
+use std::{
+    sync::Weak,
+    time::{Duration, Instant},
+};
 pub mod display;
 const MAX_ART: usize = 8 << 20;
 const MAX_ROW: usize = 4 << 20;
 const MAGIC: &[u8] = b"MPXIDX02";
+const CATALOG: &str = "library.mpx";
 const BAD: &str = "invalid";
 pub fn string<'a>(v: &'a V, k: &str) -> Result<&'a str> {
     v.get(k).and_then(V::as_str).ok_or(BAD)
@@ -675,10 +681,11 @@ impl Index {
 impl Snapshot {
     fn read(
         dir: &Path,
+        name: &str,
         expected: Option<&str>,
         mut visit: impl FnMut(u64, usize, Arc<str>, &V, &V) -> Result<()>,
     ) -> Result<Self> {
-        let file = private_file(&dir.join("library.mpx"))?;
+        let file = private_file(&dir.join(name))?;
         let m = file.metadata().map_err(|_| IO)?;
         #[cfg(unix)]
         let initial = signature(&m);
@@ -785,9 +792,18 @@ impl Index {
         self.file.reader(&self.stamp)
     }
     fn read(dir: &Path, expected: Option<&str>) -> Result<Self> {
+        Self::load(dir, CATALOG, expected, || {})
+    }
+    fn load(
+        dir: &Path,
+        name: &str,
+        expected: Option<&str>,
+        mut pause: impl FnMut(),
+    ) -> Result<Self> {
         let mut rows = Vec::new();
         let mut vocab = Vocabulary::default();
-        let mut snapshot = Snapshot::read(dir, expected, |offset, seq, id, item, data| {
+        let mut snapshot = Snapshot::read(dir, name, expected, |offset, seq, id, item, data| {
+            pause();
             // Never consult a writable digest cache or prepare a missing
             // hash in a publisher-owned view.
             if expected.is_some() && !hex(string(data, "sha256")?, 64) {
@@ -1661,6 +1677,10 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
     subdir(&artdir)?;
     subdir(&dir.join("verified"))?;
     let _guard = lock(&artdir)?;
+    // An interrupted scan can leave a candidate behind. Remove it early, so
+    // that servers are ready for the next one.
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(dir.join(NEXT));
     if let Some(count) = crate::runtime::resume_catalog(dir, source)? {
         if defer {
             return Ok(count);
@@ -1672,7 +1692,7 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
     let mut folders = Vocabulary::default();
     let mut sidecars = HashMap::new();
     let mut high = 0;
-    let old = match Snapshot::read(dir, None, |offset, seq, id, item, data| {
+    let old = match Snapshot::read(dir, CATALOG, None, |offset, seq, id, item, data| {
         // Require the same projection fields as the reader, even on a no-op.
         string(item, "words")?;
         for field in SEARCH[..6].iter().copied().chain(["release"]) {
@@ -1724,12 +1744,11 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
     } else {
         None
     };
-    let check_inputs = |old: &Option<(File, String)>| {
+    let before = old_file.as_ref().map(|old| old.1.clone());
+    let check_inputs = || {
         Root::bind(source, Some(&media.id))?;
-        if let Some((file, expected)) = old {
-            if stamp(file)? != *expected
-                || stamp(&private_file(&dir.join("library.mpx"))?)? != *expected
-            {
+        if let Some(expected) = &before {
+            if stamp(&private_file(&dir.join(CATALOG))?)? != *expected {
                 return Err(CHANGED);
             }
         }
@@ -1758,7 +1777,7 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
             // but failed to sync its directory. Retry that barrier even when
             // no new snapshot needs to be written.
             let parent = state_fd(dir)?;
-            check_inputs(&scanner.old)?;
+            check_inputs()?;
             sync_catalog_dir(&parent)?;
             return Ok(scanner.reused);
         }
@@ -1770,7 +1789,7 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
         ("identity", media.id.clone().into()),
         ("root", source.to_str().ok_or(BAD)?.into()),
     ]);
-    crate::runtime::publish_catalog(dir, source, state.as_ref(), |out| {
+    let fill = |out: &mut File| {
         out.write_all(MAGIC).map_err(|_| IO)?;
         frame(out, header.stringify().as_bytes())?;
         let pos = out.stream_position().map_err(|_| IO)?;
@@ -1793,7 +1812,7 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
                 .absent
                 .insert(sha256(path.as_bytes()), (row.id.to_string(), row.seq));
         }
-        check_inputs(&scanner.old)?;
+        check_inputs()?;
         // Windows can refuse to replace an open file. Release this scanner's
         // reader only after the last frame and both identity checks. The
         // writer lock still spans publication.
@@ -1816,8 +1835,14 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
         out.seek(SeekFrom::Start(pos)).map_err(|_| IO)?;
         out.write_all(&(scanner.count as u64).to_le_bytes())
             .map_err(|_| IO)?;
+        // Readers now load this catalog next to their old one, perhaps in the
+        // same container. Do not hold the lookups of this scan meanwhile.
+        scanner.paths = HashMap::new();
+        scanner.sidecars = HashMap::new();
+        scanner.absent = HashMap::new();
         Ok(())
-    })?;
+    };
+    crate::runtime::publish_catalog(dir, source, state.as_ref(), fill, check_inputs)?;
     eprintln!(
         "{{\"event\":\"catalog_published\",\"catalog_count\":{},\"unchanged\":{},\"skipped\":{}}}",
         scanner.count, scanner.reused, scanner.skipped
@@ -1837,8 +1862,144 @@ pub(crate) enum ReadStep {
 
 pub struct Engine {
     dir: PathBuf,
-    current: Mutex<Arc<Index>>,
+    current: Arc<Mutex<Arc<Index>>>,
     loading: Mutex<()>,
+    #[cfg(unix)]
+    ahead: Arc<Ahead>,
+}
+/// Loads a waiting catalog while requests still use the published one.
+#[cfg(unix)]
+#[derive(Default)]
+struct Ahead {
+    next: Mutex<Option<Index>>,
+    retired: Mutex<Vec<Arc<Index>>>,
+}
+#[cfg(unix)]
+impl Ahead {
+    fn watch(ahead: &Weak<Self>, current: &Weak<Mutex<Arc<Index>>>, dir: &Path) {
+        let mut lock = None;
+        let mut tried: Option<(String, Instant)> = None;
+        while let (Some(ahead), Some(current)) = (ahead.upgrade(), current.upgrade()) {
+            let waiting = private_file(&dir.join(NEXT)).and_then(|f| stamp(&f)).ok();
+            let seen = tried.as_ref().map(|(stamp, _)| stamp);
+            if seen.is_some() && seen != waiting.as_ref() {
+                // It was published, or its scan failed. Without a request in
+                // between, the next scan would otherwise add a third index.
+                let _ = ahead.adopt(dir, &current);
+                ahead.keep(None);
+                tried = None;
+            }
+            ahead.free_unused();
+            // A scan that was interrupted never publishes its candidate.
+            let abandoned = tried.as_ref().is_some_and(|(_, at)| at.elapsed() > READERS);
+            match waiting {
+                Some(new) if tried.is_none() => {
+                    // An invalid candidate is refused again once published.
+                    ahead.keep(Index::load(dir, NEXT, None, pace()).ok());
+                    tried = Some((new, Instant::now()));
+                    lock = None;
+                }
+                Some(_) if !abandoned => {}
+                _ => {
+                    ahead.keep(None);
+                    if lock.is_none() {
+                        lock = crate::storage::reading(dir).ok();
+                    }
+                }
+            }
+            drop((ahead, current));
+            // The scan publishes as soon as every server has let go. Be ready
+            // for another one right after it.
+            std::thread::sleep(Duration::from_millis(match lock {
+                None if !abandoned => 10,
+                _ => 250,
+            }));
+        }
+    }
+    /// Take the index that was loaded and checked before this publication.
+    /// Its open file keeps the inode in use, and renaming a file changes only
+    /// its change time, the last part of a stamp. Any other difference needs a
+    /// complete load.
+    fn adopt(&self, dir: &Path, current: &Mutex<Arc<Index>>) -> Result<Option<Arc<Index>>> {
+        // Without the background work a request can still load the catalog.
+        let Ok(mut slot) = self.next.lock() else {
+            return Ok(None);
+        };
+        // Look again now. While this thread waited, another one may have taken
+        // it, or a newer catalog may have been published.
+        let seen = catalog_stamp(dir)?;
+        let old = Arc::clone(&*current.lock().map_err(|_| IO)?);
+        if old.stamp == seen {
+            return Ok(Some(old));
+        }
+        let file = |a: &str| a.rsplit_once('/').map(|v| v.0.to_owned());
+        let Some(mut next) = slot.take_if(|next| {
+            file(&next.stamp) == file(&seen)
+                && next.root == old.root
+                && next.identity == old.identity
+        }) else {
+            return Ok(None);
+        };
+        next.collection = crate::runtime::collection_label(dir, &seen, &next.identity).ok();
+        next.stamp = seen;
+        let next = Arc::new(next);
+        *current.lock().map_err(|_| IO)? = Arc::clone(&next);
+        if let Ok(mut retired) = self.retired.lock() {
+            retired.push(old);
+        }
+        Ok(Some(next))
+    }
+    /// The last holder of an index pays for freeing it, about 100 ms for
+    /// 100,000 rows on a small server. Never leave that to a request.
+    fn free_unused(&self) {
+        let unused = self.retired.lock().map(|mut all| {
+            let (unused, used) = std::mem::take(&mut *all)
+                .into_iter()
+                .partition::<Vec<_>, _>(|i| Arc::strong_count(i) == 1);
+            *all = used;
+            unused
+        });
+        for index in unused.into_iter().flatten().filter_map(Arc::into_inner) {
+            index.free();
+        }
+    }
+    fn keep(&self, index: Option<Index>) {
+        let old = self
+            .next
+            .lock()
+            .map(|mut next| std::mem::replace(&mut *next, index));
+        if let Ok(Some(old)) = old {
+            old.free();
+        }
+    }
+}
+#[cfg(unix)]
+impl Index {
+    fn free(self) {
+        let mut pause = pace();
+        self.rows.into_iter().for_each(|row| {
+            drop(row);
+            pause();
+        });
+        self.ids.into_iter().for_each(|id| {
+            drop(id);
+            pause();
+        });
+    }
+}
+/// Use at most a third of one processor. A container can have a small limit
+/// that its audio requests share with this work. Pauses are few, because a
+/// system can stretch each one for a process in the background.
+#[cfg(unix)]
+fn pace() -> impl FnMut() {
+    let mut since = Instant::now();
+    move || {
+        let busy = since.elapsed();
+        if busy >= Duration::from_millis(8) {
+            std::thread::sleep(busy * 2);
+            since = Instant::now();
+        }
+    }
 }
 impl Engine {
     pub fn open(dir: &Path) -> Result<Self> {
@@ -1851,9 +2012,24 @@ impl Engine {
         let index = Index::read(dir, expected)?;
         Ok(Self {
             dir: dir.into(),
-            current: Mutex::new(Arc::new(index)),
+            current: Arc::new(Mutex::new(Arc::new(index))),
             loading: Mutex::new(()),
+            #[cfg(unix)]
+            ahead: Arc::default(),
         })
+    }
+    /// For a process that keeps serving. Scans wait for it to load a new
+    /// catalog before they publish it. Without this, or on Windows, the first
+    /// request after a scan loads the catalog.
+    pub fn stay_ready(&self) {
+        #[cfg(unix)]
+        {
+            let (ahead, dir) = (Arc::downgrade(&self.ahead), self.dir.clone());
+            let current = Arc::downgrade(&self.current);
+            let _ = std::thread::Builder::new()
+                .name("catalog".into())
+                .spawn(move || Ahead::watch(&ahead, &current, &dir));
+        }
     }
     fn index(&self) -> Result<Arc<Index>> {
         self.active(false)
@@ -1867,6 +2043,10 @@ impl Engine {
         }
         if active.published {
             return Err(CHANGED);
+        }
+        #[cfg(unix)]
+        if let Some(next) = self.ahead.adopt(&self.dir, &self.current)? {
+            return Ok(next);
         }
         // A new request has already seen a different publication. The old
         // snapshot can still name removed recordings, even with a valid hash.
@@ -1883,6 +2063,9 @@ impl Engine {
             return Ok(old);
         }
         let next = Arc::new(Index::read(&self.dir, None)?);
+        // From this check on, nothing newer can be adopted and then lost.
+        #[cfg(unix)]
+        let _slot = self.ahead.next.lock();
         if old.root != next.root || old.identity != next.identity || stamp()? != next.stamp {
             return Err(CHANGED);
         }
@@ -2298,6 +2481,18 @@ impl Engine {
             .as_ref()
             .map(|_| ())
             .map_err(|e| *e)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn during_adoption<T>(&self, test: impl FnOnce() -> T) -> T {
+        let _slot = self.ahead.next.lock().unwrap();
+        test()
+    }
+    // (a catalog is loaded ahead, replaced indexes that are not freed yet)
+    #[cfg(unix)]
+    pub(crate) fn ahead(&self) -> (bool, usize) {
+        let next = self.ahead.next.lock().unwrap().is_some();
+        (next, self.ahead.retired.lock().unwrap().len())
     }
 
     // Model a second reader validating a replacement. Release the loader

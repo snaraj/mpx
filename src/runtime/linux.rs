@@ -364,6 +364,7 @@ impl Drop for Clients {
 
 fn serve(listener: UnixListener, dir: &Path, engine: Engine, activity: &Shared) -> io::Result<()> {
     let mut clients = Clients::default();
+    engine.stay_ready();
     let engine = Arc::new(engine);
     let monitor = Monitor::configure(
         std::env::var_os("MPX_OBSERVABILITY").as_deref(),
