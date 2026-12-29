@@ -1935,6 +1935,15 @@ pub(crate) struct RangeChecks(Mutex<Option<Arc<Checked>>>);
 
 #[cfg(unix)]
 impl RangeChecks {
+    #[cfg(test)]
+    pub(crate) fn assert_table_retained(&self, hash: &str, run: impl FnOnce()) {
+        let before = self.0.lock().unwrap().clone().unwrap();
+        assert_eq!(before.hash, hash);
+        run();
+        let after = self.0.lock().unwrap();
+        assert!(Arc::ptr_eq(&before, after.as_ref().unwrap()));
+    }
+
     // Preparation (an empty range) always rechecks the entire recording.
     // A warm read still verifies every overlapping block from this descriptor.
     pub(crate) fn read(
@@ -1951,12 +1960,16 @@ impl RangeChecks {
         {
             return Err(BAD);
         }
-        let cached = self
+        let retained = self
             .0
             .lock()
             .map_err(|_| IO)?
             .clone()
-            .filter(|c| !range.is_empty() && c.hash == hash && c.size == size);
+            .filter(|c| c.hash == hash && c.size == size);
+        // A repeat prepare must still hash every byte from this descriptor.
+        // Only the block table, already bound to that digest, can be reused.
+        let build_table = retained.is_none() && size <= 2 << 30;
+        let cached = retained.filter(|_| !range.is_empty());
         let mut whole = crate::codec::Sha256::new();
         let mut blocks = Vec::new();
         let mut result = Vec::with_capacity((range.end - range.start) as usize);
@@ -1977,8 +1990,7 @@ impl RangeChecks {
                 }
             } else {
                 whole.update(bytes);
-                // Above 2 GiB stream the check without retaining a table.
-                if size <= 2 << 30 {
+                if build_table {
                     blocks.push(sha256(bytes));
                 }
             }

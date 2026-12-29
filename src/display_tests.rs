@@ -900,3 +900,1736 @@ fn host_requires_fresh_approval_after_publication_outage() {
         ))
         .is_err());
 }
+
+use display::host::{Consent, Host, Rule};
+
+fn allow(peer: &Peer, challenge: &str, rows: &[Approval]) -> Consent {
+    Consent {
+        peer: peer.clone(),
+        challenge: challenge.into(),
+        expires: SystemTime::now() + Duration::from_secs(30),
+        rows: rows
+            .iter()
+            .map(|r| Rule {
+                track: r.track.clone(),
+                version: r.version.clone(),
+                cover: r.artwork.as_ref().map(|a| (a.origin, a.source.clone())),
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn publisher_checks_every_copy_before_presenting_a_text_or_image_slot() {
+    let f = Fixture::new();
+    f.put("a.flac", &flac(&["title=A"], true));
+    f.put("other/b.flac", &flac(&["title=B"], false));
+    f.put("other/cover.png", PNG);
+    f.put("c.flac", &flac(&["title=C"], false));
+    f.index(false, 3);
+    let (view, v, mut rows) = publisher(&f);
+    let peer = attached(&f, &v);
+    let keys: Vec<_> = rows
+        .iter()
+        .map(|r| (r.track.as_str(), r.version.as_str()))
+        .collect();
+    let candidates =
+        |keys: &[(&str, &str)]| view.candidates(&v.publication, &peer.generation, keys, || true);
+    assert!(candidates(&[]).is_err());
+    assert!(candidates(&[keys[0]; 2]).is_err());
+    assert!(candidates(&[(keys[0].0, &"f".repeat(64))]).is_err());
+    assert!(view
+        .candidates("", &peer.generation, &keys, || true)
+        .is_err());
+    assert!(view.candidates(&v.publication, "", &keys, || true).is_err());
+    let mut checks = 0;
+    assert!(view
+        .candidates(&v.publication, &peer.generation, &keys, || {
+            checks += 1;
+            checks <= keys.len() + 1
+        })
+        .is_err());
+    let inspected = candidates(&keys).unwrap();
+    let mut embedded = None;
+    let list = search(&f.open(), "");
+    let mut witnesses = Vec::new();
+    for (i, c) in inspected.into_iter().enumerate() {
+        let item = &items(&list)[i];
+        assert_eq!(c.track, text(item, "id"));
+        assert_eq!(c.version, text(item, "version"));
+        let origin = match text(item, "title") {
+            "A" => {
+                embedded = Some(i);
+                Some(Origin::Embedded)
+            }
+            "B" => Some(Origin::External),
+            "C" => None,
+            _ => panic!(),
+        };
+        assert!(c.cover == origin.map(|o| (o, sha256(PNG))));
+        witnesses.push(Witness {
+            track: c.track,
+            version: c.version,
+            cover: c.cover,
+        });
+        // The operator permits text only for A despite its prepared picture.
+        if origin == Some(Origin::External) {
+            rows[i].artwork = Some(cover(Origin::External));
+        }
+    }
+    let mut decodes = 0;
+    let store = view
+        .prepare_page(
+            &v.publication,
+            witnesses,
+            || true,
+            |_| {
+                decodes += 1;
+                Ok((1, 1, vec![12, 34, 56]))
+            },
+        )
+        .unwrap();
+    assert_eq!(decodes, 1);
+    assert!(store.descriptors()[embedded.unwrap()].artwork.is_some());
+    fs::rename(&f.media, f.root.join("detached")).unwrap();
+    fs::rename(f.state.join("art"), f.root.join("offline")).unwrap();
+    let mut host = Host::default();
+    rows.reverse();
+    let mut revoke = None;
+    let mut s = host
+        .open(
+            &store,
+            peer.clone(),
+            &[2, 1, 0],
+            v.deadline,
+            |challenge, stop| {
+                revoke = Some(stop);
+                Some(allow(&peer, challenge, &rows))
+            },
+        )
+        .unwrap();
+    let id = s.visit().clone();
+    let mut calls = 0;
+    for _ in 0..2 {
+        for (slot, row) in rows.iter().enumerate() {
+            s.present(&id, slot, |bound, n, doc, pixels| {
+                calls += 1;
+                assert!(bound == &id && n == slot);
+                let d = json::parse(doc).unwrap();
+                assert_eq!(text(&d, "track"), row.track);
+                assert_eq!(d.get("art") == Some(&V::Null), row.artwork.is_none());
+                assert_eq!(pixels, row.artwork.as_ref().map(|_| &[12, 34, 56][..]));
+                true
+            })
+            .unwrap();
+        }
+    }
+    assert_eq!(calls, 6);
+    revoke.unwrap().withdraw();
+    assert!(s.present(&id, 0, |_, _, _, _| panic!()).is_err());
+}
+
+#[test]
+fn host_consent_is_separate_exact_and_fails_closed() {
+    let f = Fixture::new();
+    f.put("a.flac", &flac(&["title=One"], true));
+    f.put("b.flac", &flac(&["title=One"], false));
+    f.index(false, 2);
+    let (view, v, mut rows) = publisher(&f);
+    let peer = attached(&f, &v);
+    let store = view
+        .prepare_page(
+            &v.publication,
+            rows.iter().map(|r| witness(r, Origin::Embedded)).collect(),
+            || true,
+            |_| Ok((1, 1, vec![12, 34, 56])),
+        )
+        .unwrap();
+    let art = store
+        .descriptors()
+        .iter()
+        .position(|r| r.artwork.is_some())
+        .unwrap();
+    rows[art].artwork = Some(cover(Origin::Embedded));
+    let mut host = Host::default();
+    assert!(host
+        .open(&store, peer.clone(), &[0; 17], v.deadline, |_, _| panic!())
+        .is_err());
+    for case in 0..12 {
+        assert!(
+            host.open(
+                &store,
+                peer.clone(),
+                &[0, 1],
+                v.deadline,
+                |challenge, stop| {
+                    let mut d = allow(&peer, challenge, &rows);
+                    match case {
+                        0 => return None,
+                        1 => d.peer.device.push('B'),
+                        2 => d.challenge.push('x'),
+                        3 => d.expires = SystemTime::UNIX_EPOCH,
+                        4 => d.rows.reverse(),
+                        5 => d.rows[art].version = "f".repeat(64),
+                        6 => d.rows[art].cover = Some((Origin::External, sha256(PNG))),
+                        7 => d.rows[art].cover = Some((Origin::Embedded, "a".repeat(64))),
+                        8 => d.rows[1 - art].cover = Some((Origin::Embedded, sha256(PNG))),
+                        9 => d.rows.truncate(1),
+                        10 => d.rows[art].track = rows[1 - art].track.clone(),
+                        _ => stop.withdraw(),
+                    }
+                    Some(d)
+                }
+            )
+            .is_err(),
+            "accepted case {case}"
+        );
+    }
+    let open = |host: &mut Host| {
+        host.open(&store, peer.clone(), &[0, 1], v.deadline, |c, _| {
+            Some(allow(&peer, c, &rows))
+        })
+        .unwrap()
+    };
+    let mut first = open(&mut host);
+    let old = first.visit().clone();
+    assert!(host
+        .open(&store, peer.clone(), &[0], v.deadline, |_, _| None)
+        .is_err());
+    assert!(first.present(&old, art, |_, _, _, _| panic!()).is_err());
+    let mut second = open(&mut host);
+    let now = second.visit().clone();
+    assert!(second.present(&old, art, |_, _, _, _| panic!()).is_err());
+    assert!(second.present(&now, art, |_, _, _, _| false).is_err());
+    assert!(second.present(&now, art, |_, _, _, _| panic!()).is_err());
+    let mut third = open(&mut host);
+    let id = third.visit().clone();
+    drop(second);
+    third.present(&id, art, |_, _, _, _| true).unwrap();
+    drop(host);
+    assert!(third.present(&id, art, |_, _, _, _| panic!()).is_err());
+}
+
+mod pager_checks {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn overlap_in_both_directions_and_page_limits() {
+        let f = Fixture::new();
+        for i in 0..17u8 {
+            f.put(&format!("d{i}/cover.png"), &[PNG, &[i]].concat());
+            let title = format!("title=Take{i:02}");
+            f.put(&format!("d{i}/s.flac"), &flac(&[&title], false));
+        }
+        let db = f.index(false, 17);
+        let (view, v, rows) = publisher(&f);
+        let list = search(&db, "");
+        let ids: Vec<u8> = items(&list)
+            .iter()
+            .zip(&rows)
+            .map(|(item, r)| {
+                assert_eq!(text(item, "id"), r.track);
+                text(item, "title")[4..].parse().unwrap()
+            })
+            .collect();
+        assert_eq!(ids.len(), 17);
+        let source = |i: usize| Witness {
+            track: rows[i].track.clone(),
+            version: rows[i].version.clone(),
+            cover: Some((Origin::External, sha256(&[PNG, &[ids[i]]].concat()))),
+        };
+        let calls = Cell::new(0);
+        let mut pager = view
+            .pager(
+                &v.publication,
+                || true,
+                |b| {
+                    calls.set(calls.get() + 1);
+                    Ok((1, 1, vec![*b.last().unwrap(), 2, 3]))
+                },
+            )
+            .unwrap();
+        for (turn, off) in [0, 1, 0].into_iter().enumerate() {
+            let w = (off..off + 16).map(&source).collect();
+            let store = pager.advance(w).unwrap();
+            assert_eq!(store.descriptors().len(), 16);
+            for (slot, desc) in store.descriptors().iter().enumerate() {
+                let i = off + slot;
+                assert_eq!(desc.track, rows[i].track);
+                assert_eq!(desc.version, rows[i].version);
+                let a = desc.artwork.as_ref().unwrap();
+                assert!(a.origin == Origin::External);
+                assert_eq!(a.source, sha256(&[PNG, &[ids[i]]].concat()));
+                assert_eq!(a.revision, sha256(&[ids[i], 2, 3]));
+            }
+            match turn {
+                0 => assert_eq!(calls.get(), 16),
+                1 => assert_eq!(calls.get(), 17),
+                _ => assert_eq!(calls.get(), 18),
+            }
+        }
+        assert!(view.pager("changed", || true, |_| panic!()).is_err());
+        assert!(view.pager(&v.publication, || false, |_| panic!()).is_err());
+        for invalid in [
+            Vec::new(),
+            (0..17).map(&source).collect(),
+            vec![source(0), source(0)],
+        ] {
+            let mut other = view
+                .pager(&v.publication, || true, |_| Ok((1, 1, vec![1, 2, 3])))
+                .unwrap();
+            assert!(other.advance(invalid).is_err());
+            assert!(other.advance(vec![source(0)]).is_err());
+        }
+        let mut stale = source(0);
+        stale.version = "0".repeat(64);
+        assert!(pager.advance(vec![stale]).is_err());
+    }
+
+    #[test]
+    fn shared_bytes_keep_separate_approvals_and_origins() {
+        let f = Fixture::new();
+        f.put("a.flac", &flac(&["title=Inside"], true));
+        f.put("d/b.flac", &flac(&["title=Outside"], false));
+        f.put("d/cover.png", PNG);
+        let db = f.index(false, 2);
+        let (view, v, rows) = publisher(&f);
+        let list = search(&db, "");
+        let inside = items(&list)
+            .iter()
+            .position(|i| text(i, "title") == "Inside")
+            .unwrap();
+        let embedded = &rows[inside];
+        let external = &rows[1 - inside];
+        let calls = Cell::new(0);
+        let mut pager = view
+            .pager(
+                &v.publication,
+                || true,
+                |b| {
+                    assert_eq!(b, PNG);
+                    calls.set(calls.get() + 1);
+                    Ok((1, 1, vec![12, 34, 56]))
+                },
+            )
+            .unwrap();
+        let seed = pager
+            .advance(vec![witness(embedded, Origin::Embedded)])
+            .unwrap();
+        assert!(seed.descriptors()[0].artwork == Some(cover(Origin::Embedded)));
+        let mut withheld = witness(embedded, Origin::Embedded);
+        withheld.cover = None;
+        let ready = pager
+            .advance(vec![witness(external, Origin::External), withheld])
+            .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(ready.descriptors()[0].artwork == Some(cover(Origin::External)));
+        assert!(ready.descriptors()[1].artwork.is_none());
+        let mut expected = (*external).clone();
+        expected.artwork = Some(cover(Origin::External));
+        let mut revoked = (*embedded).clone();
+        revoked.artwork = Some(cover(Origin::Embedded));
+        assert!(ready.approve(v.clone(), vec![revoked]).is_err());
+        {
+            let approved = vec![expected, (*embedded).clone()];
+            let (mut page, stop) = ready.approve(v.clone(), approved).unwrap();
+            page.preview(&v, 0, |p| assert_eq!(p.unwrap(), [12, 34, 56]))
+                .unwrap();
+            page.preview(&v, 1, |p| assert!(p.is_none())).unwrap();
+            stop.withdraw();
+            assert!(page.preview(&v, 0, |_| panic!()).is_err());
+        }
+        let wrong = pager
+            .advance(vec![witness(external, Origin::Embedded)])
+            .unwrap();
+        assert!(wrong.descriptors()[0].artwork.is_none());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn fresh_source_checks_and_repair_even_after_a_hit() {
+        let f = Fixture::new();
+        f.put("a.flac", &flac(&["title=A"], true));
+        f.index(false, 1);
+        let (view, v, rows) = publisher(&f);
+        let next = || vec![witness(&rows[0], Origin::Embedded)];
+        let calls = Cell::new(0);
+        let mut pager = view
+            .pager(
+                &v.publication,
+                || true,
+                |b| {
+                    assert_eq!(b, PNG);
+                    calls.set(calls.get() + 1);
+                    match calls.get() {
+                        1 => Err("declined"),
+                        2 => Ok((1, 1, vec![12, 34])),
+                        _ => Ok((1, 1, vec![12, 34, 56])),
+                    }
+                },
+            )
+            .unwrap();
+        for expected in [false, false, true, true] {
+            let store = pager.advance(next()).unwrap();
+            assert_eq!(store.descriptors()[0].artwork.is_some(), expected);
+        }
+        assert_eq!(calls.get(), 3);
+        let path = f.state.join("art").join(sha256(PNG));
+        let mut altered = PNG.to_vec();
+        *altered.last_mut().unwrap() ^= 1;
+        for bad in [Some(altered), Some(vec![0; (2 << 20) + 1]), None] {
+            match bad {
+                Some(bytes) => storage::store(&path, &bytes).unwrap(),
+                None => fs::remove_file(&path).unwrap(),
+            }
+            let before = calls.get();
+            let missing = pager.advance(next()).unwrap();
+            assert!(missing.descriptors()[0].artwork.is_none());
+            assert_eq!(calls.get(), before);
+            storage::store(&path, PNG).unwrap();
+            let repaired = pager.advance(next()).unwrap();
+            assert!(repaired.descriptors()[0].artwork == Some(cover(Origin::Embedded)));
+            assert_eq!(calls.get(), before + 1);
+        }
+    }
+
+    #[test]
+    fn expired_warm_page_and_retired_pager_never_resume() {
+        let f = Fixture::new();
+        f.put("a.flac", &flac(&["title=A"], true));
+        f.index(false, 1);
+        let (view, v, rows) = publisher(&f);
+        let next = || vec![witness(&rows[0], Origin::Embedded)];
+        for explicit in [false, true] {
+            let tick = Cell::new(0);
+            let calls = Cell::new(0);
+            let mut pager = view
+                .pager(
+                    &v.publication,
+                    || tick.get() < 1,
+                    |_| {
+                        calls.set(calls.get() + 1);
+                        Ok((1, 1, vec![12, 34, 56]))
+                    },
+                )
+                .unwrap();
+            assert!(pager.advance(next()).unwrap().descriptors()[0]
+                .artwork
+                .is_some());
+            if explicit {
+                pager.retire();
+            } else {
+                tick.set(1);
+            }
+            assert!(pager.advance(next()).is_err());
+            tick.set(0);
+            assert!(pager.advance(next()).is_err());
+            assert_eq!(calls.get(), 1);
+        }
+    }
+
+    #[test]
+    fn cancellation_during_decode_cannot_seed_or_revive() {
+        let f = Fixture::new();
+        f.put("a.flac", &flac(&["title=A"], true));
+        f.index(false, 1);
+        let (view, v, rows) = publisher(&f);
+        let next = || vec![witness(&rows[0], Origin::Embedded)];
+        let live = Cell::new(true);
+        let calls = Cell::new(0);
+        let mut pager = view
+            .pager(
+                &v.publication,
+                || live.get(),
+                |_| {
+                    calls.set(calls.get() + 1);
+                    live.set(false);
+                    Ok((1, 1, vec![12, 34, 56]))
+                },
+            )
+            .unwrap();
+        assert!(pager.advance(next()).is_err());
+        assert_eq!(calls.get(), 1);
+        live.set(true);
+        assert!(pager.advance(next()).is_err());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn publication_outage_is_permanent_for_warm_pager() {
+        let f = Fixture::new();
+        f.put("a.flac", &flac(&["title=A"], true));
+        f.index(false, 1);
+        let (view, v, rows) = publisher(&f);
+        let next = || vec![witness(&rows[0], Origin::Embedded)];
+        let mut pager = view
+            .pager(&v.publication, || true, |_| Ok((1, 1, vec![12, 34, 56])))
+            .unwrap();
+        assert!(pager.advance(next()).unwrap().descriptors()[0]
+            .artwork
+            .is_some());
+        let inactive = f.root.join("inactive");
+        fs::rename(&f.state, &inactive).unwrap();
+        assert!(pager.advance(next()).is_err());
+        fs::rename(&inactive, &f.state).unwrap();
+        assert!(pager.advance(next()).is_err());
+    }
+}
+
+use crate::display::issuer::album::{AlbumDecision, Group};
+
+const FRONT: Option<(Origin, &[u8])> = Some((Origin::Embedded, PNG));
+
+struct AlbumTrial<'a> {
+    files: Fixture,
+    store: display::store::Store<'a>,
+    peer: Peer,
+    cutoff: Instant,
+}
+
+// One-based file numbers. The final file can have a distinct cover or none.
+// Deliberately normalize all sources to identical RGB to expose unsafe reuse.
+fn album_trial(
+    count: usize,
+    prepared: usize,
+    changes: &[(usize, &str)],
+    last: Option<(Origin, &[u8])>,
+    check: impl FnOnce(AlbumTrial<'_>),
+) {
+    let files = Fixture::new();
+    let mut sources = Vec::new();
+    for n in 1..=count {
+        let number = format!("tracknumber={n}");
+        let mut tags: Vec<&str> = vec![
+            "album=One",
+            "albumartist=Band",
+            "edition=First",
+            "version=Mono",
+            "date=2001-04-15",
+            "discnumber=1",
+            &number,
+        ];
+        let edits = changes
+            .iter()
+            .filter(|(row, _)| *row == n)
+            .map(|(_, tag)| *tag);
+        tags.retain(|tag| {
+            !edits
+                .clone()
+                .any(|edit| edit.split('=').next() == tag.split('=').next())
+        });
+        tags.extend(edits.filter(|edit| !edit.ends_with('=')));
+        let source = if n == count { last } else { FRONT };
+        let mut bytes = flac(&tags, matches!(source, Some((Origin::Embedded, _))));
+        match source {
+            Some((Origin::External, image)) => files.put("cover.png", image),
+            Some((Origin::Embedded, image)) => {
+                let start = bytes.len() - PNG.len();
+                assert_eq!(&bytes[start..], PNG);
+                bytes[start..].copy_from_slice(image);
+            }
+            None => {}
+        }
+        files.put(&format!("{n:02}.flac"), &bytes);
+        sources.push(source.map(|(origin, image)| (origin, sha256(image))));
+    }
+    files.index(false, count);
+    let (view, v, rows) = publisher(&files);
+    let peer = attached(&files, &v);
+    let inputs = rows
+        .into_iter()
+        .zip(&sources)
+        .take(prepared)
+        .map(|(row, source)| Witness {
+            track: row.track,
+            version: row.version,
+            cover: source.clone(),
+        })
+        .collect();
+    let store = view
+        .prepare_page(
+            &v.publication,
+            inputs,
+            || true,
+            |_| Ok((1, 1, vec![12, 34, 56])),
+        )
+        .unwrap();
+    assert_eq!(store.descriptors().len(), prepared);
+    for (row, source) in store.descriptors().iter().zip(sources) {
+        assert!(row.artwork.as_ref().map(|a| (a.origin, a.source.clone())) == source);
+    }
+    check(AlbumTrial {
+        files,
+        store,
+        peer,
+        cutoff: v.deadline,
+    });
+}
+
+fn group(members: u16, representative: usize) -> Group {
+    Group {
+        members,
+        representative,
+    }
+}
+
+impl AlbumTrial<'_> {
+    fn request(
+        &self,
+        owner: &mut Issuer,
+        slots: &[usize],
+        groups: Vec<Group>,
+    ) -> (Pending<'_>, display::Withdrawal, AlbumDecision) {
+        let (pending, stop) = owner
+            .begin(&self.store, self.peer.clone(), slots, self.cutoff)
+            .unwrap();
+        let rows: Vec<_> = slots
+            .iter()
+            .map(|&i| self.store.descriptors()[i].clone())
+            .collect();
+        let page = consent(&pending, &self.peer, &rows);
+        (pending, stop, AlbumDecision { page, groups })
+    }
+
+    // Observe every row, including non-nominees and warm reads. No inferred
+    // image may leak into a text-only row or change its individual rights.
+    fn expect(
+        &self,
+        slots: &[usize],
+        groups: Vec<Group>,
+        narrow: Option<usize>,
+        masks: &[Option<u16>],
+    ) {
+        assert_eq!(slots.len(), masks.len());
+        let mut owner = Issuer::default();
+        let (pending, _, mut d) = self.request(&mut owner, slots, groups);
+        if let Some(i) = narrow {
+            d.page.rows[i].artwork = None;
+        }
+        let rows = d.page.rows.clone();
+        let (v, mut page) = pending.admit_albums(d).unwrap();
+        let mut calls = 0;
+        for (i, row) in rows.iter().enumerate() {
+            page.metadata(&v, i, |s| {
+                let doc = json::parse(s).unwrap();
+                assert_eq!(text(&doc, "track"), row.track);
+                assert_eq!(doc.get("art") == Some(&V::Null), row.artwork.is_none());
+                calls += 1;
+            })
+            .unwrap();
+            for _ in 0..2 {
+                page.preview(&v, i, |pixels, members| {
+                    assert_eq!(pixels, row.artwork.as_ref().map(|_| &[12u8, 34, 56][..]));
+                    assert_eq!(members, masks[i], "page slot {i}");
+                    calls += 1;
+                    true
+                })
+                .unwrap();
+            }
+        }
+        assert_eq!(calls, 3 * slots.len());
+    }
+}
+
+#[test]
+fn album_page_masks_follow_visible_order_without_lending_pixels() {
+    album_trial(3, 3, &[], None, |t| {
+        fs::rename(&t.files.media, t.files.root.join("offline")).unwrap();
+        fs::rename(t.files.state.join("art"), t.files.root.join("detached")).unwrap();
+        t.expect(&[0, 1, 2], vec![group(7, 0)], None, &[Some(7), None, None]);
+        t.expect(&[2, 1, 0], vec![group(7, 2)], None, &[None, None, Some(7)]);
+        t.expect(&[0, 1, 2], vec![group(7, 2)], None, &[None; 3]);
+        t.expect(&[0, 1, 2], vec![group(7, 0)], Some(0), &[None; 3]);
+        t.expect(&[0, 1, 2], vec![group(7, 0)], Some(1), &[None; 3]);
+    });
+}
+
+#[test]
+fn album_page_separates_duplicate_labels_and_disjoint_editions() {
+    album_trial(
+        4,
+        4,
+        &[(3, "edition=Second"), (4, "edition=Second")],
+        FRONT,
+        |t| {
+            let slots = [3, 1, 2, 0];
+            t.expect(
+                &slots,
+                vec![group(5, 0), group(10, 3)],
+                None,
+                &[Some(5), None, None, Some(10)],
+            );
+            t.expect(
+                &slots,
+                vec![group(5, 0), group(10, 3)],
+                Some(2),
+                &[None, None, None, Some(10)],
+            );
+            t.expect(&slots, vec![group(15, 0)], None, &[None; 4]);
+        },
+    );
+    // Identical declared edition and image in separate directories. Even
+    // the two release counts happen to equal the size of each crossed pair.
+    let files = Fixture::new();
+    for (n, folder) in ["a", "a", "b", "b"].iter().enumerate() {
+        files.put(
+            &format!("{folder}/{n}.flac"),
+            &flac(
+                &[
+                    "album=One",
+                    "albumartist=Band",
+                    "edition=First",
+                    "date=2001-04-15",
+                    &format!("tracknumber={}", n + 1),
+                ],
+                true,
+            ),
+        );
+    }
+    files.index(false, 4);
+    let (view, v, rows) = publisher(&files);
+    let peer = attached(&files, &v);
+    let sources = rows.iter().map(|r| witness(r, Origin::Embedded)).collect();
+    let store = view
+        .prepare_page(
+            &v.publication,
+            sources,
+            || true,
+            |_| Ok((1, 1, vec![12, 34, 56])),
+        )
+        .unwrap();
+    let t = AlbumTrial {
+        files,
+        store,
+        peer,
+        cutoff: v.deadline,
+    };
+    assert!(t.store.descriptors().iter().all(|r| r.artwork.is_some()));
+    t.expect(
+        &[0, 2, 1, 3],
+        vec![group(3, 0), group(12, 2)],
+        None,
+        &[None; 4],
+    );
+}
+
+#[test]
+fn album_page_counts_the_full_publication_including_unprepared_rows() {
+    let slots: Vec<_> = (0..16).rev().collect();
+    for count in [16, 17] {
+        album_trial(count, 16, &[], FRONT, |t| {
+            let mut masks = [None; 16];
+            if count == 16 {
+                masks[15] = Some(u16::MAX);
+            }
+            assert_eq!(t.store.counted_release(0), 0);
+            t.expect(&slots, vec![group(u16::MAX, 15)], None, &masks);
+            assert_eq!(t.store.counted_release(0), count as u8);
+            assert_eq!(t.store.counted_release(15), 0);
+            t.expect(&slots, vec![group(u16::MAX, 15)], None, &masks);
+            t.expect(&[0, 1], vec![group(3, 0)], None, &[None; 2]);
+            t.expect(&slots, vec![group(u16::MAX, 15)], Some(1), &[None; 16]);
+        });
+    }
+    album_trial(4, 4, &[], FRONT, |t| {
+        t.expect(
+            &[0, 1, 2, 3],
+            vec![group(3, 0), group(12, 2)],
+            None,
+            &[None; 4],
+        );
+        t.expect(&[3, 1], vec![group(3, 0)], None, &[None; 2]);
+    });
+}
+
+#[test]
+fn album_page_rejects_competing_sources_and_mixed_provenance() {
+    let other = b"\x89PNG\r\n\x1a\nmetadatb";
+    for source in [(Origin::Embedded, &other[..]), (Origin::External, PNG)] {
+        album_trial(2, 2, &[], Some(source), |t| {
+            t.expect(&[0, 1], vec![group(3, 0)], None, &[None; 2]);
+        });
+    }
+}
+
+#[test]
+fn album_page_refuses_ambiguous_raw_edition_and_track_evidence() {
+    // Separate discs may declare different totals. The publication need
+    // not contain every track sold on the original release.
+    let change = [
+        (1, "tracknumber=1/12"),
+        (1, "totaltracks=12"),
+        (1, "discnumber=1/2"),
+        (2, "tracknumber=1/5"),
+        (2, "discnumber=2/2"),
+    ];
+    album_trial(2, 2, &change, FRONT, |t| {
+        t.expect(&[0, 1], vec![group(3, 1)], None, &[None, Some(3)]);
+    });
+    for changes in [
+        &[(1, "tracknumber=1/2"), (2, "tracknumber=2/3")][..],
+        &[(1, "discnumber=1/1"), (2, "discnumber=1/2")],
+        &[(1, "tracknumber=1/2"), (2, "tracknumber=3")],
+        &[(1, "tracknumber=1/1")],
+        &[(1, "tracknumber=1/1"), (2, "tracknumber=")],
+        &[(2, "tracktotal=1")],
+        &[(2, "tracknumber=2/3"), (2, "totaltracks=4")],
+        &[(1, "discnumber=1/1"), (2, "discnumber=2")],
+        &[(2, "totaldiscs=0")],
+        &[(2, "version=Stereo")],
+        &[(2, "date=2001-04-16")],
+        &[(2, "tracknumber=1")],
+        &[(2, "tracknumber=2"), (2, "track=1")],
+        &[(2, "disc=2")],
+        &[(2, "albumartist=Band"), (2, "albumartist=Guest")],
+        &[(2, "catalognumber=X"), (2, "catalog_number=Y")],
+        &[(1, "albumartist="), (2, "albumartist=")],
+    ] {
+        album_trial(2, 2, changes, FRONT, |t| {
+            t.expect(&[0, 1], vec![group(3, 0)], None, &[None; 2]);
+        });
+    }
+}
+
+#[test]
+fn album_page_rejects_invalid_masks_and_stale_decisions_as_a_unit() {
+    album_trial(17, 17, &[], FRONT, |t| {
+        let mut owner = Issuer::default();
+        let all: Vec<_> = (0..17).collect();
+        let (p, _, d) = t.request(&mut owner, &all, vec![group(u16::MAX, 0)]);
+        assert!(p.admit_albums(d).is_err());
+        for groups in [
+            vec![],
+            vec![group(0, 0)],
+            vec![group(11, 0)],
+            vec![group(3, 2)],
+            vec![group(7, usize::MAX)],
+            vec![group(3, 0), group(6, 2)],
+        ] {
+            let (p, _, d) = t.request(&mut owner, &[0, 1, 2], groups);
+            assert!(p.admit_albums(d).is_err());
+        }
+    });
+    album_trial(2, 2, &[], FRONT, |t| {
+        let mut owner = Issuer::default();
+        for case in 0..8 {
+            let (p, stop, mut d) = t.request(&mut owner, &[1, 0], vec![group(3, 1)]);
+            match case {
+                0 => d.page.challenge.push('x'),
+                1 => d.page.expires = SystemTime::UNIX_EPOCH,
+                2 => d.page.peer.device.push('x'),
+                3 => d.page.rows.swap(0, 1),
+                4 => d.page.rows[0].version = "0".repeat(64),
+                5 => d.page.rows[1].artwork = Some(cover(Origin::External)),
+                6 => d.page.expires = SystemTime::now() + Duration::from_secs(900),
+                _ => stop.withdraw(),
+            }
+            assert!(p.admit_albums(d).is_err(), "decision {case}");
+        }
+    });
+    // An alias collision that invalidates the underlying disclosure cannot
+    // be downgraded to a successful individual page.
+    album_trial(2, 2, &[(2, "album_artist=Other")], FRONT, |t| {
+        let mut owner = Issuer::default();
+        let (p, _, d) = t.request(&mut owner, &[0, 1], vec![group(3, 0)]);
+        assert!(p.admit_albums(d).is_err());
+    });
+}
+
+#[test]
+fn album_page_retires_warm_masks_on_refusal_withdrawal_and_replacement() {
+    album_trial(2, 2, &[], FRONT, |t| {
+        let mut owner = Issuer::default();
+        let begin = |owner: &mut Issuer| t.request(owner, &[1, 0], vec![group(3, 1)]);
+        let (pending, _, d) = begin(&mut owner);
+        let (old, mut stale) = pending.admit_albums(d).unwrap();
+        stale
+            .preview(&old, 1, |_, mask| {
+                assert_eq!(mask, Some(3));
+                true
+            })
+            .unwrap();
+        for reason in 0..3 {
+            let (p, stop, d) = begin(&mut owner);
+            let (v, mut page) = p.admit_albums(d).unwrap();
+            assert!(stale.preview(&old, 1, |_, _| panic!()).is_err());
+            assert!(page.preview(&old, 1, |_, _| panic!()).is_err());
+            assert!(page.metadata(&old, 0, |_| panic!()).is_err());
+            let mut called = false;
+            let result = page.preview(&v, 1, |pixels, mask| {
+                called = true;
+                assert_eq!(pixels.unwrap(), [12, 34, 56]);
+                assert_eq!(mask, Some(3));
+                reason != 0
+            });
+            assert!(called);
+            if reason == 0 {
+                assert!(result.is_err());
+            } else {
+                result.unwrap();
+                if reason == 1 {
+                    stop.withdraw();
+                } else {
+                    let file = t.files.state.join("library.mpx");
+                    storage::store(&file, &fs::read(&file).unwrap()).unwrap();
+                }
+            }
+            assert!(page.preview(&v, 1, |_, _| panic!()).is_err());
+            assert!(page.metadata(&v, 0, |_| panic!()).is_err());
+        }
+    });
+}
+
+mod large_editions {
+    use super::*;
+    use crate::display::issuer::album::{EditionDecision, Member};
+
+    // Use every generated identity, including ones outside the prepared store.
+    // The ordinary publisher helper's default search page stops at 48 rows.
+    // Cover decisions come from the fixture plan, never from preview bytes.
+    fn table(trial: &AlbumTrial<'_>, count: usize, last: Option<(Origin, &[u8])>) -> Vec<Member> {
+        assert!((1..=200).contains(&count));
+        let db = trial.files.open();
+        assert_eq!(db.catalog_generation().unwrap(), trial.peer.generation);
+        let all = db
+            .request(&object([
+                ("op", "search".into()),
+                ("limit", 200usize.into()),
+            ]))
+            .unwrap();
+        assert_eq!(items(&all).len(), count);
+        assert!(all.get("next") == Some(&V::Null));
+        items(&all)
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let source = if i + 1 == count { last } else { FRONT };
+                assert_eq!(text(row, "catalog_generation"), trial.peer.generation);
+                Member {
+                    track: text(row, "id").into(),
+                    version: text(row, "version").into(),
+                    cover: source.map(|(o, b)| (o, sha256(b))),
+                }
+            })
+            .collect()
+    }
+
+    fn request<'s>(
+        trial: &'s AlbumTrial<'_>,
+        issuer: &mut Issuer,
+        slots: &[usize],
+        records: &[Member],
+        representative: usize,
+    ) -> (Pending<'s>, display::Withdrawal, EditionDecision) {
+        let (pending, stop, visible) = trial.request(issuer, slots, Vec::new());
+        let decision = EditionDecision {
+            page: visible.page,
+            records: records.iter().rev().cloned().collect(),
+            representative,
+        };
+        (pending, stop, decision)
+    }
+
+    fn expect(trial: &AlbumTrial<'_>, slots: &[usize], records: &[Member], representative: usize) {
+        let mut issuer = Issuer::default();
+        let (pending, _, d) = request(trial, &mut issuer, slots, records, representative);
+        let approved = d.page.rows.clone();
+        let (visit, mut page) = pending.admit_edition(d).unwrap();
+        let mut calls = 0;
+        for (i, row) in approved.iter().enumerate() {
+            page.metadata(&visit, i, |document| {
+                let doc = json::parse(document).unwrap();
+                assert_eq!(text(&doc, "track"), row.track);
+                assert_eq!(text(&doc, "version"), row.version);
+                assert_eq!(doc.get("art") == Some(&V::Null), row.artwork.is_none());
+                calls += 1;
+            })
+            .unwrap();
+            for _ in 0..2 {
+                page.preview(&visit, i, |pixels, complete| {
+                    assert_eq!(pixels, row.artwork.as_ref().map(|_| &[12u8, 34, 56][..]));
+                    assert_eq!(complete, (i == representative).then_some(records.len()));
+                    calls += 1;
+                    true
+                })
+                .unwrap();
+            }
+        }
+        assert_eq!(calls, slots.len() * 3);
+        assert!(page.metadata(&visit, slots.len(), |_| panic!()).is_err());
+        assert!(page.preview(&visit, slots.len(), |_, _| panic!()).is_err());
+    }
+
+    #[test]
+    fn large_edition_visible_count_never_limits_authorized_membership() {
+        for count in [17usize, 32, 33, 113] {
+            // The same position is valid on different discs. Use explicit
+            // totals too, including a short final disc. Filename order need
+            // not coincide with disc order for the three-digit fixture.
+            let edits: Vec<_> = (1..=count)
+                .flat_map(|n| {
+                    let disc = (n - 1) / 16 + 1;
+                    let track = (n - 1) % 16 + 1;
+                    let total = (count - (disc - 1) * 16).min(16);
+                    [
+                        (n, format!("discnumber={disc}/{}", count.div_ceil(16))),
+                        (n, format!("tracknumber={track}/{total}")),
+                    ]
+                })
+                .collect();
+            let changes: Vec<_> = edits.iter().map(|(n, s)| (*n, s.as_str())).collect();
+            album_trial(count, 16, &changes, FRONT, |t| {
+                let rows = table(&t, count, FRONT);
+                fs::rename(&t.files.media, t.files.root.join("offline")).unwrap();
+                let slots: Vec<_> = (0..16).rev().collect();
+                expect(&t, &slots, &rows, 15);
+                expect(&t, &[7], &rows, 0);
+                expect(&t, &[9, 2, 15], &rows, 1);
+                // The old mask-only decision may never claim the missing
+                // members, even though all visible pictures match.
+                t.expect(&slots, vec![group(u16::MAX, 15)], None, &[None; 16]);
+            });
+        }
+    }
+
+    #[test]
+    fn large_edition_split_approval_does_not_accumulate_across_visits() {
+        album_trial(32, 32, &[], FRONT, |t| {
+            let rows = table(&t, 32, FRONT);
+            fs::rename(&t.files.media, t.files.root.join("offline")).unwrap();
+            let mut issuer = Issuer::default();
+            let left: Vec<_> = (0..16).collect();
+            let right: Vec<_> = (16..32).rev().collect();
+            for (slots, partial) in [(&left, &rows[..16]), (&right, &rows[16..])] {
+                let (p, _, d) = request(&t, &mut issuer, slots, partial, 0);
+                assert!(p.admit_edition(d).is_err());
+            }
+            let (p, first_stop, d) = request(&t, &mut issuer, &left, &rows, 0);
+            let (old, mut first) = p.admit_edition(d).unwrap();
+            first
+                .preview(&old, 0, |pixels, n| {
+                    assert_eq!(pixels.unwrap(), [12, 34, 56]);
+                    assert_eq!(n, Some(32usize));
+                    true
+                })
+                .unwrap();
+
+            let (p, _, mut stale) = request(&t, &mut issuer, &right, &rows, 8);
+            stale.page.challenge = old.visit.clone();
+            assert!(p.admit_edition(stale).is_err());
+            assert!(first.preview(&old, 0, |_, _| panic!()).is_err());
+
+            let (p, stop, d) = request(&t, &mut issuer, &right, &rows, 8);
+            let (visit, mut second) = p.admit_edition(d).unwrap();
+            first_stop.withdraw();
+            assert!(second.metadata(&old, 0, |_| panic!()).is_err());
+            second
+                .preview(&visit, 8, |pixels, n| {
+                    assert_eq!(pixels.unwrap(), [12, 34, 56]);
+                    assert_eq!(n, Some(32usize));
+                    true
+                })
+                .unwrap();
+            stop.withdraw();
+            assert!(second.preview(&visit, 8, |_, _| panic!()).is_err());
+            assert!(second.metadata(&visit, 0, |_| panic!()).is_err());
+        });
+    }
+
+    #[test]
+    fn large_edition_missing_source_is_explicit_and_cannot_borrow_a_front() {
+        album_trial(17, 17, &[], None, |t| {
+            let rows = table(&t, 17, None);
+            assert!(rows[16].cover.is_none());
+            fs::rename(&t.files.media, t.files.root.join("offline")).unwrap();
+            expect(&t, &[16, 1, 0], &rows, 1);
+            expect(&t, &[0], &rows, 0);
+            let mut issuer = Issuer::default();
+            let (p, _, d) = request(&t, &mut issuer, &[16, 1, 0], &rows, 0);
+            assert!(p.admit_edition(d).is_err());
+            let (p, _, mut d) = request(&t, &mut issuer, &[0], &rows, 0);
+            // The first decision member is the last catalog recording.
+            d.records[0].cover = Some((Origin::Embedded, sha256(PNG)));
+            assert!(p.admit_edition(d).is_err());
+        });
+    }
+
+    #[test]
+    fn large_edition_rejects_competing_hidden_art_even_with_equal_normalized_pixels() {
+        let other = b"\x89PNG\r\n\x1a\nmetadatb";
+        for last in [(Origin::Embedded, &other[..]), (Origin::External, PNG)] {
+            album_trial(17, 17, &[], Some(last), |t| {
+                let rows = table(&t, 17, Some(last));
+                let images = t.store.descriptors();
+                let a = images[0].artwork.as_ref().unwrap();
+                let b = images[16].artwork.as_ref().unwrap();
+                assert_eq!(a.revision, b.revision);
+                assert!(a.origin != b.origin || a.source != b.source);
+                fs::rename(&t.files.media, t.files.root.join("offline")).unwrap();
+                for slots in [&[0, 1][..], &[16, 1][..]] {
+                    let mut issuer = Issuer::default();
+                    let (p, _, d) = request(&t, &mut issuer, slots, &rows, 0);
+                    assert!(p.admit_edition(d).is_err());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn large_edition_rechecks_hidden_raw_labels_positions_and_release() {
+        for changes in [
+            &[(33, "version=Stereo")][..],
+            &[(33, "date=2001-04-16")],
+            &[(33, "catalognumber=X"), (33, "catalog_number=Y")],
+            &[(33, "tracknumber=1")],
+            &[(33, "discnumber=0")],
+            &[(33, "tracknumber=8/7")],
+            &[(33, "disc=2")],
+            &[(33, "albumartist=Guest")],
+            &[(33, "edition=Second")],
+            &[(33, "musicbrainz_albumid=Other")],
+        ] {
+            album_trial(33, 2, changes, FRONT, |t| {
+                let rows = table(&t, 33, FRONT);
+                fs::rename(&t.files.media, t.files.root.join("offline")).unwrap();
+                let mut issuer = Issuer::default();
+                let (p, _, d) = request(&t, &mut issuer, &[1, 0], &rows, 1);
+                assert!(p.admit_edition(d).is_err());
+            });
+        }
+    }
+
+    #[test]
+    fn large_edition_exact_count_cannot_substitute_a_different_release() {
+        // Same album, artist, edition, date, source, normalized RGB and
+        // distinct positions. Only the folder separates the two releases.
+        let files = Fixture::new();
+        for n in 1..=18 {
+            let folder = if n <= 17 { "a" } else { "b" };
+            files.put(
+                &format!("{folder}/{n:02}.flac"),
+                &flac(
+                    &[
+                        "album=One",
+                        "albumartist=Band",
+                        "edition=First",
+                        "date=2001-04-15",
+                        &format!("tracknumber={n}"),
+                    ],
+                    true,
+                ),
+            );
+        }
+        files.index(false, 18);
+        let (view, v, rows) = publisher(&files);
+        let peer = attached(&files, &v);
+        assert_eq!(rows.len(), 18);
+        let store = view
+            .prepare_page(
+                &v.publication,
+                rows.iter().map(|r| witness(r, Origin::Embedded)).collect(),
+                || true,
+                |_| Ok((1, 1, vec![12, 34, 56])),
+            )
+            .unwrap();
+        let t = AlbumTrial {
+            files,
+            store,
+            peer,
+            cutoff: v.deadline,
+        };
+        let records = table(&t, 18, FRONT);
+        fs::rename(&t.files.media, t.files.root.join("offline")).unwrap();
+        expect(&t, &[3, 7], &records[..17], 1);
+        let mut issuer = Issuer::default();
+        let (p, _, mut d) = request(&t, &mut issuer, &[3, 7], &records[..17], 1);
+        d.records[1] = records[17].clone();
+        assert!(p.admit_edition(d).is_err());
+        // A valid complete roster cannot grant the visible 18th row.
+        let (p, _, d) = request(&t, &mut issuer, &[17], &records[..17], 0);
+        assert!(p.admit_edition(d).is_err());
+    }
+
+    #[test]
+    fn large_edition_rejects_incomplete_competing_and_expired_decisions() {
+        album_trial(33, 17, &[], FRONT, |t| {
+            let rows = table(&t, 33, FRONT);
+            fs::rename(&t.files.media, t.files.root.join("offline")).unwrap();
+            let mut issuer = Issuer::default();
+            let too_many: Vec<_> = (0..17).collect();
+            let (p, _, d) = request(&t, &mut issuer, &too_many, &rows, 0);
+            assert!(p.admit_edition(d).is_err());
+            for case in 0..21 {
+                let (p, stop, mut d) = request(&t, &mut issuer, &[9, 2, 15], &rows, 1);
+                match case {
+                    0 => d.records.clear(),
+                    1 => {
+                        d.records.remove(0);
+                    }
+                    2 => d.records[0] = rows[31].clone(),
+                    3 => d.records[0].version = "0".repeat(64),
+                    4 => d.records[0].track = "0".repeat(32),
+                    5 => d.records[0].cover = None,
+                    6 => d.records[0].cover = Some((Origin::External, sha256(PNG))),
+                    7 => d.records[0].cover = Some((Origin::Embedded, sha256(JPEG))),
+                    8 => d.representative = 3,
+                    9 => d.representative = usize::MAX,
+                    10 => d.page.rows[1].artwork = None,
+                    11 => d.page.rows.swap(0, 1),
+                    12 => d.page.challenge.push('x'),
+                    13 => d.page.expires = SystemTime::UNIX_EPOCH,
+                    14 => d.page.peer.generation.push('x'),
+                    15 => d.page.peer.publication.push('x'),
+                    16 => d.page.rows[0].artwork = Some(cover(Origin::External)),
+                    17 => d.page.rows[1].artwork.as_mut().unwrap().revision = "0".repeat(64),
+                    18 => stop.withdraw(),
+                    // Oversized and duplicated. This checks refusal, not an
+                    // independent proof of the upper bound on unique members.
+                    19 => d.records.resize_with(4097, || rows[0].clone()),
+                    20 => d.page.rows[0].artwork = None,
+                    _ => unreachable!(),
+                }
+                assert!(p.admit_edition(d).is_err(), "invalid decision {case}");
+            }
+        });
+    }
+
+    #[test]
+    fn large_edition_retires_the_full_approval_on_refused_handoff_or_replacement() {
+        album_trial(33, 2, &[], FRONT, |t| {
+            let records = table(&t, 33, FRONT);
+            fs::rename(&t.files.media, t.files.root.join("offline")).unwrap();
+            let mut issuer = Issuer::default();
+            for replace in [false, true] {
+                let (p, _, d) = request(&t, &mut issuer, &[1, 0], &records, 0);
+                let (visit, mut page) = p.admit_edition(d).unwrap();
+                let mut calls = 0;
+                let result = page.preview(&visit, 0, |pixels, n| {
+                    assert_eq!(pixels.unwrap(), [12, 34, 56]);
+                    assert_eq!(n, Some(33usize));
+                    calls += 1;
+                    replace
+                });
+                assert_eq!(calls, 1);
+                if replace {
+                    result.unwrap();
+                    let file = t.files.state.join("library.mpx");
+                    storage::store(&file, &fs::read(&file).unwrap()).unwrap();
+                } else {
+                    assert!(result.is_err());
+                }
+                assert!(page.preview(&visit, 0, |_, _| panic!()).is_err());
+                assert!(page.metadata(&visit, 1, |_| panic!()).is_err());
+            }
+        });
+    }
+}
+
+mod original_labels {
+    use super::*;
+    use crate::display::issuer::originals::{FieldGrant, Fields, OriginalsDecision};
+
+    const ALL: Fields = Fields {
+        disc: true,
+        track: true,
+        catalog_number: true,
+        media: true,
+    };
+    const FIRST: &[&str] = &[
+        "title=One",
+        "artist=Group",
+        "edition=First",
+        "version=Mono",
+        "DISC=02/03",
+        "TRACK=007/010",
+        "CATALOGNUMBER=CT-001",
+        "MEDIA=Vinyl",
+        "comment=Unrelated",
+    ];
+    const SECOND: &[&str] = &[
+        "title=Two",
+        "disc=03",
+        "track=008",
+        "catalog_number=CT-002",
+        "media=CD",
+    ];
+
+    struct Trial<'a> {
+        files: Fixture,
+        store: display::store::Store<'a>,
+        peer: Peer,
+        cutoff: Instant,
+    }
+
+    fn trial(tags: &[&[&str]], check: impl FnOnce(Trial<'_>)) {
+        let files = Fixture::new();
+        for (i, row) in tags.iter().enumerate() {
+            files.put(&format!("{i:02}.flac"), &flac(row, true));
+        }
+        files.index(false, tags.len());
+        let (view, visit, rows) = publisher(&files);
+        let peer = attached(&files, &visit);
+        let store = view
+            .prepare_page(
+                &visit.publication,
+                rows.iter().map(|r| witness(r, Origin::Embedded)).collect(),
+                || true,
+                |_| Ok((1, 1, vec![12, 34, 56])),
+            )
+            .unwrap();
+        assert_eq!(store.descriptors().len(), tags.len());
+        assert!(store.descriptors().iter().all(|r| r.artwork.is_some()));
+        fs::rename(&files.media, files.root.join("offline")).unwrap();
+        fs::rename(files.state.join("art"), files.root.join("encoded")).unwrap();
+        check(Trial {
+            files,
+            store,
+            peer,
+            cutoff: visit.deadline,
+        });
+    }
+
+    impl Trial<'_> {
+        fn request(
+            &self,
+            issuer: &mut Issuer,
+            slots: &[usize],
+            fields: Vec<Fields>,
+        ) -> (Pending<'_>, display::Withdrawal, OriginalsDecision) {
+            let (pending, stop) = issuer
+                .begin(&self.store, self.peer.clone(), slots, self.cutoff)
+                .unwrap();
+            let rows: Vec<_> = slots
+                .iter()
+                .map(|&i| self.store.descriptors()[i].clone())
+                .collect();
+            let page = consent(&pending, &self.peer, &rows);
+            let fields = fields
+                .into_iter()
+                .zip(&rows)
+                .map(|(permit, row)| FieldGrant {
+                    track: row.track.clone(),
+                    version: row.version.clone(),
+                    permit,
+                })
+                .collect();
+            (pending, stop, OriginalsDecision { page, fields })
+        }
+
+        fn ordinary(&self, issuer: &mut Issuer, slot: usize) -> String {
+            let (p, _, d) = self.request(issuer, &[slot], vec![]);
+            let (v, mut page) = p.admit(d.page).unwrap();
+            let mut document = None;
+            page.metadata(&v, 0, |s| document = Some(s.to_owned()))
+                .unwrap();
+            document.unwrap()
+        }
+    }
+
+    #[test]
+    fn originals_exact_field_matrix_keeps_default_and_art_unchanged() {
+        trial(&[FIRST], |t| {
+            let mut issuer = Issuer::default();
+            let baseline = t.ordinary(&mut issuer, 0);
+            let ordinary = json::parse(&baseline).unwrap();
+            assert_eq!(ordinary.get("schema").and_then(V::as_u64), Some(1));
+            assert_eq!(ordinary.get("discNumber"), Some(&V::Null));
+            assert_eq!(ordinary.get("trackNumber"), Some(&V::Null));
+            assert_eq!(text(&ordinary, "edition"), "First");
+            assert_eq!(text(&ordinary, "releaseVersion"), "Mono");
+            for original in ["02/03", "007/010", "CT-001", "Vinyl", "Unrelated"] {
+                assert!(!baseline.contains(original));
+            }
+            for mask in 0..16 {
+                let permit = Fields {
+                    disc: mask & 1 != 0,
+                    track: mask & 2 != 0,
+                    catalog_number: mask & 4 != 0,
+                    media: mask & 8 != 0,
+                };
+                let (p, _, d) = t.request(&mut issuer, &[0], vec![permit]);
+                let (visit, mut page) = p.admit_originals(d).unwrap();
+                let mut reference = ordinary.clone();
+                let V::Object(ref mut doc) = reference else {
+                    panic!()
+                };
+                if permit.disc {
+                    *doc.get_mut("discNumber").unwrap() = "02/03".into();
+                }
+                if permit.track {
+                    *doc.get_mut("trackNumber").unwrap() = "007/010".into();
+                }
+                let mut calls = 0;
+                page.metadata(&visit, 0, |s| {
+                    assert_eq!(s, reference.stringify());
+                    calls += 1;
+                })
+                .unwrap();
+                page.preview(&visit, 0, |p| {
+                    assert_eq!(p.unwrap(), [12, 34, 56]);
+                    calls += 1;
+                })
+                .unwrap();
+                let result = page.originals(&visit, 0, |x| {
+                    assert!(permit.catalog_number || permit.media);
+                    assert_eq!(x.catalog_number, permit.catalog_number.then_some("CT-001"));
+                    assert_eq!(x.media, permit.media.then_some("Vinyl"));
+                    calls += 1;
+                });
+                assert_eq!(result.is_ok(), mask & 12 != 0);
+                assert_eq!(calls, 2 + usize::from(mask & 12 != 0));
+            }
+            assert_eq!(t.ordinary(&mut issuer, 0), baseline);
+        });
+    }
+
+    #[test]
+    fn originals_bind_permissions_to_visible_order_and_keep_catalog_fields_separate() {
+        trial(
+            &[FIRST, SECOND, &["catalog number=CT-003", "media=Digital"]],
+            |t| {
+                let mut issuer = Issuer::default();
+                let slots = [1, 2, 0];
+                let grants = vec![
+                    Fields {
+                        track: true,
+                        catalog_number: true,
+                        ..Fields::default()
+                    },
+                    ALL,
+                    Fields {
+                        disc: true,
+                        media: true,
+                        ..Fields::default()
+                    },
+                ];
+                let (p, _, mut d) = t.request(&mut issuer, &slots, grants);
+                // Authorize supplementary fields but explicitly narrow previews.
+                d.page.rows[0].artwork = None;
+                let (visit, mut page) = p.admit_originals(d).unwrap();
+                let mut calls = 0;
+                for (slot, (disc, track, catalog, media)) in [
+                    (None, Some("008"), Some("CT-002"), None),
+                    (None, None, Some("CT-003"), Some("Digital")),
+                    (Some("02/03"), None, None, Some("Vinyl")),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    page.metadata(&visit, slot, |s| {
+                        let doc = json::parse(s).unwrap();
+                        assert_eq!(
+                            text(&doc, "track"),
+                            t.store.descriptors()[slots[slot]].track
+                        );
+                        assert_eq!(doc.get("discNumber").and_then(V::as_str), disc);
+                        assert_eq!(doc.get("trackNumber").and_then(V::as_str), track);
+                        assert_eq!(doc.get("art") == Some(&V::Null), slot == 0);
+                        if slot < 2 {
+                            assert_eq!(doc.get("edition"), Some(&V::Null));
+                            assert_eq!(doc.get("releaseVersion"), Some(&V::Null));
+                        }
+                        assert!(!s.contains("CT-") && !s.contains("Digital"));
+                        calls += 1;
+                    })
+                    .unwrap();
+                    page.originals(&visit, slot, |x| {
+                        assert_eq!(x.catalog_number, catalog);
+                        assert_eq!(x.media, media);
+                        calls += 1;
+                    })
+                    .unwrap();
+                    page.preview(&visit, slot, |p| {
+                        assert_eq!(p.is_some(), slot != 0);
+                        calls += 1;
+                    })
+                    .unwrap();
+                }
+                assert_eq!(calls, 9);
+                assert!(page.originals(&visit, 3, |_| panic!()).is_err());
+            },
+        );
+    }
+
+    #[test]
+    fn originals_never_infer_from_canonical_or_unrelated_labels() {
+        trial(
+            &[
+                &[
+                    "discnumber=01",
+                    "tracknumber=B7",
+                    "edition=Legacy",
+                    "version=Live",
+                ],
+                &[
+                    "title=Track 3",
+                    "disc_no=2",
+                    "track_no=3",
+                    "catalogue=Not approved",
+                    "format=DVD",
+                ],
+            ],
+            |t| {
+                let mut issuer = Issuer::default();
+                let baseline = [t.ordinary(&mut issuer, 0), t.ordinary(&mut issuer, 1)];
+                let (p, _, d) = t.request(&mut issuer, &[0, 1], vec![ALL; 2]);
+                let (visit, mut page) = p.admit_originals(d).unwrap();
+                let mut calls = 0;
+                for (i, original) in baseline.iter().enumerate() {
+                    page.metadata(&visit, i, |s| {
+                        assert_eq!(s, original.as_str());
+                        let doc = json::parse(s).unwrap();
+                        assert_eq!(
+                            doc.get("discNumber").and_then(V::as_str),
+                            (i == 0).then_some("01")
+                        );
+                        assert_eq!(
+                            doc.get("trackNumber").and_then(V::as_str),
+                            (i == 0).then_some("B7")
+                        );
+                        calls += 1;
+                    })
+                    .unwrap();
+                    page.originals(&visit, i, |x| {
+                        assert!(x.media.is_none() && x.catalog_number.is_none());
+                        calls += 1;
+                    })
+                    .unwrap();
+                }
+                assert_eq!(calls, 4);
+            },
+        );
+    }
+
+    #[test]
+    fn originals_refuse_collisions_and_bad_requested_labels_without_poisoning_defaults() {
+        let long = format!("media={}", "x".repeat(121));
+        for tags in [
+            &["discnumber=1", "disc=2"][..],
+            &["discnumber=1", "disc=1"],
+            &["tracknumber=1", "track=2"],
+            &["track=1", "track=1"],
+            &["disc=1", "disc=2"],
+            &["catalognumber=A", "catalog_number=A"],
+            &["catalog_number=A", "catalog number=B"],
+            &["catalog number=X", "catalog number=Y"],
+            &["media=CD", "media=LP"],
+            &["catalog_number=bad\u{202e}value"],
+            &["media=A\u{200e}B"],
+            &["catalog_number=A\u{200f}B"],
+            &["disc=1\u{061c}2"],
+            &["track=5\u{200f}"],
+            &["media= \u{200b} "],
+            &["media= "],
+            &[long.as_str()],
+        ] {
+            trial(&[FIRST, tags], |t| {
+                let mut issuer = Issuer::default();
+                let baseline = t.ordinary(&mut issuer, 1);
+                let (p, _, d) = t.request(&mut issuer, &[0, 1], vec![ALL; 2]);
+                assert!(p.admit_originals(d).is_err());
+                // The unrequested row stays on the ordinary projection.
+                let (p, _, d) = t.request(&mut issuer, &[0, 1], vec![ALL, Fields::default()]);
+                let (visit, mut page) = p.admit_originals(d).unwrap();
+                let mut encoded = None;
+                page.metadata(&visit, 1, |s| encoded = Some(s.to_owned()))
+                    .unwrap();
+                assert_eq!(encoded.unwrap(), baseline);
+                assert!(page.originals(&visit, 1, |_| panic!()).is_err());
+            });
+        }
+    }
+
+    #[test]
+    fn originals_keep_right_to_left_text_and_joiners() {
+        trial(&[&["media=قرص\u{200b}أ", "catalog_number=א\u{200d}ב"]], |t| {
+            let mut owner = Issuer::default();
+            let (p, _, d) = t.request(&mut owner, &[0], vec![ALL]);
+            let (visit, mut page) = p.admit_originals(d).unwrap();
+            let mut called = false;
+            page.originals(&visit, 0, |original| {
+                assert_eq!(original.media, Some("قرص\u{200b}أ"));
+                assert_eq!(original.catalog_number, Some("א\u{200d}ב"));
+                called = true;
+            })
+            .unwrap();
+            assert!(called);
+        });
+    }
+
+    #[test]
+    fn originals_never_consult_unapproved_siblings() {
+        trial(
+            &[&[
+                "disc=09",
+                "track=1",
+                "track=2",
+                "catalognumber=X",
+                "catalog_number=Y",
+                "media=Shellac",
+            ]],
+            |t| {
+                let mut issuer = Issuer::default();
+                let permit = Fields {
+                    disc: true,
+                    media: true,
+                    ..Fields::default()
+                };
+                let (p, _, d) = t.request(&mut issuer, &[0], vec![permit]);
+                let (v, mut page) = p.admit_originals(d).unwrap();
+                let mut calls = 0;
+                page.metadata(&v, 0, |s| {
+                    let doc = json::parse(s).unwrap();
+                    assert_eq!(text(&doc, "discNumber"), "09");
+                    assert_eq!(doc.get("trackNumber"), Some(&V::Null));
+                    calls += 1;
+                })
+                .unwrap();
+                page.originals(&v, 0, |x| {
+                    assert_eq!(x.media, Some("Shellac"));
+                    assert!(x.catalog_number.is_none());
+                    calls += 1;
+                })
+                .unwrap();
+                assert_eq!(calls, 2);
+            },
+        );
+    }
+
+    #[test]
+    fn originals_fail_closed_on_mismatched_order_scope_or_expiry() {
+        trial(&[FIRST, SECOND], |t| {
+            let mut issuer = Issuer::default();
+            for case in 0..16 {
+                let (p, stop, mut d) =
+                    t.request(&mut issuer, &[1, 0], vec![ALL, Fields::default()]);
+                match case {
+                    0 => d.fields.clear(),
+                    1 => d.fields.truncate(1),
+                    2 => d.fields.push(d.fields[0].clone()),
+                    3 => d.page.rows.swap(0, 1),
+                    4 => d.page.peer.device.push('x'),
+                    5 => d.page.peer.library.push('x'),
+                    6 => d.page.peer.publication.push('x'),
+                    7 => d.page.peer.generation.push('x'),
+                    8 => d.page.challenge.push('x'),
+                    9 => d.page.rows[0].version.push('x'),
+                    10 => d.page.expires = SystemTime::UNIX_EPOCH,
+                    11 => d.page.expires = SystemTime::now() + Duration::from_secs(600),
+                    12 => stop.withdraw(),
+                    13 => d.fields.swap(0, 1),
+                    14 => d.fields[1].track.push('x'),
+                    15 => d.fields[0].version.push('x'),
+                    _ => unreachable!(),
+                }
+                assert!(p.admit_originals(d).is_err(), "invalid case {case}");
+            }
+            let (_, _, stale) = t.request(&mut issuer, &[0], vec![ALL]);
+            let (p, _, _) = t.request(&mut issuer, &[0], vec![ALL]);
+            assert!(p.admit_originals(stale).is_err());
+        });
+    }
+
+    #[test]
+    fn originals_limit_applies_only_to_opted_in_pages() {
+        trial(&[FIRST; 17], |t| {
+            let mut issuer = Issuer::default();
+            let slots: Vec<_> = (0..17).collect();
+            let (p, _, d) = t.request(&mut issuer, &slots, vec![ALL; 17]);
+            assert!(p.admit_originals(d).is_err());
+            let (p, _, d) = t.request(&mut issuer, &slots, vec![]);
+            assert!(p.admit(d.page).is_ok());
+            let (p, _, d) = t.request(&mut issuer, &slots[..16], vec![ALL; 16]);
+            let (v, mut page) = p.admit_originals(d).unwrap();
+            let mut called = false;
+            page.originals(&v, 15, |x| {
+                called = true;
+                assert_eq!(x.catalog_number, Some("CT-001"));
+            })
+            .unwrap();
+            assert!(called);
+        });
+    }
+
+    #[test]
+    fn originals_retire_on_narrowing_withdrawal_replacement_and_drop() {
+        trial(&[FIRST, SECOND], |t| {
+            let mut issuer = Issuer::default();
+            let (p, old_stop, d) = t.request(&mut issuer, &[0], vec![ALL]);
+            let (old, mut first) = p.admit_originals(d).unwrap();
+            let mut reads = 0;
+            first.originals(&old, 0, |_| reads += 1).unwrap();
+            let narrow = Fields {
+                media: true,
+                ..Fields::default()
+            };
+            let (p, stop, d) = t.request(&mut issuer, &[0], vec![narrow]);
+            let (v, mut second) = p.admit_originals(d).unwrap();
+            assert!(first.originals(&old, 0, |_| panic!()).is_err());
+            assert!(first.metadata(&old, 0, |_| panic!()).is_err());
+            assert!(first.preview(&old, 0, |_| panic!()).is_err());
+            assert!(second.originals(&old, 0, |_| panic!()).is_err());
+            old_stop.withdraw();
+            second
+                .originals(&v, 0, |x| {
+                    assert_eq!(x.media, Some("Vinyl"));
+                    assert!(x.catalog_number.is_none());
+                    reads += 1;
+                })
+                .unwrap();
+            second
+                .metadata(&v, 0, |s| {
+                    let doc = json::parse(s).unwrap();
+                    assert_eq!(doc.get("discNumber"), Some(&V::Null));
+                    assert_eq!(doc.get("trackNumber"), Some(&V::Null));
+                    reads += 1;
+                })
+                .unwrap();
+            assert_eq!(reads, 3);
+            stop.withdraw();
+            assert!(second.originals(&v, 0, |_| panic!()).is_err());
+            let (p, _, d) = t.request(&mut issuer, &[0], vec![ALL]);
+            let (v, mut page) = p.admit_originals(d).unwrap();
+            drop(issuer);
+            assert!(page.originals(&v, 0, |_| panic!()).is_err());
+            let mut fresh = Issuer::default();
+            let (p, _, d) = t.request(&mut fresh, &[1], vec![ALL]);
+            let (v, mut last) = p.admit_originals(d).unwrap();
+            let file = t.files.state.join("library.mpx");
+            storage::store(&file, &fs::read(&file).unwrap()).unwrap();
+            assert!(last.originals(&v, 0, |_| panic!()).is_err());
+            assert!(last.metadata(&v, 0, |_| panic!()).is_err());
+            assert!(last.preview(&v, 0, |_| panic!()).is_err());
+        });
+    }
+}
+
+#[test]
+fn withdrawn_display_ignores_later_catalog_outages() {
+    let f = Fixture::new();
+    f.put("sample.flac", &flac(&["artist=One"], true));
+    f.index(false, 1);
+    let (view, visit, mut rows) = publisher(&f);
+    rows[0].artwork = Some(cover(Origin::Embedded));
+    let (mut page, stop) = view.approve(visit.clone(), rows.clone()).unwrap();
+    let mut live = visit.clone();
+    live.visit = "visit-2".into();
+    let (mut current, _) = view.approve(live.clone(), rows).unwrap();
+    page.metadata(&visit, 0, |_| ()).unwrap();
+    stop.withdraw();
+
+    let inactive = f.root.join("inactive");
+    fs::rename(&f.state, &inactive).unwrap();
+    // An active page must still check the publication. Its first failure
+    // retires the visit, even if the mount comes straight back.
+    assert_eq!(current.metadata(&live, 0, |_| panic!()), Err(storage::IO));
+    assert_eq!(page.metadata(&visit, 0, |_| panic!()), Err(storage::CHANGED));
+    assert_eq!(
+        page.preview(&visit, 0, |_, _| panic!(), |_| panic!()),
+        Err(storage::CHANGED)
+    );
+    fs::rename(&inactive, &f.state).unwrap();
+    assert_eq!(current.metadata(&live, 0, |_| panic!()), Err(storage::CHANGED));
+    assert_eq!(page.metadata(&visit, 0, |_| panic!()), Err(storage::CHANGED));
+}
