@@ -820,6 +820,7 @@ pub fn open(folder: Option<PathBuf>) -> Result<()> {
     if let Some(path) = configured {
         let dir = path.canonicalize().map_err(|_| "missing")?;
         let local = Engine::open(&dir)?;
+        local.stay_ready();
         DIR.set(dir).map_err(|_| IO)?;
         LOCAL.set(local).map_err(|_| IO)?;
     }
