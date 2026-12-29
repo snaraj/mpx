@@ -101,23 +101,45 @@ pub(crate) fn respond(result: Result<Frame>) -> Frame {
 }
 
 pub(crate) fn dispatch(engine: &Engine, req: &Value) -> Result<Frame> {
+    dispatch_with(engine, req, || engine.audio(req))
+}
+
+fn dispatch_with(
+    engine: &Engine,
+    req: &Value,
+    audio: impl FnOnce() -> Result<Block>,
+) -> Result<Frame> {
     let op = crate::catalog::string(req, "op")?;
     if !matches!(op, "state" | "control") {
         crate::room::session_slot(req, op)?;
     }
     match op {
         CAPABILITY => Ok(success(VERSION.into()).into()),
-        READ => Frame::audio(req, engine.audio(req)?),
+        READ => Frame::audio(req, audio()?),
+        "read" => Ok(success(audio()?.legacy()).into()),
         _ => Ok(success(engine.request(req)?).into()),
     }
 }
 
 pub fn reply(engine: &Engine, line: &[u8]) -> Frame {
+    reply_with(line, |req| dispatch(engine, req))
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn observed_reply(
+    engine: &Engine,
+    line: &[u8],
+    audio: impl FnOnce(&Value) -> Result<Block>,
+) -> Frame {
+    reply_with(line, |req| dispatch_with(engine, req, || audio(req)))
+}
+
+fn reply_with(line: &[u8], dispatch: impl FnOnce(&Value) -> Result<Frame>) -> Frame {
     respond(
         std::str::from_utf8(line)
             .map_err(|_| "invalid")
             .and_then(json::parse)
-            .and_then(|req| dispatch(engine, &req)),
+            .and_then(|req| dispatch(&req)),
     )
 }
 

@@ -7,7 +7,8 @@ Playback uses the existing authorized exec path.
 
 ## Select storage
 
-The chart accepts only `image` and `storage`. Omitting `storage` selects
+The chart accepts `image`, `storage` and an optional [summary mode](observability.md).
+Omitting `storage` selects
 `disposable`. Set exactly `storage=library` to serve a persistent collection.
 Claim names and mount paths are fixed.
 
@@ -173,6 +174,9 @@ the skip. These checks cannot establish live admission, successful volume
 mounts, policy enforcement, readiness or end-to-end playback.
 
 ## Server logs
+
+See [optional monitoring](observability.md) for bounded aggregate snapshots,
+OpenMetrics conversion and dashboard examples. Normal logs work without it.
 
 Follow the retained library directly. The following commands are read-only.
 

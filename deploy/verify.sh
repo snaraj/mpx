@@ -8,6 +8,17 @@ image="localhost/mpx@sha256:$digest"
 version=$(yq '.appVersion' mpx/Chart.yaml)
 helm template library ./mpx --namespace mpx --set-string storage=library --set-string "image=$image" |
   cmp - <(sed "s|@IMAGE@|$image|g" flux/library.yaml.in)
+# Independently reproduce the optional signed library variant.
+helm template library ./mpx --namespace mpx --set-string storage=library --set-string "image=$image" \
+  --set-string observability.mode=summary | python3 -IB -c '
+import runpy, sys
+flux = runpy.run_path("../tools/flux_plan.py")
+raw = sys.stdin.buffer.read()
+pin = dict(observability="summary", image=sys.argv[1], manifest=flux["sha"](raw))
+if flux["workload"](pin) != raw:
+    raise SystemExit("Summary render drift")
+' "$image"
+
 render() {
   helm template trial ./mpx --namespace private-test "$@"
 }
@@ -22,17 +33,17 @@ reject() {
 }
 
 verify_mode() {
-  local mode=$1 manifest bad key explicit
-  shift
+  local mode=$1 summary=$2 manifest bad key explicit
+  shift 2
   helm lint --strict ./mpx --set-string "image=$image" "$@"
   manifest=$(render --set-string "image=$image" "$@")
   if [[ $mode == disposable ]]; then
-    explicit=$(render --set-string "image=$image" --set-string storage=disposable)
+    explicit=$(render --set-string "image=$image" --set-string storage=disposable "$@")
     [[ $manifest == "$explicit" ]] || { echo "Unexpected storage default" >&2; exit 1; }
   fi
   render --set-string "image=registry.local:5000/music/mpx@sha256:$digest" "$@" >/dev/null
 
-  printf '%s\n' "$manifest" | yq eval -o=json '.' - | jq -se --arg version "$version" --arg image "$image" --arg mode "$mode" '
+  printf '%s\n' "$manifest" | yq eval -o=json '.' - | jq -se --arg version "$version" --arg image "$image" --arg mode "$mode" --argjson summary "$summary" '
     ($mode == "library") as $library |
     {"app.kubernetes.io/name":"mpx","app.kubernetes.io/instance":"trial"} as $labels |
     {"mpx.local/version": $version} as $annotations |
@@ -71,7 +82,8 @@ verify_mode() {
     } and
     $c == {
       name:"mpx",image:$image,imagePullPolicy:"Never",workingDir:"/app",command:$cmd,
-      env:[{name:"TMPDIR",value:"/tmp"},{name:"HOME",value:"/tmp"},(if $library then empty else {name:"MPX_DISPOSABLE",value:"1"} end)],
+      env:[{name:"TMPDIR",value:"/tmp"},{name:"HOME",value:"/tmp"},(if $library then empty else {name:"MPX_DISPOSABLE",value:"1"} end),
+           (if $summary then {name:"MPX_OBSERVABILITY",value:"summary"} else empty end)],
       readinessProbe:{exec:{command:($cmd + ["health"])},periodSeconds:15,timeoutSeconds:5,failureThreshold:3},
       securityContext:{allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,capabilities:{drop:["ALL"]}},
       resources:{requests:{cpu:"50m",memory:"64Mi","ephemeral-storage":"64Mi"},
@@ -79,7 +91,7 @@ verify_mode() {
       volumeMounts:$mounts
     }
   ' >/dev/null || { echo "Rendered MPX $mode contract failed" >&2; exit 1; }
-  echo "PASS: $mode storage, pinned image, lifecycle, isolation and resource bounds"
+  echo "PASS: $mode storage, summary=$summary, pinned image, lifecycle, isolation and resource bounds"
 
   reject "$@"
   for bad in "" "localhost/mpx" "localhost/mpx:latest" "mpx@sha256:$digest" \
@@ -109,8 +121,15 @@ verify_mode() {
   fi
 }
 
-verify_mode disposable
-verify_mode library --set-string storage=library
+verify_mode disposable false
+verify_mode library false --set-string storage=library
+verify_mode disposable true --set-string observability.mode=summary
+verify_mode library true --set-string storage=library --set-string observability.mode=summary
+for bad in "" off debug true trace; do
+  reject --set-string "image=$image" --set-string "observability.mode=$bad"
+done
+reject --set-string "image=$image" --set-string observability.mode=summary --set-string observability.url=local
+reject --set-string "image=$image" --set observability.mode=true
 for bad in "" Library LIBRARY persistent trial mpx-media; do
   reject --set-string "image=$image" --set-string "storage=$bad"
 done

@@ -19,6 +19,11 @@ activation subject to [separate review](threat-model.md).
 
 ## Approval and staging
 
+[Optional resident monitoring](observability.md) must be selected in the
+approved pin and exact rendered manifest together. Omit the setting to
+preserve the original deployment. A summary-enabled controller records
+`mpx.local/observability: summary` for independent rollback verification.
+
 1. Keep the signed source, delivery, independent review, pin-only child
    commit and CI gates in [the delivery procedure](ci.md). Before approving
    any plan require `deploy/reconcile.py`'s `verify_git` and `render` checks
@@ -174,12 +179,17 @@ python3 -IBS tools/flux_plan.py "${inputs[@]}" "${check[@]}" --rollout "$ROLLOUT
 ```
 
 `ROLLOUT` contains `controller` (resumed Kustomization with status),
-`deployment` (metadata and status), `replicaSets` and `pods` arrays with
+`deployment` (metadata, status and template environment), `replicaSets` and `pods` arrays with
 ownership metadata, integer `healthExit` and the decoded `proxy` response.
 Include the observed `mpx.local/version` annotation on both Deployment
 and pod. Preserve any ReplicaSet deletion timestamp. The owning ReplicaSet must be
 live. Include pod `spec.nodeName` using the same alias as the approved
 `evidence.storage.node`, plus pod phase, conditions and container statuses.
+Supply the complete `containers` arrays for `deployment.spec.template.spec`
+and `pod.spec` with container name, literal environment and any `envFrom`
+retained. The projected runtime must have exactly the approved environment.
+Never include secret values in evidence. If unexpected variables or a
+reference are present, stop the check and investigate locally.
 The pod must be Running with exactly one `Ready` condition set to `"True"`
 and a ready MPX container. See the synthetic readiness test. A successful
 comparison only corroborates that snapshot. No command here contacts a cluster.

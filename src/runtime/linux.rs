@@ -1,6 +1,9 @@
 //! Linux-only Unix-domain transport. No socket is created in standalone mode.
 use super::{
-    activity::Sample, check_layout, frames, rescan, valid_probe, wait, Activity, PollFd, IO, PROBE,
+    activity::Sample,
+    check_layout, frame_loop,
+    metrics::{Monitor, Publication},
+    rescan, valid_probe, wait, Activity, PollFd, IO, PROBE,
 };
 use crate::{Engine, Result};
 use std::fs::{self, DirBuilder, Metadata};
@@ -277,20 +280,23 @@ fn log(activity: &Shared) -> MutexGuard<'_, Activity> {
     activity.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
-fn session(peer: &UnixStream, engine: &Engine, activity: &Shared) {
+fn session(peer: &UnixStream, engine: &Engine, activity: &Shared, monitor: Option<Arc<Monitor>>) {
     let mut counted = false;
-    let result = frames(
-        BufReader::new(peer),
-        BufWriter::new(peer),
-        |line| crate::transport::reply(engine, line),
-        |line, response| {
-            if let Some(sample) = Sample::frame(line, response) {
-                log(activity).request(!counted, sample);
-                counted = true;
-            }
-        },
-        stop,
-    );
+    let mut output = BufWriter::new(peer);
+    let result = frame_loop(BufReader::new(peer), stop, |line, invalid| {
+        let sample = if let Some(monitor) = &monitor {
+            monitor.frame(engine, line, invalid, &mut output, stop)?
+        } else {
+            let response = invalid.unwrap_or_else(|| crate::transport::reply(engine, line));
+            response.write(&mut output)?;
+            Sample::frame(line, &response)
+        };
+        if let Some(sample) = sample {
+            log(activity).request(!counted, sample);
+            counted = true;
+        }
+        Ok(())
+    });
     if let Err(e) = result {
         if !stop() {
             log(activity).failure("session", classify(&e));
@@ -312,6 +318,7 @@ impl Clients {
         peer: UnixStream,
         engine: &Arc<Engine>,
         activity: &Shared,
+        monitor: Option<Arc<Monitor>>,
     ) -> io::Result<()> {
         let mut i = 0;
         while i < self.0.len() {
@@ -334,7 +341,8 @@ impl Clients {
         let handle = Arc::downgrade(&peer);
         let engine = Arc::clone(engine);
         let activity = Arc::clone(activity);
-        let job = thread::Builder::new().spawn(move || session(&peer, &engine, &activity))?;
+        let job =
+            thread::Builder::new().spawn(move || session(&peer, &engine, &activity, monitor))?;
         self.0.push((handle, job));
         Ok(())
     }
@@ -358,6 +366,11 @@ fn serve(listener: UnixListener, dir: &Path, engine: Engine, activity: &Shared) 
     let mut clients = Clients::default();
     engine.stay_ready();
     let engine = Arc::new(engine);
+    let monitor = Monitor::configure(
+        std::env::var_os("MPX_OBSERVABILITY").as_deref(),
+        &mut log(activity),
+    );
+    let mut publication = Publication::default();
     log(activity).ready(engine.count());
     let mut summary = Instant::now() + SUMMARY;
     while !stop() {
@@ -369,6 +382,10 @@ fn serve(listener: UnixListener, dir: &Path, engine: Engine, activity: &Shared) 
                 .map(|()| engine.count())
                 .ok();
             log(activity).summary(count);
+            if let Some(monitor) = &monitor {
+                let active = log(activity).active();
+                monitor.publish(&mut publication, &engine, active, count.is_some());
+            }
             summary = Instant::now() + SUMMARY;
         }
         let mut fds = [PollFd::new(listener.as_raw_fd(), IN)];
@@ -380,7 +397,7 @@ fn serve(listener: UnixListener, dir: &Path, engine: Engine, activity: &Shared) 
         }
         match listener.accept() {
             Ok((peer, _)) => {
-                if let Err(e) = clients.admit(peer, &engine, activity) {
+                if let Err(e) = clients.admit(peer, &engine, activity, monitor.clone()) {
                     log(activity).failure("session", classify(&e));
                 }
             }

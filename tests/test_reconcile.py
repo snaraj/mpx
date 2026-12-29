@@ -53,6 +53,31 @@ class DeliveryTests(TestCase):
             with mock.patch.dict(container, extra), self.assertRaises(ValueError):
                 render()
 
+    def test_summary_requires_exact_pin_and_literal_environment(self):
+        raw = b"summary enabled"
+        pin = dict(self.pin, observability="summary", manifest=hashlib.sha256(raw).hexdigest())
+        self.assertEqual(r.read_pin(json.dumps(pin)), pin)
+        for invalid in [True, False, None, {}, "off", "Summary", "REMOTE"]:
+            with self.assertRaises(ValueError):
+                r.read_pin(json.dumps(dict(pin, observability=invalid)))
+        c, = self.deploy["spec"]["template"]["spec"]["containers"]
+        c["env"].append(dict(name="MPX_OBSERVABILITY", value="summary"))
+
+        def render(p):
+            parsed = b"\n".join(json.dumps(obj).encode() for obj in (self.policy, self.deploy))
+            with mock.patch.object(r, "execute", side_effect=[raw, parsed]) as cmd:
+                r.render(p)
+                self.assertEqual(cmd.call_args_list[0].args[-2:], ("--set-string", "observability.mode=summary"))
+
+        render(pin)
+        del pin["observability"]
+        with self.assertRaises(ValueError):
+            render(pin)
+        pin["observability"] = "summary"
+        for extra in [dict(envFrom=[{}]), dict(env=c["env"][:-1]), dict(env=c["env"] + [c["env"][-1]])]:
+            with mock.patch.dict(c, extra), self.assertRaises(ValueError):
+                render(pin)
+
     def test_health_and_real_proxy_page_required(self):
         good = b'{"ok":true,"result":{"items":[],"next":null}}\n'
         with mock.patch.object(r, 'execute', side_effect=[b'', good]) as execute:
