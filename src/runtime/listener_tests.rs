@@ -1623,6 +1623,35 @@ mod selected {
     }
 
     #[test]
+    fn timing_cannot_release_a_trailer_after_retirement() {
+        let (_volume, engine, id, data) = fixture();
+        let host = grant(&engine);
+        let stop = host.revoker();
+        let mut ch = Selected::new(host).unwrap().with_timing(true);
+        select(&mut ch, &id, &data);
+        let req = read(&id, &sha256(&data), 0, 64).replace('}', ",\"diagnostics_v1\":true}\n");
+        let mut out = Vec::new();
+        let mut interrupted = host_delivery::writer(
+            |bytes| {
+                out.extend_from_slice(bytes);
+                if out.len() == 8 + 64 {
+                    stop.revoke();
+                }
+                Ok(bytes.len())
+            },
+            || panic!("retired before trailer"),
+        );
+        assert!(ch.exchange(req.as_bytes(), &mut interrupted).is_err());
+        drop(interrupted);
+        assert_eq!(out.len(), 8 + 64);
+        assert_eq!(out[8..], data[..64]);
+        assert!(stop.retired());
+        let mut retry = Vec::new();
+        assert!(ch.exchange(req.as_bytes(), &mut retry).is_err());
+        assert!(retry.is_empty());
+    }
+
+    #[test]
     fn occupied_slot_expiry_and_failed_write_do_not_release_another_frame() {
         let (_volume, engine, id, data) = fixture();
         let mut expired = grant(&engine);
