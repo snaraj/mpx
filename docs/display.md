@@ -88,6 +88,35 @@ time, off the playback worker.
    Retire visible client content independently. The store provides no
    route, peer authentication or additional listening permission.
 
+### Reuse covers on overlapping pages
+
+A trusted offline publisher can call `Publication::pager(pin, current, decode)`
+for a single uninterrupted preparation permission. Pin one trusted decoder
+and make both it and `current` observe the same permanent withdrawal signal.
+Use `advance` with 1–16 independently witnessed recordings, even if only
+one row changed. This API grants no display rights. Each visible page
+still needs a fresh decision.
+
+A successful call lends the current store. Finish all reads, withdraw that
+visit and clear its copies before asking for another page. On cancellation,
+expiry or a change of publisher, publication, decoder or permission, interrupt
+the decoder and retire or drop the pager. An idle pager does no polling.
+The host must act on revocation even when no requests arrive. An error
+from `advance` retires the pager. Missing or invalid art still leaves an
+individual row without pixels.
+
+Only a verified raster in the immediately preceding window can save a decode.
+The publisher reopens the source and checks the actual content, origin and
+association every time. It moves matching pixels into the new page and drops
+everything left over, including negative results. Reuse never carries over a
+row's previous provenance or a visit's permissions. If two different encoded
+sources share one raster, one may require another decode after the move.
+
+One 16-image window holds at most 786,432 bytes of RGB. During replacement
+the two windows together hold at most 1,572,864 bytes of RGB. Budget the
+source read, decoder and descriptors separately. Use `prepare_page` directly
+for unrelated requests or to disable reuse.
+
 ## Admit a single visible page
 
 The [optional issuer](../src/catalog/display/issuer.rs) serializes approval
@@ -131,6 +160,46 @@ that authority keep the existing text shelf.
 The lower-level `Store::approve` remains available for trusted integrations
 that enforce their own lifecycle. It does not consume a visit. Do not
 fall back to it after an issuer rejection.
+
+## Approve a gallery page
+
+Use the optional [local host](../src/catalog/display/host.rs) when a trusted
+publisher and operator control the same process. It is disabled unless a host
+calls it. Only an operator authorized to disclose this publication may supply
+the policy. Authentication of that operator, the attachment and the complete
+decision belongs to the host. Without all three, show the existing shelf.
+
+1. Select up to 16 distinct recording IDs and versions in the pinned catalog.
+   The publisher calls `Publication::candidates` with its trusted generation
+   and live inspection check. Each result identifies an association. It
+   grants neither preparation nor display rights. Approve offline preparation
+   separately as described above. A missing source cannot be guessed.
+2. Keep one `host::Host` per independently authenticated attachment. Call
+   `open` with the verified peer, prepared store, visible slots in order
+   and a monotonic cutoff. The trusted control receives a fresh challenge
+   and an immediate withdrawal handle. Require explicit opt-in for this
+   device, library, publication, generation, challenge and absolute expiry.
+   Never use a listening receipt, previous visit, address or device label.
+3. Supply one `Rule` per visible slot. Each permits all schema 1 text
+   for that recording ID and version. Exclude the row if any of its text
+   is outside the permission. Optional pixels require the exact encoded
+   digest and origin, including separate approval for external images.
+   Without a cover rule the slot is text only even on a warm hit. A missing
+   or mismatched requested image denies the decision. A separately approved
+   text-only page can replace it.
+4. Capture the session visit when scheduling. Call `present` with that
+   visit and the zero-based **visible** slot. On success the callback gets
+   both the canonical document and optional verified pixels together.
+   Only make a short synchronous local copy. A refused copy ends the page.
+   Never block, reenter or write to a transport under the withdrawal latch.
+   Check the visit and row again before drawing. Keep one request in flight.
+   Sixteen 128-pixel square images occupy at most 786,432 RGB bytes before
+   any copies. The documents add at most 524,288 bytes.
+5. On cancellation, replacement, suspension, expiry or loss of authority,
+   withdraw and clear the pending and visible copies. A failed replacement
+   also retires the prior page. Ignore late work carrying the previous
+   visit. Restart with a fresh independent decision. Never downgrade to
+   direct approval after a refusal.
 
 ## Associate a cover with an approved album
 
