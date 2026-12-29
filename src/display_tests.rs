@@ -2530,3 +2530,32 @@ mod original_labels {
         });
     }
 }
+
+#[test]
+fn withdrawn_display_ignores_later_catalog_outages() {
+    let f = Fixture::new();
+    f.put("sample.flac", &flac(&["artist=One"], true));
+    f.index(false, 1);
+    let (view, visit, mut rows) = publisher(&f);
+    rows[0].artwork = Some(cover(Origin::Embedded));
+    let (mut page, stop) = view.approve(visit.clone(), rows.clone()).unwrap();
+    let mut live = visit.clone();
+    live.visit = "visit-2".into();
+    let (mut current, _) = view.approve(live.clone(), rows).unwrap();
+    page.metadata(&visit, 0, |_| ()).unwrap();
+    stop.withdraw();
+
+    let inactive = f.root.join("inactive");
+    fs::rename(&f.state, &inactive).unwrap();
+    // An active page must still check the publication. Its first failure
+    // retires the visit, even if the mount comes straight back.
+    assert_eq!(current.metadata(&live, 0, |_| panic!()), Err(storage::IO));
+    assert_eq!(page.metadata(&visit, 0, |_| panic!()), Err(storage::CHANGED));
+    assert_eq!(
+        page.preview(&visit, 0, |_, _| panic!(), |_| panic!()),
+        Err(storage::CHANGED)
+    );
+    fs::rename(&inactive, &f.state).unwrap();
+    assert_eq!(current.metadata(&live, 0, |_| panic!()), Err(storage::CHANGED));
+    assert_eq!(page.metadata(&visit, 0, |_| panic!()), Err(storage::CHANGED));
+}
