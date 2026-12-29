@@ -2851,7 +2851,8 @@ mod ready_before_publication {
         let wait = |loaded| until("candidate", || db.ahead().0 == loaded && !held(&f));
         let quiet = || until("reader lock", || held(&f));
 
-        // Changed in place after it was loaded.
+        // Changed in place after it was loaded. The server may look at it again
+        // before it is published, so the change must not be a valid catalog.
         quiet();
         storage::store(&next, &second).unwrap();
         wait(true);
@@ -2859,7 +2860,7 @@ mod ready_before_publication {
             .write(true)
             .open(&next)
             .unwrap()
-            .write_all(&second[..9])
+            .write_all(b"corrupted")
             .unwrap();
         fs::rename(&next, &path).unwrap();
         db.during_reload(|| {
@@ -2867,6 +2868,7 @@ mod ready_before_publication {
             let unknown = read(&"0".repeat(32), &"0".repeat(64), 0, 7);
             assert_eq!(db.audio(&unknown).err(), Some("changed"));
         });
+        storage::store(&path, &second).unwrap();
         assert_eq!(titles(&db).len(), 2);
 
         // Another file than the one that was loaded.
