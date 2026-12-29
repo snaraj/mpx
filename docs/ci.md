@@ -238,6 +238,65 @@ the private archive, image and evidence. Keep those artifacts off GitHub.
    rollout, playback and rollback evidence separately. No public release,
    persistent deployment or production reconciliation is implied.
 
+## Optional local gate timing
+
+Use this only for a trusted checkout that is already eligible to run the
+entire gate above. Keep the log and JSON private. Set `PRIVATE` to an
+existing private directory outside both repositories. Use a fresh directory for
+each run. The subshell refuses to overwrite a prior report. No result is
+uploaded or reused.
+
+```sh
+(
+  umask 077
+  set -C
+  python3 -IB tools/gate_clock.py delivery "$PRIVATE/delivery.log" > "$PRIVATE/delivery.json"
+)
+```
+
+For the Client equivalent, run the next command **from the Client root**.
+Set `SERVER` to the trusted server checkout. The full Client gate plays
+two short test signals. Check the local console and idle output first.
+Do not start if the route is busy or uncertain.
+
+```sh
+(
+  umask 077
+  set -C
+  python3 -IB "$SERVER/tools/gate_clock.py" verify "$PRIVATE/client.log" > "$PRIVATE/client.json"
+)
+```
+
+The optional argument `--lock-fd 3` waits on a cooperative Unix file lock
+on a regular file opened by the caller, for example with `3<"$QUEUE"` for an existing
+queue file. Use one lock only. A null wait means admission was outside
+the observer. Compare `MPX_CHECK_JOBS=1` with the usual setting at the same
+revision, on the same machine, reversing order on a second pair. Check
+the actual test counts, skips, worker counts and artifacts in both logs.
+
+- Keep make's exit status. Every timing boundary is informational. Missing,
+  repeated or out-of-order boundaries and failed lanes invalidate the
+  corresponding comparison.
+  Never publish a check from the JSON. An interruption can leave no report.
+- `initial_ns` plus the non-overlapping span lengths equals `elapsed_ns`.
+  These are local monotonic log receipt times sampled every 20 ms. Output
+  buffering, transport and host contention add uncertainty. Client snapshot
+  and source checks share one span. Parallel tests share a wall interval.
+  `overlapping_steps` holds receipt time, reported duration in ns (rounded
+  to tenths of a second) and success. Do not sum it into wall time.
+  `workers` records a reported batch limit. A null value means the
+  observer had no count. For Client record the lane limit separately
+  from the tested scheduler and local processor count. It can differ
+  from how many jobs were running at one time.
+- The transport interval includes setup, archive streaming and receipt.
+  Remote markers bound validation, compilation, tests, image and smoke
+  checks as observed here. They cannot measure remote CPU. Local child
+  CPU seconds and block operations cover the full job. Zero block counts
+  do not prove that no I/O occurred. Status publication is outside make.
+- Use an independent stopwatch around the same invocation. Include lock
+  wait and observer startup in that comparison. To remove instrumentation,
+  run the ordinary make target with `MPX_STAGE_CLOCK` unset.
+
 ## Reporting
 
 Check that the reviewed source matches the intended PR revision before and
