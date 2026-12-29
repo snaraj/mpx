@@ -88,6 +88,35 @@ time, off the playback worker.
    Retire visible client content independently. The store provides no
    route, peer authentication or additional listening permission.
 
+### Reuse covers on overlapping pages
+
+A trusted offline publisher can call `Publication::pager(pin, current, decode)`
+for a single uninterrupted preparation permission. Pin one trusted decoder
+and make both it and `current` observe the same permanent withdrawal signal.
+Use `advance` with 1–16 independently witnessed recordings, even if only
+one row changed. This API grants no display rights. Each visible page
+still needs a fresh decision.
+
+A successful call lends the current store. Finish all reads, withdraw that
+visit and clear its copies before asking for another page. On cancellation,
+expiry or a change of publisher, publication, decoder or permission, interrupt
+the decoder and retire or drop the pager. An idle pager does no polling.
+The host must act on revocation even when no requests arrive. An error
+from `advance` retires the pager. Missing or invalid art still leaves an
+individual row without pixels.
+
+Only a verified raster in the immediately preceding window can save a decode.
+The publisher reopens the source and checks the actual content, origin and
+association every time. It moves matching pixels into the new page and drops
+everything left over, including negative results. Reuse never carries over a
+row's previous provenance or a visit's permissions. If two different encoded
+sources share one raster, one may require another decode after the move.
+
+One 16-image window holds at most 786,432 bytes of RGB. During replacement
+the two windows together hold at most 1,572,864 bytes of RGB. Budget the
+source read, decoder and descriptors separately. Use `prepare_page` directly
+for unrelated requests or to disable reuse.
+
 ## Admit a single visible page
 
 The [optional issuer](../src/catalog/display/issuer.rs) serializes approval

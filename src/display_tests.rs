@@ -1035,3 +1035,270 @@ fn host_consent_is_separate_exact_and_fails_closed() {
     drop(host);
     assert!(third.present(&id, art, |_, _, _, _| panic!()).is_err());
 }
+
+mod pager_checks {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn overlap_in_both_directions_and_page_limits() {
+        let f = Fixture::new();
+        for i in 0..17u8 {
+            f.put(&format!("d{i}/cover.png"), &[PNG, &[i]].concat());
+            let title = format!("title=Take{i:02}");
+            f.put(&format!("d{i}/s.flac"), &flac(&[&title], false));
+        }
+        let db = f.index(false, 17);
+        let (view, v, rows) = publisher(&f);
+        let list = search(&db, "");
+        let ids: Vec<u8> = items(&list)
+            .iter()
+            .zip(&rows)
+            .map(|(item, r)| {
+                assert_eq!(text(item, "id"), r.track);
+                text(item, "title")[4..].parse().unwrap()
+            })
+            .collect();
+        assert_eq!(ids.len(), 17);
+        let source = |i: usize| Witness {
+            track: rows[i].track.clone(),
+            version: rows[i].version.clone(),
+            cover: Some((Origin::External, sha256(&[PNG, &[ids[i]]].concat()))),
+        };
+        let calls = Cell::new(0);
+        let mut pager = view
+            .pager(
+                &v.publication,
+                || true,
+                |b| {
+                    calls.set(calls.get() + 1);
+                    Ok((1, 1, vec![*b.last().unwrap(), 2, 3]))
+                },
+            )
+            .unwrap();
+        for (turn, off) in [0, 1, 0].into_iter().enumerate() {
+            let w = (off..off + 16).map(&source).collect();
+            let store = pager.advance(w).unwrap();
+            assert_eq!(store.descriptors().len(), 16);
+            for (slot, desc) in store.descriptors().iter().enumerate() {
+                let i = off + slot;
+                assert_eq!(desc.track, rows[i].track);
+                assert_eq!(desc.version, rows[i].version);
+                let a = desc.artwork.as_ref().unwrap();
+                assert!(a.origin == Origin::External);
+                assert_eq!(a.source, sha256(&[PNG, &[ids[i]]].concat()));
+                assert_eq!(a.revision, sha256(&[ids[i], 2, 3]));
+            }
+            match turn {
+                0 => assert_eq!(calls.get(), 16),
+                1 => assert_eq!(calls.get(), 17),
+                _ => assert_eq!(calls.get(), 18),
+            }
+        }
+        assert!(view.pager("changed", || true, |_| panic!()).is_err());
+        assert!(view.pager(&v.publication, || false, |_| panic!()).is_err());
+        for invalid in [
+            Vec::new(),
+            (0..17).map(&source).collect(),
+            vec![source(0), source(0)],
+        ] {
+            let mut other = view
+                .pager(&v.publication, || true, |_| Ok((1, 1, vec![1, 2, 3])))
+                .unwrap();
+            assert!(other.advance(invalid).is_err());
+            assert!(other.advance(vec![source(0)]).is_err());
+        }
+        let mut stale = source(0);
+        stale.version = "0".repeat(64);
+        assert!(pager.advance(vec![stale]).is_err());
+    }
+
+    #[test]
+    fn shared_bytes_keep_separate_approvals_and_origins() {
+        let f = Fixture::new();
+        f.put("a.flac", &flac(&["title=Inside"], true));
+        f.put("d/b.flac", &flac(&["title=Outside"], false));
+        f.put("d/cover.png", PNG);
+        let db = f.index(false, 2);
+        let (view, v, rows) = publisher(&f);
+        let list = search(&db, "");
+        let inside = items(&list)
+            .iter()
+            .position(|i| text(i, "title") == "Inside")
+            .unwrap();
+        let embedded = &rows[inside];
+        let external = &rows[1 - inside];
+        let calls = Cell::new(0);
+        let mut pager = view
+            .pager(
+                &v.publication,
+                || true,
+                |b| {
+                    assert_eq!(b, PNG);
+                    calls.set(calls.get() + 1);
+                    Ok((1, 1, vec![12, 34, 56]))
+                },
+            )
+            .unwrap();
+        let seed = pager
+            .advance(vec![witness(embedded, Origin::Embedded)])
+            .unwrap();
+        assert!(seed.descriptors()[0].artwork == Some(cover(Origin::Embedded)));
+        let mut withheld = witness(embedded, Origin::Embedded);
+        withheld.cover = None;
+        let ready = pager
+            .advance(vec![witness(external, Origin::External), withheld])
+            .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(ready.descriptors()[0].artwork == Some(cover(Origin::External)));
+        assert!(ready.descriptors()[1].artwork.is_none());
+        let mut expected = (*external).clone();
+        expected.artwork = Some(cover(Origin::External));
+        let mut revoked = (*embedded).clone();
+        revoked.artwork = Some(cover(Origin::Embedded));
+        assert!(ready.approve(v.clone(), vec![revoked]).is_err());
+        {
+            let approved = vec![expected, (*embedded).clone()];
+            let (mut page, stop) = ready.approve(v.clone(), approved).unwrap();
+            page.preview(&v, 0, |p| assert_eq!(p.unwrap(), [12, 34, 56]))
+                .unwrap();
+            page.preview(&v, 1, |p| assert!(p.is_none())).unwrap();
+            stop.withdraw();
+            assert!(page.preview(&v, 0, |_| panic!()).is_err());
+        }
+        let wrong = pager
+            .advance(vec![witness(external, Origin::Embedded)])
+            .unwrap();
+        assert!(wrong.descriptors()[0].artwork.is_none());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn fresh_source_checks_and_repair_even_after_a_hit() {
+        let f = Fixture::new();
+        f.put("a.flac", &flac(&["title=A"], true));
+        f.index(false, 1);
+        let (view, v, rows) = publisher(&f);
+        let next = || vec![witness(&rows[0], Origin::Embedded)];
+        let calls = Cell::new(0);
+        let mut pager = view
+            .pager(
+                &v.publication,
+                || true,
+                |b| {
+                    assert_eq!(b, PNG);
+                    calls.set(calls.get() + 1);
+                    match calls.get() {
+                        1 => Err("declined"),
+                        2 => Ok((1, 1, vec![12, 34])),
+                        _ => Ok((1, 1, vec![12, 34, 56])),
+                    }
+                },
+            )
+            .unwrap();
+        for expected in [false, false, true, true] {
+            let store = pager.advance(next()).unwrap();
+            assert_eq!(store.descriptors()[0].artwork.is_some(), expected);
+        }
+        assert_eq!(calls.get(), 3);
+        let path = f.state.join("art").join(sha256(PNG));
+        let mut altered = PNG.to_vec();
+        *altered.last_mut().unwrap() ^= 1;
+        for bad in [Some(altered), Some(vec![0; (2 << 20) + 1]), None] {
+            match bad {
+                Some(bytes) => storage::store(&path, &bytes).unwrap(),
+                None => fs::remove_file(&path).unwrap(),
+            }
+            let before = calls.get();
+            let missing = pager.advance(next()).unwrap();
+            assert!(missing.descriptors()[0].artwork.is_none());
+            assert_eq!(calls.get(), before);
+            storage::store(&path, PNG).unwrap();
+            let repaired = pager.advance(next()).unwrap();
+            assert!(repaired.descriptors()[0].artwork == Some(cover(Origin::Embedded)));
+            assert_eq!(calls.get(), before + 1);
+        }
+    }
+
+    #[test]
+    fn expired_warm_page_and_retired_pager_never_resume() {
+        let f = Fixture::new();
+        f.put("a.flac", &flac(&["title=A"], true));
+        f.index(false, 1);
+        let (view, v, rows) = publisher(&f);
+        let next = || vec![witness(&rows[0], Origin::Embedded)];
+        for explicit in [false, true] {
+            let tick = Cell::new(0);
+            let calls = Cell::new(0);
+            let mut pager = view
+                .pager(
+                    &v.publication,
+                    || tick.get() < 1,
+                    |_| {
+                        calls.set(calls.get() + 1);
+                        Ok((1, 1, vec![12, 34, 56]))
+                    },
+                )
+                .unwrap();
+            assert!(pager.advance(next()).unwrap().descriptors()[0]
+                .artwork
+                .is_some());
+            if explicit {
+                pager.retire();
+            } else {
+                tick.set(1);
+            }
+            assert!(pager.advance(next()).is_err());
+            tick.set(0);
+            assert!(pager.advance(next()).is_err());
+            assert_eq!(calls.get(), 1);
+        }
+    }
+
+    #[test]
+    fn cancellation_during_decode_cannot_seed_or_revive() {
+        let f = Fixture::new();
+        f.put("a.flac", &flac(&["title=A"], true));
+        f.index(false, 1);
+        let (view, v, rows) = publisher(&f);
+        let next = || vec![witness(&rows[0], Origin::Embedded)];
+        let live = Cell::new(true);
+        let calls = Cell::new(0);
+        let mut pager = view
+            .pager(
+                &v.publication,
+                || live.get(),
+                |_| {
+                    calls.set(calls.get() + 1);
+                    live.set(false);
+                    Ok((1, 1, vec![12, 34, 56]))
+                },
+            )
+            .unwrap();
+        assert!(pager.advance(next()).is_err());
+        assert_eq!(calls.get(), 1);
+        live.set(true);
+        assert!(pager.advance(next()).is_err());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn publication_outage_is_permanent_for_warm_pager() {
+        let f = Fixture::new();
+        f.put("a.flac", &flac(&["title=A"], true));
+        f.index(false, 1);
+        let (view, v, rows) = publisher(&f);
+        let next = || vec![witness(&rows[0], Origin::Embedded)];
+        let mut pager = view
+            .pager(&v.publication, || true, |_| Ok((1, 1, vec![12, 34, 56])))
+            .unwrap();
+        assert!(pager.advance(next()).unwrap().descriptors()[0]
+            .artwork
+            .is_some());
+        let inactive = f.root.join("inactive");
+        fs::rename(&f.state, &inactive).unwrap();
+        assert!(pager.advance(next()).is_err());
+        fs::rename(&inactive, &f.state).unwrap();
+        assert!(pager.advance(next()).is_err());
+    }
+}

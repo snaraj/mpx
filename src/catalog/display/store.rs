@@ -2,6 +2,9 @@
 //! fetches descriptors and grants an independent visit. No persistent cache.
 #[path = "issuer.rs"]
 pub mod issuer;
+#[path = "overlap.rs"]
+mod overlap;
+pub use overlap::Pager;
 
 use super::{
     hex, prepare, string, Approval, Artwork, Origin, Page, Publication, Result, Visit, Withdrawal,
