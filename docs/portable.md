@@ -1,5 +1,7 @@
 # Portable options
 
+[Diagnose a playback problem](diagnostics.md) in **Settings → Developer**. Recording starts off.
+
 ## One file for phones and computers
 
 Run `make portable` or `python3 -IB tools/bundle.py` from the project root.

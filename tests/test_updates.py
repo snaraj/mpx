@@ -21,6 +21,22 @@ REV, MERGE, PRIOR, DIGEST = "1"*40, "2"*40, "3"*40, "d"*64
 TAG = "v0.3.0-alpha.5"
 
 
+class SourceBadges(unittest.TestCase):
+    def test_badges_match_source_and_chart(self):
+        import re
+        import xml.etree.ElementTree as xml
+        readme = (u.ROOT / "README.md").read_text()
+        for badge, label, file, pattern in (
+                ("version", "Source version", "src/version.rs", r'VERSION: &str = "([0-9.]+)"'),
+                ("chart", "Helm chart", "deploy/mpx/Chart.yaml", r"^version: ([0-9.]+)$")):
+            number = re.search(pattern, (u.ROOT / file).read_text(), re.M)[1]
+            path = f"docs/{badge}.svg"
+            self.assertIn(f"[![{label} {number}]({path})]({file})", readme)
+            image = xml.parse(u.ROOT / path).getroot()
+            self.assertEqual(image.findall(".//{*}text")[-1].text, number)
+            self.assertIn(number, image.get("aria-label"))
+
+
 @unittest.skipUnless(sys.platform == "darwin", "Mac build publication uses renamex_np")
 class MacPublication(unittest.TestCase):
     def setUp(self):

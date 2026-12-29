@@ -45,6 +45,7 @@ pub(super) fn get(
         "icons.js" => (JS, Cow::Borrowed(include_str!("../../web/icons.js"))),
         "history.js" => (JS, Cow::Borrowed(include_str!("../../web/history.js"))),
         "insights.js" => (JS, Cow::Borrowed(include_str!("../../web/insights.js"))),
+        "diagnostics.js" => (JS, Cow::Borrowed(include_str!("../../web/diagnostics.js"))),
         "sound.js" => (JS, Cow::Borrowed(include_str!("../../web/sound.js"))),
         "profiles.js" => (JS, Cow::Borrowed(include_str!("../../web/profiles.js"))),
         "dsp.js" => (JS, Cow::Borrowed(include_str!("../../web/dsp.js"))),
@@ -203,6 +204,7 @@ async function nativeFailure(attempt){
   if(!liveNative(attempt))return;
   if(isLocal||audio.src.startsWith('blob:'))return stopFailedNative(attempt);
   if(!current?.sha256||fallback)return;
+  report.log(attempt.operation,'media.retry');
   const job=fallback=new AbortController();
   updateControls();
   try {
@@ -324,7 +326,7 @@ mod tests {
             assert!(!get(path, Source::Hosted, false).unwrap().1.is_empty());
         }
         let sound = get("sound.js", Source::Hosted, false).unwrap().1;
-        for path in ["profiles.js", "dsp.js", "guide.js", "icons.js"] {
+        for path in ["profiles.js", "dsp.js", "guide.js", "icons.js", "diagnostics.js"] {
             assert!(sound.contains(&format!("'./{path}'")));
             for source in [Source::Hosted, Source::Folder] {
                 let url = format!("{}{path}", source.document());
