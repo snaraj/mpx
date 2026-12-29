@@ -50,7 +50,9 @@ def unique(pairs):
 
 def read_pin(raw):
     pin = json.loads(raw, object_pairs_hook=unique)
-    require(isinstance(pin, dict) and set(pin) == {'source', 'image', 'manifest', 'archive'}, 'Missing deployment pin')
+    keys = {'source', 'image', 'manifest', 'archive'}
+    require(isinstance(pin, dict) and set(pin) in (keys, keys | {'observability'}), 'Missing deployment pin')
+    summary_enabled(pin)
     for key, pattern in [('source', '[a-f0-9]{40}'), ('image', IMAGE_REF),
                          ('manifest', '[a-f0-9]{64}'), ('archive', '[a-f0-9]{64}')]:
         require(isinstance(pin[key], str) and re.fullmatch(pattern, pin[key]), 'Invalid '+key)
@@ -74,9 +76,25 @@ def verify_git(revision, signers):
     return pin
 
 
+def summary_enabled(pin):
+    if 'observability' not in pin:
+        return False
+    require(pin['observability'] == 'summary', 'Unexpected observability mode')
+    return True
+
+
+def library_env(summary):
+    env = [dict(name='TMPDIR', value='/tmp'), dict(name='HOME', value='/tmp')]
+    if summary:
+        env.append(dict(name='MPX_OBSERVABILITY', value='summary'))
+    return env
+
+
 def render(pin):
+    summary = summary_enabled(pin)
+    options = ['--set-string', 'observability.mode=summary'] if summary else []
     raw = execute('helm', 'template', 'library', 'deploy/mpx', '--namespace', 'mpx',
-                  '--set-string', 'storage=library', '--set-string', 'image='+pin['image'])
+                  '--set-string', 'storage=library', '--set-string', 'image='+pin['image'], *options)
     require(hashlib.sha256(raw).hexdigest() == pin['manifest'], 'Chart render differs from Git pin')
     items = [json.loads(line) for line in execute('yq', 'ea', '-o=json', '-I=0', '.', '-', data=raw).splitlines()]
     require([x['kind'] for x in items] == list(KINDS), 'Unexpected rendered resource set')
@@ -88,7 +106,7 @@ def render(pin):
     require(container['image'] == pin['image'] and container['imagePullPolicy'] == 'Never'
             and container['name'] == 'mpx' and container['workingDir'] == '/app'
             and container['command'] == ['/app/mpx'] and 'args' not in container
-            and container['env'] == [dict(name='TMPDIR', value='/tmp'), dict(name='HOME', value='/tmp')]
+            and 'envFrom' not in container and container['env'] == library_env(summary)
             and container['readinessProbe'] == dict(
                 exec=dict(command=['/app/mpx', 'health']), periodSeconds=15,
                 timeoutSeconds=5, failureThreshold=3), 'Unexpected deployment runtime')

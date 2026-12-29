@@ -12,6 +12,8 @@ use std::time::Instant;
 
 #[cfg(unix)]
 mod activity;
+#[cfg(any(target_os = "linux", test))]
+mod metrics;
 mod bootstrap;
 pub(crate) mod listener;
 pub(crate) use bootstrap::{collection_label, publish_catalog, resume_catalog};

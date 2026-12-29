@@ -53,6 +53,11 @@ spec:
             - name: MPX_DISPOSABLE
               value: "1"
             {{- end }}
+            {{- with .Values.observability }}
+            {{- if ne .mode "summary" }}{{ fail "unsupported observability mode" }}{{ end }}
+            - name: MPX_OBSERVABILITY
+              value: summary
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

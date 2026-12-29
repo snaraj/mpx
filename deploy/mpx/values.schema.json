@@ -4,6 +4,18 @@
   "additionalProperties": false,
   "required": ["image", "storage"],
   "properties": {
+    "observability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["summary"],
+          "description": "Optional aggregate counters on the existing local stderr channel."
+        }
+      }
+    },
     "storage": {
       "type": "string",
       "enum": ["disposable", "library"],
