@@ -827,6 +827,215 @@ fn host_requires_fresh_approval_after_publication_outage() {
         .is_err());
 }
 
+use display::host::{Consent, Host, Rule};
+
+fn allow(peer: &Peer, challenge: &str, rows: &[Approval]) -> Consent {
+    Consent {
+        peer: peer.clone(),
+        challenge: challenge.into(),
+        expires: SystemTime::now() + Duration::from_secs(30),
+        rows: rows
+            .iter()
+            .map(|r| Rule {
+                track: r.track.clone(),
+                version: r.version.clone(),
+                cover: r.artwork.as_ref().map(|a| (a.origin, a.source.clone())),
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn publisher_checks_every_copy_before_presenting_a_text_or_image_slot() {
+    let f = Fixture::new();
+    f.put("a.flac", &flac(&["title=A"], true));
+    f.put("other/b.flac", &flac(&["title=B"], false));
+    f.put("other/cover.png", PNG);
+    f.put("c.flac", &flac(&["title=C"], false));
+    f.index(false, 3);
+    let (view, v, mut rows) = publisher(&f);
+    let peer = attached(&f, &v);
+    let keys: Vec<_> = rows
+        .iter()
+        .map(|r| (r.track.as_str(), r.version.as_str()))
+        .collect();
+    let candidates =
+        |keys: &[(&str, &str)]| view.candidates(&v.publication, &peer.generation, keys, || true);
+    assert!(candidates(&[]).is_err());
+    assert!(candidates(&[keys[0]; 2]).is_err());
+    assert!(candidates(&[(keys[0].0, &"f".repeat(64))]).is_err());
+    assert!(view
+        .candidates("", &peer.generation, &keys, || true)
+        .is_err());
+    assert!(view.candidates(&v.publication, "", &keys, || true).is_err());
+    let mut checks = 0;
+    assert!(view
+        .candidates(&v.publication, &peer.generation, &keys, || {
+            checks += 1;
+            checks <= keys.len() + 1
+        })
+        .is_err());
+    let inspected = candidates(&keys).unwrap();
+    let mut embedded = None;
+    let list = search(&f.open(), "");
+    let mut witnesses = Vec::new();
+    for (i, c) in inspected.into_iter().enumerate() {
+        let item = &items(&list)[i];
+        assert_eq!(c.track, text(item, "id"));
+        assert_eq!(c.version, text(item, "version"));
+        let origin = match text(item, "title") {
+            "A" => {
+                embedded = Some(i);
+                Some(Origin::Embedded)
+            }
+            "B" => Some(Origin::External),
+            "C" => None,
+            _ => panic!(),
+        };
+        assert!(c.cover == origin.map(|o| (o, sha256(PNG))));
+        witnesses.push(Witness {
+            track: c.track,
+            version: c.version,
+            cover: c.cover,
+        });
+        // The operator permits text only for A despite its prepared picture.
+        if origin == Some(Origin::External) {
+            rows[i].artwork = Some(cover(Origin::External));
+        }
+    }
+    let mut decodes = 0;
+    let store = view
+        .prepare_page(
+            &v.publication,
+            witnesses,
+            || true,
+            |_| {
+                decodes += 1;
+                Ok((1, 1, vec![12, 34, 56]))
+            },
+        )
+        .unwrap();
+    assert_eq!(decodes, 1);
+    assert!(store.descriptors()[embedded.unwrap()].artwork.is_some());
+    fs::rename(&f.media, f.root.join("detached")).unwrap();
+    fs::rename(f.state.join("art"), f.root.join("offline")).unwrap();
+    let mut host = Host::default();
+    rows.reverse();
+    let mut revoke = None;
+    let mut s = host
+        .open(
+            &store,
+            peer.clone(),
+            &[2, 1, 0],
+            v.deadline,
+            |challenge, stop| {
+                revoke = Some(stop);
+                Some(allow(&peer, challenge, &rows))
+            },
+        )
+        .unwrap();
+    let id = s.visit().clone();
+    let mut calls = 0;
+    for _ in 0..2 {
+        for (slot, row) in rows.iter().enumerate() {
+            s.present(&id, slot, |bound, n, doc, pixels| {
+                calls += 1;
+                assert!(bound == &id && n == slot);
+                let d = json::parse(doc).unwrap();
+                assert_eq!(text(&d, "track"), row.track);
+                assert_eq!(d.get("art") == Some(&V::Null), row.artwork.is_none());
+                assert_eq!(pixels, row.artwork.as_ref().map(|_| &[12, 34, 56][..]));
+                true
+            })
+            .unwrap();
+        }
+    }
+    assert_eq!(calls, 6);
+    revoke.unwrap().withdraw();
+    assert!(s.present(&id, 0, |_, _, _, _| panic!()).is_err());
+}
+
+#[test]
+fn host_consent_is_separate_exact_and_fails_closed() {
+    let f = Fixture::new();
+    f.put("a.flac", &flac(&["title=One"], true));
+    f.put("b.flac", &flac(&["title=One"], false));
+    f.index(false, 2);
+    let (view, v, mut rows) = publisher(&f);
+    let peer = attached(&f, &v);
+    let store = view
+        .prepare_page(
+            &v.publication,
+            rows.iter().map(|r| witness(r, Origin::Embedded)).collect(),
+            || true,
+            |_| Ok((1, 1, vec![12, 34, 56])),
+        )
+        .unwrap();
+    let art = store
+        .descriptors()
+        .iter()
+        .position(|r| r.artwork.is_some())
+        .unwrap();
+    rows[art].artwork = Some(cover(Origin::Embedded));
+    let mut host = Host::default();
+    assert!(host
+        .open(&store, peer.clone(), &[0; 17], v.deadline, |_, _| panic!())
+        .is_err());
+    for case in 0..12 {
+        assert!(
+            host.open(
+                &store,
+                peer.clone(),
+                &[0, 1],
+                v.deadline,
+                |challenge, stop| {
+                    let mut d = allow(&peer, challenge, &rows);
+                    match case {
+                        0 => return None,
+                        1 => d.peer.device.push('B'),
+                        2 => d.challenge.push('x'),
+                        3 => d.expires = SystemTime::UNIX_EPOCH,
+                        4 => d.rows.reverse(),
+                        5 => d.rows[art].version = "f".repeat(64),
+                        6 => d.rows[art].cover = Some((Origin::External, sha256(PNG))),
+                        7 => d.rows[art].cover = Some((Origin::Embedded, "a".repeat(64))),
+                        8 => d.rows[1 - art].cover = Some((Origin::Embedded, sha256(PNG))),
+                        9 => d.rows.truncate(1),
+                        10 => d.rows[art].track = rows[1 - art].track.clone(),
+                        _ => stop.withdraw(),
+                    }
+                    Some(d)
+                }
+            )
+            .is_err(),
+            "accepted case {case}"
+        );
+    }
+    let open = |host: &mut Host| {
+        host.open(&store, peer.clone(), &[0, 1], v.deadline, |c, _| {
+            Some(allow(&peer, c, &rows))
+        })
+        .unwrap()
+    };
+    let mut first = open(&mut host);
+    let old = first.visit().clone();
+    assert!(host
+        .open(&store, peer.clone(), &[0], v.deadline, |_, _| None)
+        .is_err());
+    assert!(first.present(&old, art, |_, _, _, _| panic!()).is_err());
+    let mut second = open(&mut host);
+    let now = second.visit().clone();
+    assert!(second.present(&old, art, |_, _, _, _| panic!()).is_err());
+    assert!(second.present(&now, art, |_, _, _, _| false).is_err());
+    assert!(second.present(&now, art, |_, _, _, _| panic!()).is_err());
+    let mut third = open(&mut host);
+    let id = third.visit().clone();
+    drop(second);
+    third.present(&id, art, |_, _, _, _| true).unwrap();
+    drop(host);
+    assert!(third.present(&id, art, |_, _, _, _| panic!()).is_err());
+}
+
 mod pager_checks {
     use super::*;
     use std::cell::Cell;
