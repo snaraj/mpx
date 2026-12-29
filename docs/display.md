@@ -77,8 +77,13 @@ time, off the playback worker.
    list into an approval without that independent decision. A subset
    can omit artwork. Adding or substituting a picture fails. Read
    `StoredPage::metadata` and `StoredPage::preview` by approved slot.
-   Preview delivery uses only immutable RGB buffers and the current
-   catalog check. It never reopens a recording or the encoded image.
+   On the first preview for each approved slot, check dimensions, length
+   and digest, then recheck authority before committing. The page borrows
+   these immutable pixels for later reads of the same slot. Every read
+   checks the visit, deadline, withdrawal and current catalog. Changing
+   pages discards all 32 possible references. No recording or encoded
+   image is reopened. The general `Page::preview` callback still validates
+   every response from its external reader.
 5. Withdraw and drop the page and discard the store on loss of eligibility.
    Retire visible client content independently. The store provides no
    route, peer authentication or additional listening permission.

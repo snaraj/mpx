@@ -429,6 +429,17 @@ fn checked_store_separates_witnesses_even_on_reuse() {
         .unwrap();
     }
     assert_eq!(delivered, 2);
+    // A warm result is still private to this slot and active visit.
+    let foreign = Visit {
+        visit: "foreign".into(),
+        ..visit.clone()
+    };
+    assert!(page.preview(&foreign, ext, |_| panic!()).is_err());
+    assert!(page.preview(&visit, rows.len(), |_| panic!()).is_err());
+    page.preview(&visit, ext, |rgb| assert_eq!(rgb.unwrap(), [12, 34, 56]))
+        .unwrap();
+    page.preview(&visit, withheld, |rgb| assert!(rgb.is_none()))
+        .unwrap();
     stop.withdraw();
     assert!(page.preview(&visit, ext, |_| panic!()).is_err());
     assert!(page.metadata(&visit, ext, |_| panic!()).is_err());
@@ -501,6 +512,20 @@ fn checked_store_rejects_stale_unavailable_and_replaced_sources() {
             .is_none()
     );
     storage::store(&stored, PNG).unwrap();
+    let ready = view
+        .prepare_page(
+            &v.publication,
+            vec![source()],
+            || true,
+            |_| Ok((1, 1, vec![12, 34, 56])),
+        )
+        .unwrap();
+    let (mut active, _) = ready
+        .approve(v.clone(), ready.descriptors().to_vec())
+        .unwrap();
+    active
+        .preview(&v, 0, |rgb| assert_eq!(rgb.unwrap(), [12, 34, 56]))
+        .unwrap();
     let mut replaced = false;
     assert!(view
         .prepare_page(
@@ -516,6 +541,7 @@ fn checked_store_rejects_stale_unavailable_and_replaced_sources() {
         )
         .is_err());
     assert!(replaced);
+    assert!(active.preview(&v, 0, |_| panic!()).is_err());
 }
 
 #[cfg(target_os = "macos")]

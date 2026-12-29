@@ -25,6 +25,9 @@ pub struct Store<'a> {
 pub struct StoredPage<'a> {
     page: Page<'a>,
     pixels: &'a HashMap<String, Box<[u8]>>,
+    // A slot and its backing bytes are immutable for the entire borrow.
+    // Never share this evidence with another page or visit.
+    verified: [Option<&'a [u8]>; 32],
 }
 
 impl Publication {
@@ -142,6 +145,7 @@ impl Store<'_> {
             StoredPage {
                 page,
                 pixels: &self.pixels,
+                verified: [None; 32],
             },
             stop,
         ))
@@ -164,18 +168,50 @@ impl StoredPage<'_> {
         slot: usize,
         commit: impl FnOnce(Option<&[u8]>),
     ) -> Result<()> {
-        self.page.preview(
-            visit,
-            slot,
-            |revision, out| {
-                let rgb = self.pixels.get(revision).ok_or(BAD)?;
-                if rgb.len() != out.len() {
-                    return Err(BAD);
-                }
-                out.copy_from_slice(rgb);
-                Ok(())
-            },
-            commit,
-        )
+        let tile = self.page.tiles.get(slot).ok_or(BAD)?;
+        let verified = self.verified.get_mut(slot).ok_or(BAD)?;
+        let active = self.page.checked(visit)?;
+        if let (None, Some(art)) = (*verified, &tile.art) {
+            // Hash outside the withdrawal latch. Only the immutable in-memory
+            // store can reuse the slice. Page::preview still verifies every
+            // result from a host-supplied reader.
+            drop(active);
+            *verified = self
+                .pixels
+                .get(&art.revision)
+                .and_then(|bytes| verify(art, bytes));
+            let _active = self.page.checked(visit)?;
+            commit(*verified);
+        } else {
+            commit(*verified);
+        }
+        Ok(())
+    }
+}
+
+fn verify<'a>(art: &Artwork, bytes: &'a [u8]) -> Option<&'a [u8]> {
+    (bytes.len() == super::size(art.width, art.height).ok()?
+        && super::sha256(bytes) == art.revision)
+        .then_some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_slice_requires_dimensions_and_digest() {
+        let rgb = [12, 34, 56];
+        let mut art = Artwork {
+            source: "0".repeat(64),
+            origin: Origin::Embedded,
+            revision: super::super::sha256(&rgb),
+            width: 1,
+            height: 1,
+        };
+        assert_eq!(verify(&art, &rgb), Some(rgb.as_slice()));
+        assert!(verify(&art, &[12, 34, 57]).is_none());
+        art.width = 2;
+        assert!(verify(&art, &rgb).is_none());
     }
 }
