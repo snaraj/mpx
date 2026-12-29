@@ -6,7 +6,7 @@ async function check(engine){
   const browser=await engine.launch({headless:true,env:childEnv(),
     ...(engine===chromium?{chromiumSandbox:true,args:['--mute-audio','--disable-background-networking']}:{} )});
   try{
-    for(const suite of ['dsp','listening']){
+    for(const suite of ['dsp','listening','diagnostics']){
       try{
         await require('./'+suite+'.cjs').run(browser);
         console.log(engine.name(),suite,'passed');

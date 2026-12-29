@@ -1,4 +1,5 @@
 // macOS keeps each library's playback and downloads on its own origin.
+import {scanStarted} from './app.js';
 import {clearVisuals} from './visual.js';
 import {installIntake} from './intake.js';
 const button=document.querySelector('#source');
@@ -52,13 +53,15 @@ if(local){
   const refresh=add('button','Scan for new music',async()=>{
     refresh.disabled=true;
     change.disabled=true;
+    const finish=scanStarted();
     status.textContent='Checking the shared drive…';
     try{
       const reply=await fetch('/rescan',{method:'POST'});
       if(!reply.ok)throw Error();
+      finish(true);
       status.textContent='Scan complete';
       document.getElementById('library').click();
-    }catch{status.textContent='Could not refresh. Check the drive connection and try again.';}
+    }catch{finish(false);status.textContent='Could not refresh. Check the drive connection and try again.';}
     finally{refresh.disabled=false;change.disabled=false;}
   });
 }

@@ -1,6 +1,9 @@
 //! Host-only, separately approved display pages. Never a listener operation.
 //! See docs/display.md for the trusted inputs and presentation contract.
 #![forbid(unsafe_code)]
+#[cfg(target_os = "macos")]
+pub mod raster;
+pub mod store;
 use super::{hex, object, sha256, string, Engine, Result, BAD, CHANGED, V};
 use std::{
     path::Path,
