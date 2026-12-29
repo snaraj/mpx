@@ -8,6 +8,7 @@ use std::os::raw::{c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 extern "C" {
     fn openat(dir: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
@@ -171,8 +172,72 @@ pub(crate) fn publish_checked<Guard>(
     fill: impl FnOnce(&mut File) -> Result<()>,
     check: impl FnOnce(&File) -> Result<Guard>,
 ) -> Result<()> {
+    replace(dest, fill, |_, _| Ok(()), check)
+}
+/// Publish a catalog once resident readers are ready for it.
+pub(crate) fn publish_catalog<Guard>(
+    dest: &Path,
+    fill: impl FnOnce(&mut File) -> Result<()>,
+    check: impl FnOnce(&File) -> Result<Guard>,
+) -> Result<()> {
+    replace(dest, fill, offer, check)
+}
+/// A complete catalog that resident readers can load before it is published.
+pub(crate) const NEXT: &str = ".mpx-next";
+/// How long a scan waits for them. After that the first request loads the
+/// published catalog itself.
+pub(crate) const READERS: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
+
+fn readers(parent: &File) -> Result<File> {
+    // Scans create this directory. Nothing else locks it.
+    let fd = unsafe { openat(parent.as_raw_fd(), c"verified".as_ptr(), FLAGS | DIRECTORY) };
+    if fd < 0 {
+        return Err(IO);
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+/// Held by a resident reader that has not loaded a waiting catalog. The
+/// system releases it when the reader exits.
+pub(crate) fn reading(dir: &Path) -> Result<File> {
+    let lock = readers(&state_fd(dir)?)?;
+    // LOCK_SH | LOCK_NB
+    if unsafe { flock(lock.as_raw_fd(), 1 | 4) } != 0 {
+        return Err(IO);
+    }
+    Ok(lock)
+}
+/// Show the finished candidate to resident readers and wait until each has
+/// loaded it. The caller holds the writer lock and keeps the returned lock
+/// through the rename.
+fn offer(parent: &File, name: &mut CString) -> Result<Option<File>> {
+    let d = parent.as_raw_fd();
+    let next = CString::new(NEXT).map_err(|_| IO)?;
+    // Without the directory no reader can hold the lock either.
+    let Ok(lock) = readers(parent) else {
+        return Ok(None);
+    };
+    // LOCK_EX | LOCK_NB
+    let loaded = || unsafe { flock(lock.as_raw_fd(), 2 | 4) } == 0;
+    if !loaded() {
+        if unsafe { renameat(d, name.as_ptr(), d, next.as_ptr()) } != 0 {
+            return Err(IO);
+        }
+        *name = next;
+        let start = Instant::now();
+        while !loaded() && start.elapsed() < READERS {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Ok(Some(lock))
+}
+fn replace<Offer, Guard>(
+    dest: &Path,
+    fill: impl FnOnce(&mut File) -> Result<()>,
+    offer: impl FnOnce(&File, &mut CString) -> Result<Offer>,
+    check: impl FnOnce(&File) -> Result<Guard>,
+) -> Result<()> {
     let (parent, name) = parent_fd(dest)?;
-    let tmp = CString::new(format!(".mpx-{}", nonce()?)).map_err(|_| IO)?;
+    let mut tmp = CString::new(format!(".mpx-{}", nonce()?)).map_err(|_| IO)?;
     #[cfg(target_os = "macos")]
     const CREATE_EXCL: i32 = 0x200 | 0x800;
     #[cfg(target_os = "linux")]
@@ -188,11 +253,13 @@ pub(crate) fn publish_checked<Guard>(
     let r = (|| {
         fill(&mut f)?;
         f.sync_all().map_err(|_| IO)?;
+        let offered = offer(&parent, &mut tmp)?;
         let guard = check(&parent)?;
         if unsafe { renameat(d, tmp.as_ptr(), d, name.as_ptr()) } != 0 {
             return Err(IO);
         }
         drop(guard);
+        drop(offered);
         parent.sync_all().map_err(|_| IO)
     })();
     if r.is_err() {

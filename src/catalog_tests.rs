@@ -1085,10 +1085,16 @@ fn catalog_guard_spans_rename_but_not_candidate_preparation() {
     storage::store(&path, b"first").unwrap();
     // Exercise the real rescan path. A room request can still acquire the
     // lock while the scanner is building the next snapshot.
-    crate::runtime::publish_catalog(&f.state, &f.media, None, |file| {
-        let _room = crate::room::Initialization::lock(&f.state)?;
-        file.write_all(b"staged").map_err(|_| storage::IO)
-    })
+    crate::runtime::publish_catalog(
+        &f.state,
+        &f.media,
+        None,
+        |file| {
+            let _room = crate::room::Initialization::lock(&f.state)?;
+            file.write_all(b"staged").map_err(|_| storage::IO)
+        },
+        || Ok(()),
+    )
     .unwrap();
     // An early drop would observe "staged" instead of the new contents.
     storage::publish_checked(
@@ -1108,12 +1114,18 @@ fn rescan_does_not_lock_or_publish_into_a_replaced_directory() {
     let path = f.state.join("library.mpx");
     storage::store(&path, b"original").unwrap();
     let moved = f.root.join("moved");
-    let result = crate::runtime::publish_catalog(&f.state, &f.media, None, |file| {
-        file.write_all(b"candidate").map_err(|_| storage::IO)?;
-        fs::rename(&f.state, &moved).unwrap();
-        DirBuilder::new().mode(0o700).create(&f.state).unwrap();
-        storage::store(&path, b"replacement")
-    });
+    let result = crate::runtime::publish_catalog(
+        &f.state,
+        &f.media,
+        None,
+        |file| {
+            file.write_all(b"candidate").map_err(|_| storage::IO)?;
+            fs::rename(&f.state, &moved).unwrap();
+            DirBuilder::new().mode(0o700).create(&f.state).unwrap();
+            storage::store(&path, b"replacement")
+        },
+        || Ok(()),
+    );
     assert_eq!(result, Err("changed"));
     assert_eq!(fs::read(moved.join("library.mpx")).unwrap(), b"original");
     assert_eq!(fs::read(&path).unwrap(), b"replacement");
@@ -2712,4 +2724,281 @@ fn collection_label_survives_rescan_without_exposing_the_bootstrap_record() {
         .unwrap()
         .get("collection")
         .is_none());
+}
+
+// A scan and a server that keeps serving, as separate owners of the files.
+#[cfg(unix)]
+mod ready_before_publication {
+    use super::*;
+    use std::time::{Duration, Instant};
+    const NEXT: &str = ".mpx-next";
+
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn held(f: &Fixture) -> bool {
+        // A scan would have to wait while a reader holds its shared lock.
+        storage::lock(&f.state.join("verified")).is_err()
+    }
+    fn serving(f: &Fixture, count: usize) -> Engine {
+        let db = f.index(false, count);
+        db.stay_ready();
+        until("reader lock", || held(f));
+        db
+    }
+    fn titles(db: &Engine) -> Vec<String> {
+        items(&search(db, ""))
+            .iter()
+            .map(|i| text(i, "title").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn playback_never_waits_for_a_changed_catalog() {
+        let f = Fixture::new();
+        let data = flac(&["TITLE=Kept"], false);
+        f.put("kept.flac", &data);
+        f.put("removed.flac", &flac(&["TITLE=Removed"], false));
+        let db = serving(&f, 2);
+        let page = search(&db, "");
+        let id = |title: &str| {
+            let all = items(&page).iter();
+            let found = all.filter(|i| text(i, "title") == title).next().unwrap();
+            text(found, "id").to_owned()
+        };
+        let state = object([("op", "state".into())]);
+        for round in 0..3 {
+            if round == 0 {
+                fs::remove_file(f.media.join("removed.flac")).unwrap();
+            }
+            f.put(&format!("a-new-{round}.flac"), &flac(&["TITLE=New"], false));
+            assert_eq!(f.scan(false), Ok(2 + round));
+            assert!(!f.state.join(NEXT).exists());
+            // Nobody can load a catalog now. Requests must not need to.
+            db.during_reload(|| {
+                let req = read(&id("Kept"), &sha256(&data), 0, 7);
+                assert_eq!(db.audio(&req).unwrap().bytes, &data[..7]);
+                assert!(!db.ahead().0);
+                assert!(db.request(&state).is_ok());
+                assert_eq!(titles(&db).len(), 2 + round);
+                let gone = read(&id("Removed"), &sha256(&data), 0, 7);
+                assert_eq!(db.audio(&gone).err(), Some("missing"));
+            });
+            until("old index freed", || db.ahead() == (false, 0));
+            until("reader lock", || held(&f));
+        }
+    }
+
+    #[test]
+    fn two_servers_are_both_ready() {
+        let f = Fixture::new();
+        f.put("one.flac", &flac(&["TITLE=One"], false));
+        let (a, b) = (serving(&f, 1), serving(&f, 1));
+        std::thread::sleep(Duration::from_millis(600));
+        f.put("two.flac", &flac(&["TITLE=Two"], false));
+        assert_eq!(f.scan(false), Ok(2));
+        for db in [&a, &b] {
+            db.during_reload(|| assert_eq!(titles(db).len(), 2));
+        }
+    }
+
+    #[test]
+    fn a_reader_that_does_not_answer_only_delays_a_scan() {
+        let f = Fixture::new();
+        f.put("one.flac", &flac(&["TITLE=One"], false));
+        let db = f.index(false, 1);
+        let stuck = storage::reading(&f.state).unwrap();
+        f.put("two.flac", &flac(&["TITLE=Two"], false));
+        let start = Instant::now();
+        assert_eq!(f.scan(false), Ok(2));
+        assert!((storage::READERS..storage::READERS * 5).contains(&start.elapsed()));
+        assert!(!f.state.join(NEXT).exists());
+        assert_eq!(titles(&db).len(), 2);
+        drop(stuck);
+        // Without a reader nothing waits, and an old candidate is removed.
+        fs::write(f.state.join(NEXT), b"interrupted").unwrap();
+        f.put("three.flac", &flac(&["TITLE=Three"], false));
+        let start = Instant::now();
+        assert_eq!(f.scan(false), Ok(3));
+        assert!(start.elapsed() < storage::READERS);
+        assert!(!f.state.join(NEXT).exists());
+    }
+
+    #[test]
+    fn a_stopped_server_does_not_delay_a_scan() {
+        let f = Fixture::new();
+        f.put("one.flac", &flac(&["TITLE=One"], false));
+        drop(serving(&f, 1));
+        until("released lock", || !held(&f));
+    }
+
+    #[test]
+    fn only_the_checked_file_is_taken_without_a_new_load() {
+        let f = Fixture::new();
+        f.put("one.flac", &flac(&["TITLE=One"], false));
+        let db = serving(&f, 1);
+        let path = f.state.join("library.mpx");
+        let first = fs::read(&path).unwrap();
+        f.put("two.flac", &flac(&["TITLE=Two"], false));
+        assert_eq!(f.scan(false), Ok(2));
+        assert_eq!(titles(&db).len(), 2);
+        let second = fs::read(&path).unwrap();
+        let next = f.state.join(NEXT);
+        let wait = |loaded| until("candidate", || db.ahead().0 == loaded && !held(&f));
+        let quiet = || until("reader lock", || held(&f));
+
+        // Changed in place after it was loaded.
+        quiet();
+        storage::store(&next, &second).unwrap();
+        wait(true);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&next)
+            .unwrap()
+            .write_all(&second[..9])
+            .unwrap();
+        fs::rename(&next, &path).unwrap();
+        db.during_reload(|| {
+            // Taking it would answer "missing" for this unknown recording.
+            let unknown = read(&"0".repeat(32), &"0".repeat(64), 0, 7);
+            assert_eq!(db.audio(&unknown).err(), Some("changed"));
+        });
+        assert_eq!(titles(&db).len(), 2);
+
+        // Another file than the one that was loaded.
+        quiet();
+        storage::store(&next, &second).unwrap();
+        wait(true);
+        fs::remove_file(&next).unwrap();
+        storage::store(&path, &first).unwrap();
+        assert_eq!(titles(&db), ["One"]);
+        until("unused candidate freed", || !db.ahead().0);
+
+        // An invalid one is refused before and after its publication.
+        quiet();
+        storage::store(&next, b"invalid").unwrap();
+        wait(false);
+        assert_eq!(titles(&db), ["One"]);
+        fs::rename(&next, &path).unwrap();
+        assert!(db.request(&object([("op", "state".into())])).is_err());
+        storage::store(&path, &first).unwrap();
+        assert_eq!(titles(&db), ["One"]);
+    }
+
+    #[test]
+    fn an_abandoned_candidate_is_not_kept_in_memory() {
+        let f = Fixture::new();
+        f.put("one.flac", &flac(&["TITLE=One"], false));
+        let db = serving(&f, 1);
+        let next = f.state.join(NEXT);
+        storage::store(&next, &fs::read(f.state.join("library.mpx")).unwrap()).unwrap();
+        until("loaded", || db.ahead().0);
+        until("freed", || !db.ahead().0);
+        // The server is ready for the next scan although the file is there.
+        until("reader lock", || held(&f));
+        assert!(next.exists());
+        f.put("two.flac", &flac(&["TITLE=Two"], false));
+        assert_eq!(f.scan(false), Ok(2));
+        db.during_reload(|| assert_eq!(titles(&db).len(), 2));
+        // A scan without changes removes a left-over candidate too.
+        fs::write(&next, b"interrupted").unwrap();
+        assert_eq!(f.scan(false), Ok(2));
+        assert!(!next.exists());
+    }
+
+    #[test]
+    fn a_scan_checks_its_folder_and_catalog_again_after_waiting() {
+        let f = Fixture::new();
+        f.put("one.flac", &flac(&["TITLE=One"], false));
+        drop(f.index(false, 1));
+        let (path, away) = (f.state.join("library.mpx"), f.root.join("unplugged"));
+        let first = fs::read(&path).unwrap();
+        f.put("two.flac", &flac(&["TITLE=Two"], false));
+        let during = |change: &(dyn Fn() + Sync)| {
+            let _slow = storage::reading(&f.state).unwrap();
+            std::thread::scope(|s| {
+                let scan = s.spawn(|| f.scan(false));
+                until("candidate", || f.state.join(NEXT).exists());
+                change();
+                assert!(scan.join().unwrap().is_err());
+            });
+            assert!(!f.state.join(NEXT).exists());
+        };
+        during(&|| fs::rename(&f.media, &away).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), first);
+        fs::rename(&away, &f.media).unwrap();
+        // Somebody restored a catalog meanwhile.
+        during(&|| storage::store(&path, &first).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), first);
+        assert_eq!(f.scan(false), Ok(2));
+    }
+
+    #[test]
+    fn an_idle_server_is_ready_for_one_scan_after_another() {
+        let f = Fixture::new();
+        f.put("0.flac", &flac(&["TITLE=New"], false));
+        let db = serving(&f, 1);
+        let mut soonest = Duration::MAX;
+        for round in 1..5 {
+            f.put(&format!("{round}.flac"), &flac(&["TITLE=New"], false));
+            assert_eq!(f.scan(false), Ok(1 + round));
+            let start = Instant::now();
+            until("reader lock", || held(&f));
+            soonest = soonest.min(start.elapsed());
+            // No request came, but the old index is gone already.
+            until("one index", || db.ahead() == (false, 0));
+            db.during_reload(|| assert_eq!(titles(&db).len(), 1 + round));
+        }
+        assert!(soonest < Duration::from_millis(150), "{soonest:?}");
+    }
+
+    #[test]
+    fn a_delayed_request_does_not_bring_back_an_older_catalog() {
+        let f = Fixture::new();
+        f.put("one.flac", &flac(&["TITLE=One"], false));
+        let db = serving(&f, 1);
+        let (path, next) = (f.state.join("library.mpx"), f.state.join(NEXT));
+        let first = fs::read(&path).unwrap();
+        f.put("two.flac", &flac(&["TITLE=Two"], false));
+        assert_eq!(f.scan(false), Ok(2));
+        let second = fs::read(&path).unwrap();
+        storage::store(&path, &first).unwrap();
+        assert_eq!(titles(&db), ["One"]);
+        until("reader lock", || held(&f));
+        storage::store(&next, &second).unwrap();
+        until("loaded", || db.ahead().0);
+        std::thread::scope(|s| {
+            let late = db.during_adoption(|| {
+                fs::rename(&next, &path).unwrap();
+                let late = s.spawn(|| titles(&db));
+                std::thread::sleep(Duration::from_millis(200));
+                storage::store(&path, &first).unwrap();
+                late
+            });
+            assert_eq!(late.join().unwrap(), ["One"]);
+        });
+    }
+
+    #[test]
+    fn a_library_with_another_source_is_never_taken() {
+        let (f, other) = (Fixture::new(), Fixture::new());
+        f.put("one.flac", &flac(&["TITLE=One"], false));
+        other.put("two.flac", &flac(&["TITLE=Two"], false));
+        drop(other.index(false, 1));
+        let db = serving(&f, 1);
+        let next = f.state.join(NEXT);
+        storage::store(&next, &fs::read(other.state.join("library.mpx")).unwrap()).unwrap();
+        until("loaded", || db.ahead().0);
+        fs::rename(&next, f.state.join("library.mpx")).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                db.request(&object([("op", "state".into())])),
+                Err("changed")
+            );
+        }
+    }
 }

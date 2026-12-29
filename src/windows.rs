@@ -388,6 +388,13 @@ pub fn publish_checked<Guard>(
         check,
     )
 }
+pub fn publish_catalog<Guard>(
+    dest: &Path,
+    fill: impl FnOnce(&mut File) -> Result<()>,
+    check: impl FnOnce(&File) -> Result<Guard>,
+) -> Result<()> {
+    publish_checked(dest, fill, check)
+}
 pub fn publish(dest: &Path, fill: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     publish_checked(dest, fill, |_| Ok(()))
 }
