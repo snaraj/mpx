@@ -130,6 +130,9 @@ class NativeBuilds(unittest.TestCase):
         if args[0] == "nice":
             self.assertEqual(tuple(args[:3]), check.GENTLY)
             args = args[3:]
+            if check.sys.platform == "darwin":
+                self.assertEqual(args[:2], ["/usr/bin/env", f"DYLD_LIBRARY_PATH={self.work / 'lib'}"])
+                args = args[2:]
         if args[0] == "/fixture/rustc":
             self.assertTrue(kwargs["check"])
             self.assertEqual(kwargs["timeout"], 600)
@@ -140,7 +143,7 @@ class NativeBuilds(unittest.TestCase):
             self.assertEqual(env["HOME"], str(output.parent))
             self.assertEqual(env["TMPDIR"], str(output.parent))
             self.assertNotIn("EXTRA", env)
-            self.assertEqual("DYLD_LIBRARY_PATH" in env, check.sys.platform == "darwin")
+            self.assertNotIn("DYLD_LIBRARY_PATH", env)
             binding = str(self.work / "mpx-fixture-launcher") if name == self.names[2] else None
             self.assertEqual(env.get("MPX_NATIVE_IMPORT"), binding)
             self.compiles.append((name, args[1:-3], output.parent))

@@ -207,9 +207,14 @@ def compile_batch(work, compiler, env, targets, workers, *, publish):
             build_env = dict(env, HOME=str(directory), TMPDIR=str(directory))
             if name == "native-import-tests":
                 build_env["MPX_NATIVE_IMPORT"] = str(work / "mpx-fixture-launcher")
+            # On macOS nice drops the compiler's loader path. Set the selected
+            # toolchain library directory only for rustc and its helpers.
+            launch = list(GENTLY)
+            if sys.platform == "darwin":
+                launch += ["/usr/bin/env", "DYLD_LIBRARY_PATH=" + build_env.pop("DYLD_LIBRARY_PATH")]
             start = time.monotonic()
             try:
-                subprocess.run([*GENTLY, compiler, "--edition=2021", *targets[name], "src/main.rs",
+                subprocess.run([*launch, compiler, "--edition=2021", *targets[name], "src/main.rs",
                                 "-o", directory / name], cwd=work, env=build_env,
                                stdin=subprocess.DEVNULL, check=True, timeout=600)
                 info = (directory / name).lstat()
