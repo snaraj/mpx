@@ -51,7 +51,18 @@ pub struct OriginalsPage<'a> {
 fn single<'a>(tags: &'a V, keys: &[&str]) -> Result<Option<&'a str>> {
     match values(tags, keys)? {
         [] => Ok(None),
-        [one] => Ok(Some(one.as_str().ok_or(BAD)?)),
+        [one] => {
+            let text = one.as_str().ok_or(BAD)?;
+            // The ordinary label check already excludes embeddings, overrides
+            // and isolates. Reject direction marks in the optional fields too.
+            if text
+                .chars()
+                .any(|c| matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}'))
+            {
+                return Err(BAD);
+            }
+            Ok(Some(text))
+        }
         _ => Err(BAD),
     }
 }

@@ -147,6 +147,9 @@ the original page path when those fields have no separate approval.
    order before reading additional tags from the pinned catalog. No cover or
    recording file is read. A malformed grant, conflicting spelling, repeated
    scalar or unsupported requested label rejects the page.
+   Additional labels reject Unicode bidirectional controls, including the
+   Arabic, left-to-right and right-to-left marks. Ordinary right-to-left
+   text remains valid. Do not rewrite the original tag to force a match.
 3. `OriginalsPage::metadata` has the same document shape and limit as the
    ordinary page. With the respective approval, a single original `disc`
    or `track` tag may fill an absent `discNumber` or `trackNumber`. Preserve
