@@ -273,7 +273,7 @@ fn make_row(
             .collect(),
     );
     Ok(object([
-        // Private provenance only. Reprobe earlier covered rows once, even
+        // Private provenance only. Explicitly rescan earlier covered rows once, even
         // with an unchanged sidecar. Equal hashes do not prove origin.
         ("embedded", info.art.is_some().into()),
         ("path", rel.into()),
@@ -1709,6 +1709,23 @@ pub(crate) fn sync_catalog_dir(parent: &File) -> Result<()> {
 }
 
 pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
+    scan_with_origins(dir, source, defer, true)
+}
+
+// A retained publication can pin the exact catalog file. Keep the same
+// change detection at startup without rewriting an otherwise unchanged
+// catalog solely for cover provenance. An explicit scan opts into repair.
+#[cfg(unix)]
+pub(crate) fn scan_at_startup(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
+    scan_with_origins(dir, source, defer, false)
+}
+
+fn scan_with_origins(
+    dir: &Path,
+    source: &Path,
+    defer: bool,
+    repair_origins: bool,
+) -> Result<usize> {
     if !dir.is_absolute() || dir.canonicalize().map_err(|_| IO)? != dir || dir.starts_with(source) {
         return Err(BAD);
     }
@@ -1750,7 +1767,8 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
             sig: string(item, "sig")?.into(),
             folder: folders.label(string(item, "folder")?),
             hashed: !hash.is_empty(),
-            needs_origin: matches!(data.get("cover"), Some(V::Str(_)))
+            needs_origin: repair_origins
+                && matches!(data.get("cover"), Some(V::Str(_)))
                 && item.get("embedded").and_then(V::as_bool).is_none(),
         };
         // Only non-embedded rows identify the selected folder image.
