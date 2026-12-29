@@ -34,6 +34,7 @@ PUBLIC = {
     "src": ("windows.rs", "windows_acl.rs", "session_cli.rs", "version.rs", "wizard.rs", "continuous.rs", "output.rs", "transport.rs", "intake_transfer.rs",
              "audio_tests.rs", "catalog.rs", "catalog_tests.rs", "codec.rs", "desktop.rs", "display_tests.rs", "extra.rs", "flac.rs", "json.rs", "mac.rs", "main.rs", "organize.rs", "playlists.rs", "probe.rs", "room.rs", "runtime.rs", "scale_tests.rs", "storage.rs"),
     "src/catalog": ("display.rs",),
+    "src/catalog/display": ("raster.rs", "store.rs"),
     "src/mac": ("intake.rs", "tags.rs", "publish.rs", "choose.rs", "assets.rs", "bridge.rs", "native.rs", "objc.rs", "tasks.rs"),
     "src/probe": ("aac.rs", "aiff.rs", "ape.rs", "asf.rs", "flac.rs", "mp3.rs", "mp4.rs", "ogg.rs", "tests.rs", "wave.rs"),
     "src/runtime/listener": ("selection.rs",),
@@ -365,6 +366,13 @@ def native(work, env, *, test=False, jobs="auto", timing=None):
             syntax.check_returncode()
             if "1 passed;" not in syntax.stdout:
                 raise SystemExit("Missing Mac embedded player syntax check")
+            for case in ("catalog::display::raster::tests::pipe_lifecycle",
+                         "catalog_tests::display_tests::mac_store_end_to_end"):
+                result = subprocess.run([out, "--ignored", "--exact", case], cwd=work, env=env,
+                                        stdout=subprocess.PIPE, text=True, check=True, timeout=120)
+                print(result.stdout, end="")
+                if "1 passed;" not in result.stdout:
+                    raise SystemExit("Missing offline display check")
             demo = ROOT / ".local/demo"
             if demo.is_dir() and not demo.is_symlink():
                 paths = sorted(path for path in demo.glob("*/*.flac")

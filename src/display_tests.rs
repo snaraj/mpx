@@ -308,3 +308,238 @@ fn verify_normalization_bounds_and_digest() {
     large.resize((2 << 20) + 1, 0);
     assert!(display::prepare(&sha256(&large), Origin::Embedded, &large, |_| panic!()).is_err());
 }
+
+use display::store::Witness;
+
+fn witness(row: &Approval, origin: Origin) -> Witness {
+    Witness {
+        track: row.track.clone(),
+        version: row.version.clone(),
+        cover: Some((origin, sha256(PNG))),
+    }
+}
+
+#[test]
+fn checked_store_separates_witnesses_even_on_reuse() {
+    let f = Fixture::new();
+    f.put("embedded.flac", &flac(&["title=A"], true));
+    f.put("external/song.flac", &flac(&["title=B"], false));
+    f.put("external/cover.png", PNG);
+    f.put("other.flac", &flac(&["title=C"], true));
+    f.put("withheld.flac", &flac(&["title=D"], true));
+    f.index(false, 4);
+    let (view, visit, rows) = publisher(&f);
+    let origins: Vec<_> = items(&search(&f.open(), ""))
+        .iter()
+        .map(|item| {
+            if text(item, "title") == "B" {
+                Origin::External
+            } else {
+                Origin::Embedded
+            }
+        })
+        .collect();
+    let ext = origins.iter().position(|o| *o == Origin::External).unwrap();
+    let withheld = (ext + 1) % rows.len();
+    let wrong = (ext + 2) % rows.len();
+    let mut sources: Vec<_> = rows
+        .iter()
+        .zip(&origins)
+        .map(|(r, o)| witness(r, *o))
+        .collect();
+    sources[withheld].cover = None;
+    sources[wrong].cover = Some((Origin::External, sha256(PNG)));
+    let mut decodes = 0;
+    let store = view
+        .prepare_page(
+            &visit.publication,
+            sources,
+            || true,
+            |b| {
+                assert_eq!(b, PNG);
+                decodes += 1;
+                Ok((1, 1, vec![12, 34, 56]))
+            },
+        )
+        .unwrap();
+    assert_eq!(decodes, 1);
+    let mut approvals = store.descriptors().to_vec();
+    for (i, r) in approvals.iter().enumerate() {
+        if i == withheld || i == wrong {
+            assert!(r.artwork.is_none());
+        } else {
+            assert!(r.artwork.as_ref() == Some(&cover(origins[i])));
+        }
+    }
+    fs::rename(&f.media, f.root.join("detached")).unwrap();
+    fs::rename(f.state.join("art"), f.root.join("offline")).unwrap();
+    approvals[withheld].artwork = Some(cover(Origin::Embedded));
+    assert!(store.approve(visit.clone(), approvals.clone()).is_err());
+    approvals[withheld].artwork = None;
+    let (mut page, stop) = store.approve(visit.clone(), approvals.clone()).unwrap();
+    let mut delivered = 0;
+    for slot in 0..rows.len() {
+        page.metadata(&visit, slot, |s| {
+            assert_eq!(text(&json::parse(s).unwrap(), "track"), rows[slot].track)
+        })
+        .unwrap();
+        page.preview(&visit, slot, |rgb| {
+            if slot == withheld || slot == wrong {
+                assert!(rgb.is_none());
+            } else {
+                assert_eq!(rgb.unwrap(), [12, 34, 56]);
+                delivered += 1;
+            }
+        })
+        .unwrap();
+    }
+    assert_eq!(delivered, 2);
+    stop.withdraw();
+    assert!(page.preview(&visit, ext, |_| panic!()).is_err());
+    assert!(page.metadata(&visit, ext, |_| panic!()).is_err());
+    let next = Visit {
+        visit: "visit-2".into(),
+        ..visit
+    };
+    approvals[ext].artwork = None;
+    let (mut page, _) = store
+        .approve(next.clone(), vec![approvals[ext].clone()])
+        .unwrap();
+    page.preview(&next, 0, |rgb| assert!(rgb.is_none()))
+        .unwrap();
+}
+
+#[test]
+fn checked_store_rejects_stale_unavailable_and_replaced_sources() {
+    let f = Fixture::new();
+    f.put("title.flac", &flac(&["title=A"], true));
+    f.index(false, 1);
+    let (view, v, rows) = publisher(&f);
+    let source = || witness(&rows[0], Origin::Embedded);
+    let build =
+        |pin: &str, input| view.prepare_page(pin, input, || true, |_| panic!("unapproved decode"));
+    assert!(build(&v.publication, vec![]).is_err());
+    assert!(build(&v.publication, (0..33).map(|_| source()).collect()).is_err());
+    assert!(build(&"0".repeat(64), vec![source()]).is_err());
+    let mut stale = source();
+    stale.version = "0".repeat(64);
+    assert!(build(&v.publication, vec![stale]).is_err());
+    let mut wrong = source();
+    wrong.cover.as_mut().unwrap().1 = "1".repeat(64);
+    assert!(build(&v.publication, vec![wrong]).unwrap().descriptors()[0]
+        .artwork
+        .is_none());
+    let failed = view
+        .prepare_page(&v.publication, vec![source()], || true, |_| Err("invalid"))
+        .unwrap();
+    assert!(failed.descriptors()[0].artwork.is_none());
+    let current = std::cell::Cell::new(true);
+    assert!(view
+        .prepare_page(
+            &v.publication,
+            vec![source()],
+            || current.get(),
+            |_| {
+                current.set(false);
+                Ok((1, 1, vec![1, 2, 3]))
+            }
+        )
+        .is_err());
+    assert!(!current.get());
+    let stored = f.state.join("art").join(sha256(PNG));
+    for invalid in [b"garbage".to_vec(), vec![0; (2 << 20) + 1]] {
+        storage::store(&stored, &invalid).unwrap();
+        assert!(
+            build(&v.publication, vec![source()]).unwrap().descriptors()[0]
+                .artwork
+                .is_none()
+        );
+    }
+    fs::remove_file(&stored).unwrap();
+    assert!(
+        build(&v.publication, vec![source()]).unwrap().descriptors()[0]
+            .artwork
+            .is_none()
+    );
+    storage::store(&stored, PNG).unwrap();
+    let mut replaced = false;
+    assert!(view
+        .prepare_page(
+            &v.publication,
+            vec![source()],
+            || true,
+            |_| {
+                let file = f.state.join("library.mpx");
+                storage::store(&file, &fs::read(&file).unwrap()).unwrap();
+                replaced = true;
+                Ok((1, 1, vec![12, 34, 56]))
+            }
+        )
+        .is_err());
+    assert!(replaced);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "run separately from tests that depend on pipe EOF"]
+fn mac_store_end_to_end() {
+    use display::raster::Decoder;
+    let f = Fixture::new();
+    let path = f.root.join("raster");
+    assert!(std::process::Command::new("/usr/bin/swiftc")
+        .args(["-O", "tools/display.swift", "-o"])
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success());
+    let helper = Decoder::new(&path).unwrap();
+    let encoded = fs::read("web/wizard.png").unwrap();
+    f.put("cover.png", &encoded);
+    f.put("one.flac", &flac(&["title=1"], false));
+    f.put("two.flac", &flac(&["title=2"], false));
+    f.index(false, 2);
+    let (view, visit, rows) = publisher(&f);
+    let mut calls = 0;
+    let input = rows
+        .iter()
+        .map(|r| Witness {
+            track: r.track.clone(),
+            version: r.version.clone(),
+            cover: Some((Origin::External, sha256(&encoded))),
+        })
+        .collect();
+    let store = view
+        .prepare_page(
+            &visit.publication,
+            input,
+            || true,
+            |b| {
+                calls += 1;
+                helper.decode(b)
+            },
+        )
+        .unwrap();
+    assert_eq!(calls, 1);
+    let art = store.descriptors()[0].artwork.as_ref().unwrap();
+    assert!(art.origin == Origin::External);
+    assert_eq!(art.source, sha256(&encoded));
+    assert_eq!(art.width.max(art.height), 128);
+    assert!(store.descriptors()[1].artwork.as_ref() == Some(art));
+    fs::rename(&f.media, f.root.join("offline-media")).unwrap();
+    fs::rename(f.state.join("art"), f.root.join("offline-art")).unwrap();
+    let (mut page, _) = store
+        .approve(visit.clone(), store.descriptors().to_vec())
+        .unwrap();
+    let mut visible = 0;
+    for slot in 0..2 {
+        page.preview(&visit, slot, |result| {
+            let rgb = result.unwrap();
+            assert_eq!(rgb.len(), art.width * art.height * 3);
+            assert_eq!(sha256(rgb), art.revision);
+            visible += 1;
+        })
+        .unwrap();
+    }
+    assert_eq!(visible, 2);
+    assert!(helper.decode(&encoded[..encoded.len() - 1]).is_err());
+}
