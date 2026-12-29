@@ -1650,18 +1650,39 @@ fn generated_sleeves_are_bounded_optional_and_tied_to_the_active_catalog() {
     assert_eq!(page("").get("previews"), Some(&V::Bool(false)));
     storage::subdir(&path).unwrap();
     let write = |key: &str, tier: &str| {
-        let bound = [key.as_bytes(), tier.as_bytes(), JPEG].concat();
+        let bound = [
+            b"MPX-sRGB-1\0".as_slice(),
+            key.as_bytes(),
+            tier.as_bytes(),
+            JPEG,
+        ]
+        .concat();
         let bytes = [sha256(&bound).as_bytes(), JPEG].concat();
         storage::store(&path.join(format!("{key}.{tier}")), &bytes).unwrap();
     };
     for tier in ["tiny", "grid"] {
-        write(&hash, tier);
         write(&stale, tier);
+    }
+    // A valid checksum from the profile-blind producer is still obsolete.
+    for tier in ["tiny", "grid"] {
+        let old = [hash.as_bytes(), tier.as_bytes(), JPEG].concat();
+        let bytes = [sha256(&old).as_bytes(), JPEG].concat();
+        storage::store(&path.join(format!("{hash}.{tier}")), &bytes).unwrap();
+    }
+    for response in [
+        page("").get("shelf").unwrap().clone(),
+        fetch(vec![hash.clone().into()]).unwrap(),
+    ] {
+        assert!(response.get("pictures").unwrap().get(&hash).is_none());
+    }
+    for tier in ["tiny", "grid"] {
+        write(&hash, tier);
     }
     let rows = page("");
     let shelf = rows.get("shelf").unwrap();
     assert_eq!(shelf.get("cards").unwrap().as_array().unwrap().len(), 1);
     let check = |data: &V| {
+        assert_eq!(text(data, "conversion"), "sRGB-1");
         let pics = data.get("pictures").unwrap();
         assert_eq!(unbase64(text(pics, &hash)).unwrap(), JPEG);
         assert!(pics.get(&stale).is_none());

@@ -1,10 +1,14 @@
-"""The offline macOS raster boundary sees synthetic bytes only."""
+"""Offline artwork preparation sees synthetic bytes only."""
+import hashlib
+import io
+import runpy
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,3 +51,53 @@ class Display(unittest.TestCase):
                         image(4097), image(4096, 4096), bytes((2 << 20) + 1),
                         image(extra=chunk(b"acTL", bytes(8))), b"\xff\xd8\xff\xd9"):
                 read(bad)
+
+
+class DesktopPreviews(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tool = runpy.run_path(str(ROOT / "tools/preview.py"))
+
+    def test_generation_binds_color_conversion(self):
+        key, tier, data = "a" * 64, "grid", b"test"
+        original = key.encode() + tier.encode() + data
+        expected = hashlib.sha256(b"MPX-sRGB-1\0" + original).hexdigest().encode()
+        self.assertEqual(self.tool["envelope"](key, tier, data), expected + data)
+
+    def test_tagged_pixels_and_alpha(self):
+        try:
+            from PIL import Image, ImageCms
+            srgb = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        except ImportError:
+            self.skipTest("optional Pillow color management unavailable")
+
+        def prepare(mode, color, profile=None):
+            stream = io.BytesIO()
+            image = Image.new(mode, (16, 16), color)
+            image.save(stream, "PNG", icc_profile=profile)
+            return list(self.tool["render"](stream.getvalue(), self.tool["TIERS"]))
+
+        # Exchange two primary columns of a synthetic matrix profile.
+        # Expected blue and red are swapped before the white matte is applied.
+        self.assertEqual((srgb.count(b"rXYZ"), srgb.count(b"bXYZ")), (1, 1))
+        swap = srgb.replace(b"rXYZ", b"temp").replace(b"bXYZ", b"rXYZ").replace(b"temp", b"bXYZ")
+        color = (230, 90, 20)
+        for profile, alpha, expected in ((None, 255, color), (srgb, 255, color),
+                                         (swap, 255, color[::-1]), (swap, 128, (137, 172, 242)),
+                                         (swap, 0, (255, 255, 255))):
+            outputs = prepare("RGBA", color + (alpha,), profile)
+            self.assertEqual([tier for tier, _ in outputs], ["tiny", "grid"])
+            for _, data in outputs:
+                with Image.open(io.BytesIO(data)) as result:
+                    self.assertNotIn("icc_profile", result.info)
+                    self.assertLessEqual(max(abs(a - b) for a, b in
+                                             zip(result.getpixel((8, 8)), expected)), 5)
+        for bad in (b"invalid", srgb[:-1], srgb + b"trailing",
+                    ImageCms.ImageCmsProfile(ImageCms.createProfile("LAB")).tobytes()):
+            with self.assertRaises(ValueError):
+                prepare("RGB", color, bad)
+        # Some Pillow builds defer the optional native library import.
+        with mock.patch.object(ImageCms, "ImageCmsProfile", side_effect=ImportError):
+            with self.assertRaises(ValueError):
+                prepare("RGB", color, srgb)
+            self.assertEqual(len(prepare("RGB", color)), 2)
