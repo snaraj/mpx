@@ -826,3 +826,401 @@ fn host_requires_fresh_approval_after_publication_outage() {
         ))
         .is_err());
 }
+
+use crate::display::issuer::album::{AlbumDecision, Group};
+
+const FRONT: Option<(Origin, &[u8])> = Some((Origin::Embedded, PNG));
+
+struct AlbumTrial<'a> {
+    files: Fixture,
+    store: display::store::Store<'a>,
+    peer: Peer,
+    cutoff: Instant,
+}
+
+// One-based file numbers. The final file can have a distinct cover or none.
+// Deliberately normalize all sources to identical RGB to expose unsafe reuse.
+fn album_trial(
+    count: usize,
+    prepared: usize,
+    changes: &[(usize, &str)],
+    last: Option<(Origin, &[u8])>,
+    check: impl FnOnce(AlbumTrial<'_>),
+) {
+    let files = Fixture::new();
+    let mut sources = Vec::new();
+    for n in 1..=count {
+        let number = format!("tracknumber={n}");
+        let mut tags: Vec<&str> = vec![
+            "album=One",
+            "albumartist=Band",
+            "edition=First",
+            "version=Mono",
+            "date=2001-04-15",
+            "discnumber=1",
+            &number,
+        ];
+        let edits = changes
+            .iter()
+            .filter(|(row, _)| *row == n)
+            .map(|(_, tag)| *tag);
+        tags.retain(|tag| {
+            !edits
+                .clone()
+                .any(|edit| edit.split('=').next() == tag.split('=').next())
+        });
+        tags.extend(edits.filter(|edit| !edit.ends_with('=')));
+        let source = if n == count { last } else { FRONT };
+        let mut bytes = flac(&tags, matches!(source, Some((Origin::Embedded, _))));
+        match source {
+            Some((Origin::External, image)) => files.put("cover.png", image),
+            Some((Origin::Embedded, image)) => {
+                let start = bytes.len() - PNG.len();
+                assert_eq!(&bytes[start..], PNG);
+                bytes[start..].copy_from_slice(image);
+            }
+            None => {}
+        }
+        files.put(&format!("{n:02}.flac"), &bytes);
+        sources.push(source.map(|(origin, image)| (origin, sha256(image))));
+    }
+    files.index(false, count);
+    let (view, v, rows) = publisher(&files);
+    let peer = attached(&files, &v);
+    let inputs = rows
+        .into_iter()
+        .zip(&sources)
+        .take(prepared)
+        .map(|(row, source)| Witness {
+            track: row.track,
+            version: row.version,
+            cover: source.clone(),
+        })
+        .collect();
+    let store = view
+        .prepare_page(
+            &v.publication,
+            inputs,
+            || true,
+            |_| Ok((1, 1, vec![12, 34, 56])),
+        )
+        .unwrap();
+    assert_eq!(store.descriptors().len(), prepared);
+    for (row, source) in store.descriptors().iter().zip(sources) {
+        assert!(row.artwork.as_ref().map(|a| (a.origin, a.source.clone())) == source);
+    }
+    check(AlbumTrial {
+        files,
+        store,
+        peer,
+        cutoff: v.deadline,
+    });
+}
+
+fn group(members: u16, representative: usize) -> Group {
+    Group {
+        members,
+        representative,
+    }
+}
+
+impl AlbumTrial<'_> {
+    fn request(
+        &self,
+        owner: &mut Issuer,
+        slots: &[usize],
+        groups: Vec<Group>,
+    ) -> (Pending<'_>, display::Withdrawal, AlbumDecision) {
+        let (pending, stop) = owner
+            .begin(&self.store, self.peer.clone(), slots, self.cutoff)
+            .unwrap();
+        let rows: Vec<_> = slots
+            .iter()
+            .map(|&i| self.store.descriptors()[i].clone())
+            .collect();
+        let page = consent(&pending, &self.peer, &rows);
+        (pending, stop, AlbumDecision { page, groups })
+    }
+
+    // Observe every row, including non-nominees and warm reads. No inferred
+    // image may leak into a text-only row or change its individual rights.
+    fn expect(
+        &self,
+        slots: &[usize],
+        groups: Vec<Group>,
+        narrow: Option<usize>,
+        masks: &[Option<u16>],
+    ) {
+        assert_eq!(slots.len(), masks.len());
+        let mut owner = Issuer::default();
+        let (pending, _, mut d) = self.request(&mut owner, slots, groups);
+        if let Some(i) = narrow {
+            d.page.rows[i].artwork = None;
+        }
+        let rows = d.page.rows.clone();
+        let (v, mut page) = pending.admit_albums(d).unwrap();
+        let mut calls = 0;
+        for (i, row) in rows.iter().enumerate() {
+            page.metadata(&v, i, |s| {
+                let doc = json::parse(s).unwrap();
+                assert_eq!(text(&doc, "track"), row.track);
+                assert_eq!(doc.get("art") == Some(&V::Null), row.artwork.is_none());
+                calls += 1;
+            })
+            .unwrap();
+            for _ in 0..2 {
+                page.preview(&v, i, |pixels, members| {
+                    assert_eq!(pixels, row.artwork.as_ref().map(|_| &[12u8, 34, 56][..]));
+                    assert_eq!(members, masks[i], "page slot {i}");
+                    calls += 1;
+                    true
+                })
+                .unwrap();
+            }
+        }
+        assert_eq!(calls, 3 * slots.len());
+    }
+}
+
+#[test]
+fn album_page_masks_follow_visible_order_without_lending_pixels() {
+    album_trial(3, 3, &[], None, |t| {
+        fs::rename(&t.files.media, t.files.root.join("offline")).unwrap();
+        fs::rename(t.files.state.join("art"), t.files.root.join("detached")).unwrap();
+        t.expect(&[0, 1, 2], vec![group(7, 0)], None, &[Some(7), None, None]);
+        t.expect(&[2, 1, 0], vec![group(7, 2)], None, &[None, None, Some(7)]);
+        t.expect(&[0, 1, 2], vec![group(7, 2)], None, &[None; 3]);
+        t.expect(&[0, 1, 2], vec![group(7, 0)], Some(0), &[None; 3]);
+        t.expect(&[0, 1, 2], vec![group(7, 0)], Some(1), &[None; 3]);
+    });
+}
+
+#[test]
+fn album_page_separates_duplicate_labels_and_disjoint_editions() {
+    album_trial(
+        4,
+        4,
+        &[(3, "edition=Second"), (4, "edition=Second")],
+        FRONT,
+        |t| {
+            let slots = [3, 1, 2, 0];
+            t.expect(
+                &slots,
+                vec![group(5, 0), group(10, 3)],
+                None,
+                &[Some(5), None, None, Some(10)],
+            );
+            t.expect(
+                &slots,
+                vec![group(5, 0), group(10, 3)],
+                Some(2),
+                &[None, None, None, Some(10)],
+            );
+            t.expect(&slots, vec![group(15, 0)], None, &[None; 4]);
+        },
+    );
+    // Identical declared edition and image in separate directories. Even
+    // the two release counts happen to equal the size of each crossed pair.
+    let files = Fixture::new();
+    for (n, folder) in ["a", "a", "b", "b"].iter().enumerate() {
+        files.put(
+            &format!("{folder}/{n}.flac"),
+            &flac(
+                &[
+                    "album=One",
+                    "albumartist=Band",
+                    "edition=First",
+                    "date=2001-04-15",
+                    &format!("tracknumber={}", n + 1),
+                ],
+                true,
+            ),
+        );
+    }
+    files.index(false, 4);
+    let (view, v, rows) = publisher(&files);
+    let peer = attached(&files, &v);
+    let sources = rows.iter().map(|r| witness(r, Origin::Embedded)).collect();
+    let store = view
+        .prepare_page(
+            &v.publication,
+            sources,
+            || true,
+            |_| Ok((1, 1, vec![12, 34, 56])),
+        )
+        .unwrap();
+    let t = AlbumTrial {
+        files,
+        store,
+        peer,
+        cutoff: v.deadline,
+    };
+    assert!(t.store.descriptors().iter().all(|r| r.artwork.is_some()));
+    t.expect(
+        &[0, 2, 1, 3],
+        vec![group(3, 0), group(12, 2)],
+        None,
+        &[None; 4],
+    );
+}
+
+#[test]
+fn album_page_counts_the_full_publication_including_unprepared_rows() {
+    let slots: Vec<_> = (0..16).rev().collect();
+    for count in [16, 17] {
+        album_trial(count, 16, &[], FRONT, |t| {
+            let mut masks = [None; 16];
+            if count == 16 {
+                masks[15] = Some(u16::MAX);
+            }
+            t.expect(&slots, vec![group(u16::MAX, 15)], None, &masks);
+        });
+    }
+    album_trial(4, 4, &[], FRONT, |t| {
+        t.expect(
+            &[0, 1, 2, 3],
+            vec![group(3, 0), group(12, 2)],
+            None,
+            &[None; 4],
+        );
+        t.expect(&[3, 1], vec![group(3, 0)], None, &[None; 2]);
+    });
+}
+
+#[test]
+fn album_page_rejects_competing_sources_and_mixed_provenance() {
+    let other = b"\x89PNG\r\n\x1a\nmetadatb";
+    for source in [(Origin::Embedded, &other[..]), (Origin::External, PNG)] {
+        album_trial(2, 2, &[], Some(source), |t| {
+            t.expect(&[0, 1], vec![group(3, 0)], None, &[None; 2]);
+        });
+    }
+}
+
+#[test]
+fn album_page_refuses_ambiguous_raw_edition_and_track_evidence() {
+    // Separate discs may declare different totals. The publication need
+    // not contain every track sold on the original release.
+    let change = [
+        (1, "tracknumber=1/12"),
+        (1, "totaltracks=12"),
+        (1, "discnumber=1/2"),
+        (2, "tracknumber=1/5"),
+        (2, "discnumber=2/2"),
+    ];
+    album_trial(2, 2, &change, FRONT, |t| {
+        t.expect(&[0, 1], vec![group(3, 1)], None, &[None, Some(3)]);
+    });
+    for changes in [
+        &[(1, "tracknumber=1/2"), (2, "tracknumber=2/3")][..],
+        &[(1, "discnumber=1/1"), (2, "discnumber=1/2")],
+        &[(1, "tracknumber=1/2"), (2, "tracknumber=3")],
+        &[(1, "tracknumber=1/1")],
+        &[(1, "tracknumber=1/1"), (2, "tracknumber=")],
+        &[(2, "tracktotal=1")],
+        &[(2, "tracknumber=2/3"), (2, "totaltracks=4")],
+        &[(1, "discnumber=1/1"), (2, "discnumber=2")],
+        &[(2, "totaldiscs=0")],
+        &[(2, "version=Stereo")],
+        &[(2, "date=2001-04-16")],
+        &[(2, "tracknumber=1")],
+        &[(2, "tracknumber=2"), (2, "track=1")],
+        &[(2, "disc=2")],
+        &[(2, "albumartist=Band"), (2, "albumartist=Guest")],
+        &[(2, "catalognumber=X"), (2, "catalog_number=Y")],
+        &[(1, "albumartist="), (2, "albumartist=")],
+    ] {
+        album_trial(2, 2, changes, FRONT, |t| {
+            t.expect(&[0, 1], vec![group(3, 0)], None, &[None; 2]);
+        });
+    }
+}
+
+#[test]
+fn album_page_rejects_invalid_masks_and_stale_decisions_as_a_unit() {
+    album_trial(17, 17, &[], FRONT, |t| {
+        let mut owner = Issuer::default();
+        let all: Vec<_> = (0..17).collect();
+        let (p, _, d) = t.request(&mut owner, &all, vec![group(u16::MAX, 0)]);
+        assert!(p.admit_albums(d).is_err());
+        for groups in [
+            vec![],
+            vec![group(0, 0)],
+            vec![group(11, 0)],
+            vec![group(3, 2)],
+            vec![group(7, usize::MAX)],
+            vec![group(3, 0), group(6, 2)],
+        ] {
+            let (p, _, d) = t.request(&mut owner, &[0, 1, 2], groups);
+            assert!(p.admit_albums(d).is_err());
+        }
+    });
+    album_trial(2, 2, &[], FRONT, |t| {
+        let mut owner = Issuer::default();
+        for case in 0..8 {
+            let (p, stop, mut d) = t.request(&mut owner, &[1, 0], vec![group(3, 1)]);
+            match case {
+                0 => d.page.challenge.push('x'),
+                1 => d.page.expires = SystemTime::UNIX_EPOCH,
+                2 => d.page.peer.device.push('x'),
+                3 => d.page.rows.swap(0, 1),
+                4 => d.page.rows[0].version = "0".repeat(64),
+                5 => d.page.rows[1].artwork = Some(cover(Origin::External)),
+                6 => d.page.expires = SystemTime::now() + Duration::from_secs(900),
+                _ => stop.withdraw(),
+            }
+            assert!(p.admit_albums(d).is_err(), "decision {case}");
+        }
+    });
+    // An alias collision that invalidates the underlying disclosure cannot
+    // be downgraded to a successful individual page.
+    album_trial(2, 2, &[(2, "album_artist=Other")], FRONT, |t| {
+        let mut owner = Issuer::default();
+        let (p, _, d) = t.request(&mut owner, &[0, 1], vec![group(3, 0)]);
+        assert!(p.admit_albums(d).is_err());
+    });
+}
+
+#[test]
+fn album_page_retires_warm_masks_on_refusal_withdrawal_and_replacement() {
+    album_trial(2, 2, &[], FRONT, |t| {
+        let mut owner = Issuer::default();
+        let begin = |owner: &mut Issuer| t.request(owner, &[1, 0], vec![group(3, 1)]);
+        let (pending, _, d) = begin(&mut owner);
+        let (old, mut stale) = pending.admit_albums(d).unwrap();
+        stale
+            .preview(&old, 1, |_, mask| {
+                assert_eq!(mask, Some(3));
+                true
+            })
+            .unwrap();
+        for reason in 0..3 {
+            let (p, stop, d) = begin(&mut owner);
+            let (v, mut page) = p.admit_albums(d).unwrap();
+            assert!(stale.preview(&old, 1, |_, _| panic!()).is_err());
+            assert!(page.preview(&old, 1, |_, _| panic!()).is_err());
+            assert!(page.metadata(&old, 0, |_| panic!()).is_err());
+            let mut called = false;
+            let result = page.preview(&v, 1, |pixels, mask| {
+                called = true;
+                assert_eq!(pixels.unwrap(), [12, 34, 56]);
+                assert_eq!(mask, Some(3));
+                reason != 0
+            });
+            assert!(called);
+            if reason == 0 {
+                assert!(result.is_err());
+            } else {
+                result.unwrap();
+                if reason == 1 {
+                    stop.withdraw();
+                } else {
+                    let file = t.files.state.join("library.mpx");
+                    storage::store(&file, &fs::read(&file).unwrap()).unwrap();
+                }
+            }
+            assert!(page.preview(&v, 1, |_, _| panic!()).is_err());
+            assert!(page.metadata(&v, 0, |_| panic!()).is_err());
+        }
+    });
+}

@@ -132,6 +132,52 @@ The lower-level `Store::approve` remains available for trusted integrations
 that enforce their own lifecycle. It does not consume a visit. Do not
 fall back to it after an issuer rejection.
 
+## Associate a cover with an approved album
+
+A recording decision says nothing about reuse on an album tile. Only an
+authority that independently knows the edition and may verify complete
+membership can authorize this opt-in operation. Use the existing text shelf
+if that authority is absent. The recording-only API is unchanged.
+
+1. During the same fresh challenge authenticate a single
+   `display::issuer::album::AlbumDecision`. Bind its entire `page` decision
+   and its ordered `groups` together. Each `Group` names one complete
+   edition and one explicitly approved `representative`. Use the zero-based
+   slot of the representative. In `members`, bit 0 means the first approved
+   row and bit 15 means the sixteenth. For example, positions 0 and 2 use
+   mask 5. Reject a different order, another grouping or a different visit.
+   Do not use a client label or a search result as the decision.
+2. Call `Pending::admit_albums` once in place of `admit`. This accepts
+   1–16 distinct rows and at least one disjoint, nonempty group. The
+   representative must belong to its group. A malformed policy rejects
+   the page. No album image is assigned across pages or for larger groups.
+   The host checks the pinned index for complete release membership in one
+   pass, checking cancellation between batches of at most 4,096 release keys.
+   Only the approved group members need additional raw catalog reads.
+   No media or cover is fetched during association.
+3. An incomplete set, mixed catalog keys, missing original album or artist
+   identity, incompatible edition tags or duplicate disc and track position
+   suppresses the association. Declared totals must agree for the edition's
+   discs and separately for the tracks of each disc. A publication may
+   contain fewer tracks than the stated total. Every indexed front in the
+   group must be individually approved, present and identical in source, origin and
+   verified descriptor. A member with no indexed front may be included.
+   Never promote a thumbnail or try another member after a refusal.
+   Catalog grouping cannot prove a commercial edition by itself.
+4. Use `AlbumPage::metadata` and `AlbumPage::preview` for the exact visit
+   and slot. Only the nominated row can return an additional membership
+   mask with its verified pixels. No other recording gains those pixels.
+   Return false from the synchronous preview commit to retire the page.
+   The host must match the complete set of recording IDs and versions in
+   the displayed album to the approved slots before drawing, including
+   after filtering. Otherwise keep the album placeholder. Apply every
+   withdrawal, expiry and clearing rule above to album copies as well.
+
+To stop using associations, withdraw the visit and clear pending and visible
+copies. A subsequent recording-only page requires its own fresh approval.
+The synthetic `album_page` catalog tests include missing covers, conflicting
+editions, reversed slots, bit 15, a seventeenth recording and replacement.
+
 ## Serve an approved page
 
 The host must authenticate the peer, check current display authority, enforce
