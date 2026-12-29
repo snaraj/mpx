@@ -3,6 +3,7 @@
 use super::{Decision, Pending, Result, StoredPage, Visit, BAD, CHANGED};
 use crate::catalog::display::{hex, string, values, Origin, V};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering::Relaxed;
 
 /// One complete, independently attested edition. Bit i identifies the
 /// zero-based position in the ordered decision, never the store or catalog.
@@ -80,8 +81,16 @@ impl<'a> Pending<'a> {
             }
             if eligible {
                 let key = release.ok_or(BAD)?;
-                counts.insert(key, 0usize);
-                candidates.push((group, key));
+                // Reuse a cardinality only. No slot in a new decision
+                // can reuse an earlier mask, authorization or descriptor.
+                let slot = slots[group.representative];
+                let known = store.release_sizes[slot].load(Relaxed);
+                if known == 0 {
+                    counts.insert(key, 0usize);
+                    candidates.push((group, key));
+                } else if u32::from(known) == group.members.count_ones() {
+                    masks[group.representative] = Some(group.members);
+                }
             }
         }
         if !counts.is_empty() {
@@ -98,7 +107,12 @@ impl<'a> Pending<'a> {
                     }
                 }
             }
+            let _active = page.page.checked(&visit)?;
             for (group, key) in candidates {
+                // Each cell is an independent fact of the immutable index.
+                // Concurrent scans can only publish the same result.
+                store.release_sizes[slots[group.representative]]
+                    .store(counts[key].min(17) as u8, Relaxed);
                 if counts[key] == group.members.count_ones() as usize {
                     masks[group.representative] = Some(group.members);
                 }

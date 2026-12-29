@@ -1073,7 +1073,13 @@ fn album_page_counts_the_full_publication_including_unprepared_rows() {
             if count == 16 {
                 masks[15] = Some(u16::MAX);
             }
+            assert_eq!(t.store.counted_release(0), 0);
             t.expect(&slots, vec![group(u16::MAX, 15)], None, &masks);
+            assert_eq!(t.store.counted_release(0), count as u8);
+            assert_eq!(t.store.counted_release(15), 0);
+            t.expect(&slots, vec![group(u16::MAX, 15)], None, &masks);
+            t.expect(&[0, 1], vec![group(3, 0)], None, &[None; 2]);
+            t.expect(&slots, vec![group(u16::MAX, 15)], Some(1), &[None; 16]);
         });
     }
     album_trial(4, 4, &[], FRONT, |t| {

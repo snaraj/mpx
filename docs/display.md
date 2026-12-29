@@ -154,7 +154,11 @@ if that authority is absent. The recording-only API is unchanged.
    The host checks the pinned index for complete release membership in one
    pass, checking cancellation between batches of at most 4,096 release keys.
    Only the approved group members need additional raw catalog reads.
-   No media or cover is fetched during association.
+   No media or cover is fetched during association. On the same immutable
+   store each nominee can reuse a count from a completed scan. The 32-byte
+   table stores 0 for unknown and 17 for all larger counts. Every new
+   decision still checks all member tags, positions and covers. Dropping
+   the store drops its counts. No permission or previous grouping is cached.
 3. An incomplete set, mixed catalog keys, missing original album or artist
    identity, incompatible edition tags or duplicate disc and track position
    suppresses the association. Declared totals must agree for the edition's
