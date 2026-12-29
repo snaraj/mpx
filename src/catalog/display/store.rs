@@ -171,6 +171,17 @@ impl StoredPage<'_> {
         slot: usize,
         commit: impl FnOnce(Option<&[u8]>),
     ) -> Result<()> {
+        self.present(visit, slot, |_, pixels| commit(pixels))
+    }
+
+    // One linearization point for the document and its exact pixels. A
+    // text-only slot never borrows pixels from an identical approved cover.
+    pub(super) fn present(
+        &mut self,
+        visit: &Visit,
+        slot: usize,
+        commit: impl FnOnce(&str, Option<&[u8]>),
+    ) -> Result<()> {
         let tile = self.page.tiles.get(slot).ok_or(BAD)?;
         let verified = self.verified.get_mut(slot).ok_or(BAD)?;
         let active = self.page.checked(visit)?;
@@ -184,9 +195,9 @@ impl StoredPage<'_> {
                 .get(&art.revision)
                 .and_then(|bytes| verify(art, bytes));
             let _active = self.page.checked(visit)?;
-            commit(*verified);
+            commit(&tile.document, *verified);
         } else {
-            commit(*verified);
+            commit(&tile.document, *verified);
         }
         Ok(())
     }
