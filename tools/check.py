@@ -45,7 +45,7 @@ PUBLIC = {
              "__init__.py", "visual.cjs", "large.cjs", "organize.cjs", "test_folder.py", "test_local_library.py", "test_migration.py", "collection.cjs", "slow.cjs", "lyric-versions.cjs", "portable.cjs", "portable-resume.cjs", "test_portable.py", "player.cjs", "test_probe.py", "test_server.py",
               "test_transfer.py", "test_runtime.py", "test_reconcile.py", "test_image.py", "recovery.cjs"),
     "tools": ("display.swift", "icon.py", "guide.cjs", "guide.py", "updates.py", "scale.py", "intake_transfer.py", "distribute.py", "rehearse.py", "recovery.py", "watch.py", "version.py", "preview.py", "flux_plan.py", "openmetrics.py",
-             "migrate.py", "portable.py", "bundle.py", "bench.py", "check.py", "delivery.sh", "client.cjs", "demo.py", "play", "play-cluster",
+             "migrate.py", "portable.py", "bundle.py", "bench.py", "check.py", "gate_clock.py", "delivery.sh", "client.cjs", "demo.py", "play", "play-cluster",
               "transfer.py"),
     "packaging/android": ("AndroidManifest.xml", "PlayerActivity.java", "build.py"),
     "packaging/android/res/drawable": ("icon.xml", "icon_sky.xml", "icon_wizard.xml", "icon_mono.xml"),
@@ -91,6 +91,11 @@ def snapshot(dest):
             (dest / rel).write_bytes(data)
             paths.append(rel)
     return paths
+
+
+def phase(name, workers=0):
+    if os.environ.get("MPX_STAGE_CLOCK") == "1":
+        print(f"mpx-phase {name} {workers}", flush=True)
 
 
 def job_limit():
@@ -349,11 +354,13 @@ def native(work, env, *, test=False, jobs="auto", timing=None):
         order = ("1", jobs) if timing == "serial-first" else (jobs, "1")
     for setting in order:
         workers = build_workers(setting, len(targets)) if test else 1
+        phase("compile", workers)
         compile_batch(work, compiler, build_env, targets, workers, publish=not timing)
     if timing:
         return
 
     if test:
+        phase("native")
         out = work / "native-tests"
         subprocess.run([out, "--quiet"], cwd=work, env=env, check=True)
         if sys.platform == "darwin":
@@ -416,12 +423,14 @@ def check_hosted_import(work, env, tests, player):
 
 
 def run_gate(work, env, jobs, timing=None, extra=lambda player: []):
+    phase("snapshot")
     paths = snapshot(work)
     if (ROOT / ".git").exists():
         files = subprocess.check_output(["git", "ls-files", "--cached", "-z"],
                                         cwd=ROOT, env=env)
         if set(files.rstrip(b"\0").split(b"\0")) != {os.fsencode(path) for path in paths}:
             sys.exit("Tracked files differ from the public manifest. Review coverage before continuing.")
+    phase("scan")
     print(f"Gitleaks: {len(paths)} public files", flush=True)
     subprocess.run(["gitleaks", "dir", "--redact=100", "--no-banner",
                     "--no-color", "--ignore-gitleaks-allow", "."],
@@ -449,7 +458,9 @@ def run_gate(work, env, jobs, timing=None, extra=lambda player: []):
                            dict(input=(work / rel).read_bytes(), cwd=work, env=env)))
     subprocess.run(["shellcheck", "--norc", "MPX.command", "packaging/macos/build.sh", "packaging/macos/native.sh", "deploy/verify-storage.sh", "tools/play", "tools/play-cluster", "deploy/verify.sh", "tools/delivery.sh", "packaging/smoke.sh"], cwd=work, env=env, check=True)
     lanes = [*unit_lanes(work, env), syntax, *extra(player)]
-    run_lanes(lanes, lane_workers(jobs, len(lanes)))
+    workers = lane_workers(jobs, len(lanes))
+    phase("parallel", workers)
+    run_lanes(lanes, workers)
 
 
 def unit_lanes(work, env):

@@ -419,3 +419,63 @@ class Lanes(unittest.TestCase):
                     self.assertEqual(check.lane_workers("auto", 30), normal, reply)
                 with patch.object(check, "capacity", return_value=(10, 0, "pressure")):
                     self.assertEqual(check.lane_workers("auto", 30), 1)
+
+
+@unittest.skipUnless(check.sys.platform in ("linux", "darwin"), "Unix delivery and verify")
+class GateClock(unittest.TestCase):
+    def setUp(self):
+        from tools import gate_clock
+        self.timing = gate_clock
+        self.sha = "a" * 40
+
+    def test_server_boundaries_and_privacy(self):
+        names = ("signatures history local snapshot scan compile native parallel archive "
+                 "transport validation arm_test_build arm_tests arm_player_build reference image smoke recheck").split()
+        for omit in [None, *names]:
+            clock = self.timing.Clock("delivery", self.sha)
+            for i, name in enumerate(names):
+                if name != omit:
+                    clock.observe(f"mpx-phase {name} 2".encode(), 10 + i)
+            clock.observe(b"mpx-phase private 1", 28)
+            clock.observe(b"== private: passed in 0.1s", 29)
+            clock.observe(b"Delivery checks passed for " + self.sha.encode(), 30)
+            result = clock.report(40, 0)
+            self.assertEqual(result["boundaries_complete"], omit is None)
+            self.assertEqual(result["missing"], [omit] if omit else [])
+            self.assertNotIn("private", str(result))
+            self.assertEqual(result["overlapping_steps"], [[29, 100000000, True]])
+            measured = sum(row["end_ns"] - row["start_ns"] for row in result["spans"])
+            self.assertEqual(measured + result["initial_ns"], 40)
+            self.assertFalse(clock.report(40, 1)["boundaries_complete"])
+
+    def test_incomplete_client_evidence(self):
+        lines = ["Verifying " + self.sha, "PASS mpx/source", "PASS mpx/contract", "PASS mpx/playback",
+                 "PASS mpx/arm64", "PASS mpx/manifests", "All local gates passed at " + self.sha]
+        for values in [lines, *[lines[:i] + lines[i+1:] for i in range(len(lines))],
+                       lines[:2] + lines[1:], lines[:-1] + [lines[-1].replace(self.sha, "b"*40)]]:
+            clock = self.timing.Clock("verify", self.sha)
+            for i, line in enumerate(values):
+                clock.observe(line.encode(), i)
+            self.assertEqual(clock.report(10, 0)["boundaries_complete"], values == lines)
+
+    def test_observer_keeps_failure_and_interruption(self):
+        original = subprocess.Popen
+        for action, expected in (("raise SystemExit(9)", 9), ("import os; os.kill(os.getpid(), 15)", -15)):
+            clock = self.timing.Clock("delivery", self.sha)
+            def fixture(args, **kwargs):
+                self.assertEqual(args, ["make", "delivery"])
+                return original([check.sys.executable, "-c", "print('mpx-phase signatures 0', flush=True);" + action],
+                                **kwargs)
+            with tempfile.TemporaryFile() as log, patch.object(subprocess, "Popen", fixture):
+                data = self.timing.run("delivery", log, clock)
+            self.assertEqual(data["exit_code"], expected)
+            self.assertFalse(data["boundaries_complete"])
+            self.assertEqual(data["spans"][0]["stage"], "signatures")
+
+    def test_marks_are_opt_in(self):
+        with patch.dict(check.os.environ, clear=True), redirect_stdout(io.StringIO()) as log:
+            check.phase("snapshot")
+            self.assertEqual(log.getvalue(), "")
+            check.os.environ["MPX_STAGE_CLOCK"] = "1"
+            check.phase("compile", 3)
+            self.assertEqual(log.getvalue(), "mpx-phase compile 3\n")

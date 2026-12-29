@@ -21,14 +21,22 @@ check_revision() {
   git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$MPX_SIGNERS" log '--format=%G?' "$range" |
     awk '$1!="G"{bad=1}END{exit bad || !NR}'
 }
+clock=0
+if [[ ${MPX_STAGE_CLOCK:-} == 1 ]]; then clock=1; fi
+mark() { if ((clock)); then printf 'mpx-phase %s 0\n' "$1"; fi; }
+mark signatures
 check_revision
+mark history
 gitleaks git --redact=100 --no-banner --ignore-gitleaks-allow --log-opts="$range" .
+mark local
 MPX_REQUIRE_SCHEMA=1 make ci
+mark archive
 check_revision
 # Export only tracked Git bytes. Preserve the Git tar commit header.
 checksum=$(git archive --format=tar "$MPX_HEAD" | shasum -a 256 | cut -d ' ' -f1)
 [[ $checksum =~ ^[0-9a-f]{64}$ ]]
 printf 'Checking revision %s and source SHA-256 %s\n' "$MPX_HEAD" "$checksum"
+mark transport
 git archive --format=tar "$MPX_HEAD" | "$MPX_TRANSPORT" run "
   set -eu
   umask 077
@@ -36,21 +44,30 @@ git archive --format=tar "$MPX_HEAD" | "$MPX_TRANSPORT" run "
   cd \"\$HOME/.local/share/mpx/builds\"
   stage=\$(mktemp -d '$MPX_HEAD.XXXXXXXX')
   cd \"\$stage\"
+  mark() { if [ '$clock' = 1 ]; then printf 'mpx-phase %s 0\n' \"\$1\"; fi; }
   cat > source.tar
+  mark validation
   echo '$checksum  source.tar' | sha256sum --check --status
   tar -xf source.tar
+  mark arm_test_build
   rustc --edition=2021 --test -C opt-level=3 src/main.rs -o native-tests
+  mark arm_tests
   ./native-tests --quiet
   ./native-tests --ignored --nocapture synthetic_100k
   ./native-tests --ignored --nocapture full_catalog_100k
   ./native-tests --ignored --nocapture resident_lifecycle
   # Compile the CLI as well as the Rust unit harness. Native transfer,
   # migration and recovery tests need the path of the trusted staged player.
+  mark arm_player_build
   rustc --edition=2021 -C opt-level=1 src/main.rs -o mpx-player
+  mark reference
   MPX_TEST_BINARY=\"\$PWD/mpx-player\" /usr/bin/python3 -B -m unittest discover -q
+  mark image
   /usr/bin/python3 -IB packaging/build.py image.tar '$MPX_HEAD'
+  mark smoke
   /bin/sh packaging/smoke.sh '$MPX_HEAD' '$checksum'
   printf 'Verified staging directory %s\n' \"\$stage\"
 "
+mark recheck
 check_revision
 printf 'Delivery checks passed for %s\n' "$MPX_HEAD"
