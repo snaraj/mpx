@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 type Label = &'static str;
 type Fields = Vec<(Label, Value)>;
 
-fn stderr(line: &str) {
+pub(crate) fn stderr(line: &str) {
     // One short write per record. Do not queue logs or wait for a full pipe.
     let mut fd = [PollFd::new(2, OUT)];
     if wait(&mut fd, 0).is_ok() && fd[0].revents & OUT != 0 {

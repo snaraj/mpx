@@ -5,12 +5,12 @@
   <img src="docs/icon/wizard-day.gif" width="96" height="96" alt="The MPX wizard with musical notes drifting from his pipe.">
 </picture>
 
-# MPX 0.5.0
+# MPX 0.6.0
 
 Music Library Management and Streaming
 
-[![Source version 0.5.0](docs/version.svg)](src/version.rs)
-[![Helm chart 0.6.0](docs/chart.svg)](deploy/mpx/Chart.yaml)
+[![Source version 0.6.0](docs/version.svg)](src/version.rs)
+[![Helm chart 0.7.0](docs/chart.svg)](deploy/mpx/Chart.yaml)
 
 **[Portable](docs/portable.md)** · [Mac](docs/macos.md) · [Android](docs/android.md) · [Add an album](docs/project.md#add-an-album) · [Playlists](docs/project.md#make-a-playlist) · [Roadmap](#project-roadmap) · [Builds](docs/release.md#choose-a-download)
 
@@ -155,7 +155,9 @@ See the [live roadmap](https://github.com/snaraj/mpx/issues/61) for changes sinc
 
 Open **Settings → Developer → Enable diagnostics** and try the same action
 again. Use [Preview report](docs/diagnostics.md) to share just that attempt
-with a person or tool you choose. Recording starts off. Nothing uploads.
+with a person or tool you choose. Mac users can also
+[share new events with a local reader](docs/diagnostics.md#share-live-with-a-local-reader-on-mac)
+for up to five minutes. Recording starts off. MPX uploads nothing.
 
 ## Run your own library
 

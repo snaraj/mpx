@@ -7,6 +7,8 @@ mod bridge;
 #[cfg(target_os = "macos")]
 mod native;
 #[cfg(target_os = "macos")]
+mod live;
+#[cfg(target_os = "macos")]
 pub(crate) mod choose;
 #[cfg(target_os = "macos")]
 mod objc;

@@ -158,3 +158,4 @@
   .diag li small { grid-column:2; overflow-wrap:anywhere }
   .diag-row span { width:100% }
 }
+#settings.sharing::before { outline:2px solid var(--ink); outline-offset:2px }

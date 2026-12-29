@@ -1876,10 +1876,10 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
         Ok(())
     };
     crate::runtime::publish_catalog(dir, source, state.as_ref(), fill, check_inputs)?;
-    eprintln!(
-        "{{\"event\":\"catalog_published\",\"catalog_count\":{},\"unchanged\":{},\"skipped\":{}}}",
+    crate::runtime::report_publication(&format!(
+        "{{\"event\":\"catalog_published\",\"catalog_count\":{},\"unchanged\":{},\"skipped\":{}}}\n",
         scanner.count, scanner.reused, scanner.skipped
-    );
+    ));
     Ok(scanner.count)
 }
 
