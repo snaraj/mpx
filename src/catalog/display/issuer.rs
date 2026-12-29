@@ -1,6 +1,9 @@
 //! In-process admission for one authenticated display attachment. The host
 //! authenticates the peer and obtains a separate, trusted policy decision.
 //! No value in a listener request is evidence of either.
+#[path = "album.rs"]
+pub mod album;
+
 #[path = "originals.rs"]
 pub mod originals;
 
