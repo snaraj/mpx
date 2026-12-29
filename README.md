@@ -62,7 +62,9 @@ printf '%s\n' '{"op":"search","limit":1}' | .local/mpx-native serve "$PWD/.local
 `serve` reads and writes JSON lines over standard input and output.
 Keep responses private. [Rescan after adding files](docs/project.md#add-an-album).
 On slow storage, add `--defer-hash` to the end of the `index` command to
-delay full verification until first use.
+delay full verification until first use. If file timestamps have only
+whole seconds, MPX checks those recordings [during the scan](docs/architecture.md#storage-and-search)
+even with this option.
 
 ### Windows folder host
 
