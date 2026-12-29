@@ -59,6 +59,12 @@ def workload(pin, version=None):
         template, count = re.subn(rb'mpx\.local/version: "[0-9.]+"',
                                   f'mpx.local/version: "{version}"'.encode("ascii"), template)
         require(count == 2, "Unexpected version annotations")
+    if deploy.summary_enabled(pin):
+        # The only selected difference is the literal final env entry.
+        anchor = b"            - name: HOME\n              value: /tmp\n"
+        require(template.count(anchor) == 1, "Unexpected environment layout")
+        template = template.replace(anchor, anchor +
+                                    b"            - name: MPX_OBSERVABILITY\n              value: summary\n")
     raw = template.replace(b"@IMAGE@", pin["image"].encode("ascii"))
     require(sha(raw) == pin["manifest"], "Static workload differs from signed render")
     return raw
@@ -172,6 +178,8 @@ def reviewed_plan(approval_file, approved_sha256, pin_file, stage):
                               "name": deploy.NAME, "namespace": "mpx"}],
         },
     }
+    if deploy.summary_enabled(pin):
+        controller["metadata"]["annotations"]["mpx.local/observability"] = "summary"
     index = {"apiVersion": "kustomize.config.k8s.io/v1beta1", "kind": "Kustomization",
              "resources": ["library.yaml"]}
     files = {Path("controller.json"): encode(controller), path / "library.yaml": raw,
@@ -279,7 +287,15 @@ def check_rollout(snapshot, files, commit, approved_node):
     require(pod.get("spec", {}).get("nodeName") == approved_node, "Pod placement differs from approved storage")
     ready = [c["status"] for c in pod["status"].get("conditions", []) if c["type"] == "Ready"]
     require(ready == ["True"], "Expected one Ready pod condition")
-    version = planned["metadata"]["annotations"]["mpx.local/version"]
+    annotations = planned["metadata"]["annotations"]
+    mode = annotations.get("mpx.local/observability")
+    require(live["metadata"]["annotations"].get("mpx.local/observability") == mode,
+            "Controller observability mismatch")
+    for spec in (workload["spec"]["template"]["spec"], pod["spec"]):
+        app, = spec["containers"]
+        require(app["name"] == "mpx" and "envFrom" not in app
+                and app["env"] == deploy.library_env(mode == "summary"), "Unapproved runtime environment")
+    version = annotations["mpx.local/version"]
     require(all(obj["metadata"].get("annotations", {}).get("mpx.local/version") == version
                 for obj in (workload, pod)), "Running version mismatch")
     ref = planned["metadata"]["annotations"]["mpx.local/image"]
@@ -344,8 +360,10 @@ def check_rollback(args, files, approved):
     # The approved decision covers the suspended path and annotations.
     # Reproduce that release's reviewed render, independently of the target,
     # and require its exact digest at the controller's content-addressed path.
-    workload({"image": current["mpx.local/image"], "manifest": path.removeprefix("./mpx/")},
-             current["mpx.local/version"])
+    previous = {"image": current["mpx.local/image"], "manifest": path.removeprefix("./mpx/")}
+    if "mpx.local/observability" in current:
+        previous["observability"] = current["mpx.local/observability"]
+    workload(previous, current["mpx.local/version"])
     recovery.check(args.backup, decision["backupSha256"], current["mpx.local/version"], args.restored)
 
 

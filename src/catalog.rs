@@ -516,7 +516,7 @@ fn search_window(
     start.min(end)..end
 }
 
-struct Index {
+pub(crate) struct Index {
     // This snapshot is the entire host-approved view. Sidecars and
     // subsequent publications belong to a different authorization.
     published: bool,
@@ -1825,6 +1825,16 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
     Ok(scanner.count)
 }
 
+// These are observations of the existing read path. The callback cannot
+// change the requested range, bypass validation or initiate another read.
+pub(crate) enum ReadStep {
+    Catalog,
+    Reading,
+    Read,
+    Changed,
+    Unavailable,
+}
+
 pub struct Engine {
     dir: PathBuf,
     current: Mutex<Arc<Index>>,
@@ -2002,15 +2012,37 @@ impl Engine {
         req: &V,
     ) -> Result<crate::transport::Block> {
         let index = self.selected_index(generation)?;
-        self.audio_block(&index, req)
+        self.audio_block(&index, req, |_| {})
     }
 
     pub(crate) fn audio(&self, req: &V) -> Result<crate::transport::Block> {
-        let index = self.active(true)?;
-        self.audio_block(&index, req)
+        self.observed_audio(req, |_, _| {})
     }
 
-    fn audio_block(&self, index: &Index, req: &V) -> Result<crate::transport::Block> {
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn current_index(&self) -> Option<std::sync::Weak<Index>> {
+        self.current
+            .try_lock()
+            .ok()
+            .map(|index| Arc::downgrade(&index))
+    }
+
+    pub(crate) fn observed_audio(
+        &self,
+        req: &V,
+        mut observe: impl FnMut(ReadStep, &Arc<Index>),
+    ) -> Result<crate::transport::Block> {
+        let index = self.active(true)?;
+        observe(ReadStep::Catalog, &index);
+        self.audio_block(&index, req, |step| observe(step, &index))
+    }
+
+    fn audio_block(
+        &self,
+        index: &Index,
+        req: &V,
+        mut observe: impl FnMut(ReadStep),
+    ) -> Result<crate::transport::Block> {
         let r = index.entry(string(req, "track")?)?;
         let raw = index.raw(r)?;
         let t = raw.get("data").ok_or(IO)?;
@@ -2027,11 +2059,20 @@ impl Engine {
         if hash.is_empty() || hash != string(req, "sha256")? {
             return Err(CHANGED);
         }
-        let bytes = index.media()?.snapshot(r.rel.as_ref(), &r.sig, |f| {
-            let mut buf = vec![0; count.min(size - offset) as usize];
-            f.read_exact_at(&mut buf, offset).map_err(|_| IO)?;
-            Ok(buf)
-        })?;
+        observe(ReadStep::Reading);
+        let bytes = index.media().and_then(|media| {
+            media.snapshot(r.rel.as_ref(), &r.sig, |f| {
+                let mut buf = vec![0; count.min(size - offset) as usize];
+                f.read_exact_at(&mut buf, offset).map_err(|_| IO)?;
+                Ok(buf)
+            })
+        });
+        observe(match &bytes {
+            Ok(_) => ReadStep::Read,
+            Err(code) if *code == CHANGED => ReadStep::Changed,
+            Err(_) => ReadStep::Unavailable,
+        });
+        let bytes = bytes?;
         Ok(crate::transport::Block {
             mime: string(t, "mime")?.into(),
             hash,
@@ -2205,7 +2246,7 @@ impl Engine {
                     ("data", base64(&bytes).into()),
                 ]))
             }
-            "read" => Ok(self.audio_block(&index, req)?.legacy()),
+            "read" => Ok(self.audio_block(&index, req, |_| {})?.legacy()),
             _ => Err(BAD),
         }?;
         // Only the first-party view requests this optional field. Keep
