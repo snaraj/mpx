@@ -49,11 +49,79 @@ async function liveControls(page,canary){
   assert(!messages.join('').includes(canary));
 }
 
+// Exercise the actual preview, summary and badge without playing media.
+async function lossControls(page){
+  const cases=await page.evaluate(async()=>{
+    const {diagnostics}=await import('/diagnostics.js');
+    const body=document.createElement('div');
+    const view=diagnostics(document.createElement('button'),node=>node,()=>{},()=>false,null);
+    view.mount(body);
+    const press=name=>[...body.querySelectorAll('button')].find(b=>b.textContent===name).click();
+    const store=view.store;
+    function snapshot(){
+      body.querySelector('select').dispatchEvent(new Event('change'));
+      const status=body.querySelector('.diag-status').textContent;
+      press('Preview report');
+      const field=body.querySelector('textarea');
+      const footer=JSON.parse(field.value.trim().split('\n').at(-1));
+      press('Show summary');
+      const summary=field.value;
+      press('Close preview');
+      return {footer,status,summary};
+    }
+    const real=Date.now;
+    let now=real();
+    try{
+      Date.now=()=>now;
+      press('Enable diagnostics');
+      const burst=()=>{
+        const op=store.start('play.requested');
+        for(let n=0;n<960;n++)store.log(op,'queue.wait');
+      };
+      store.start('play.requested');
+      now+=301000;
+      store.start('play.requested');
+      const expiry=snapshot();
+      press('Clear');
+      burst();
+      const overflow=snapshot();
+      now+=301000;
+      store.start('play.requested');
+      const mixed=snapshot();
+      press('Turn off and erase');
+      press('Enable diagnostics');
+      const op=store.start('play.requested');
+      store.log(op,'output.failed');
+      // One reserved event is also in the rolling store, the other only in the reserve.
+      for(let n=0;n<959;n++)store.log(op,'queue.wait');
+      const intact=snapshot();
+      now+=301000;
+      store.start('play.requested');
+      return {expiry,overflow,mixed,intact,pinned:snapshot()};
+    }finally{
+      Date.now=real;
+      press('Turn off and erase');
+      view.hide();
+    }
+  });
+  assert.equal(cases.intact.footer.complete,true);
+  assert.equal(cases.intact.footer.lost,0);
+  for(const [name,expired,overwritten,critical] of [
+    ['expiry',1,0,0],['overflow',0,1,0],['mixed',960,1,0],['pinned',961,0,1]
+  ]){
+    const {footer,status,summary}=cases[name];
+    assert.deepEqual([footer.lost,footer.expired,footer.overwritten,footer.critical_lost,footer.complete],
+      [expired+overwritten,expired,overwritten,critical,false],name);
+    for(const text of [status,summary])assert(text.includes(expired+' expired · '+overwritten+' overwritten'),name);
+  }
+}
+
 async function run(browser){
   const bridge=fixtureBridge(fixtures());
   const canary='DoNotExport_78XY';
   bridge.rows[0].title=canary;
   await withPlayer(browser,bridge,async page=>{
+    await lossControls(page);
     await liveControls(page,canary);
     async function open(){
       await page.click('#settings');

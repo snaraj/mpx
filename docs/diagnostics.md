@@ -37,6 +37,19 @@ player holds at most 1,024 rows, reserving up to 64 for the first failure and
 the preceding events. The screen lists the newest 50 matches. Preview includes
 the entire selected set.
 
+The list and summary distinguish two reasons for missing events. Events
+**expire** after five minutes. If the buffer fills sooner, new events
+**overwrite** older ones. The counts cover the whole recording session,
+even when you preview one attempt.
+An event retained with the first failure counts only once, when its last
+copy disappears.
+
+In the JSON Lines footer, `lost` is the total of `expired` and `overwritten`.
+For example, 960 expired and 1 overwritten means only one event was displaced
+by a full buffer. `critical_lost` counts failures within the total. A report
+with no loss omits the breakdown. Older reports with loss and no `expired`
+field combined both causes in `overwritten`.
+
 | Observation | What to check |
 | --- | --- |
 | A command was sent without a reply | Check the connection and server. Client time includes both network and server delay. |
@@ -107,6 +120,10 @@ The recorder sends no heartbeat. It checks for new events twice a second.
 It ends sharing on overflow, including more than 32 new rows in one tick,
 more than 4,096 event rows overall or a failed nonblocking write. A reader
 that exits is detected at the next write. These limits protect playback.
+
+If the player exits between checks, the reader can keep earlier lines but
+may miss the final failure or even the entire attempt. A missing end marker
+alone cannot tell you why sharing stopped.
 
 ## Catalog startup
 
