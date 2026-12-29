@@ -1706,3 +1706,348 @@ fn album_page_retires_warm_masks_on_refusal_withdrawal_and_replacement() {
         }
     });
 }
+
+mod large_editions {
+    use super::*;
+    use crate::display::issuer::album::{EditionDecision, Member};
+
+    // Use every generated identity, including ones outside the prepared store.
+    // The ordinary publisher helper's default search page stops at 48 rows.
+    // Cover decisions come from the fixture plan, never from preview bytes.
+    fn table(trial: &AlbumTrial<'_>, count: usize, last: Option<(Origin, &[u8])>) -> Vec<Member> {
+        assert!((1..=200).contains(&count));
+        let db = trial.files.open();
+        assert_eq!(db.catalog_generation().unwrap(), trial.peer.generation);
+        let all = db
+            .request(&object([
+                ("op", "search".into()),
+                ("limit", 200usize.into()),
+            ]))
+            .unwrap();
+        assert_eq!(items(&all).len(), count);
+        assert!(all.get("next") == Some(&V::Null));
+        items(&all)
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let source = if i + 1 == count { last } else { FRONT };
+                assert_eq!(text(row, "catalog_generation"), trial.peer.generation);
+                Member {
+                    track: text(row, "id").into(),
+                    version: text(row, "version").into(),
+                    cover: source.map(|(o, b)| (o, sha256(b))),
+                }
+            })
+            .collect()
+    }
+
+    fn request<'s>(
+        trial: &'s AlbumTrial<'_>,
+        issuer: &mut Issuer,
+        slots: &[usize],
+        records: &[Member],
+        representative: usize,
+    ) -> (Pending<'s>, display::Withdrawal, EditionDecision) {
+        let (pending, stop, visible) = trial.request(issuer, slots, Vec::new());
+        let decision = EditionDecision {
+            page: visible.page,
+            records: records.iter().rev().cloned().collect(),
+            representative,
+        };
+        (pending, stop, decision)
+    }
+
+    fn expect(trial: &AlbumTrial<'_>, slots: &[usize], records: &[Member], representative: usize) {
+        let mut issuer = Issuer::default();
+        let (pending, _, d) = request(trial, &mut issuer, slots, records, representative);
+        let approved = d.page.rows.clone();
+        let (visit, mut page) = pending.admit_edition(d).unwrap();
+        let mut calls = 0;
+        for (i, row) in approved.iter().enumerate() {
+            page.metadata(&visit, i, |document| {
+                let doc = json::parse(document).unwrap();
+                assert_eq!(text(&doc, "track"), row.track);
+                assert_eq!(text(&doc, "version"), row.version);
+                assert_eq!(doc.get("art") == Some(&V::Null), row.artwork.is_none());
+                calls += 1;
+            })
+            .unwrap();
+            for _ in 0..2 {
+                page.preview(&visit, i, |pixels, complete| {
+                    assert_eq!(pixels, row.artwork.as_ref().map(|_| &[12u8, 34, 56][..]));
+                    assert_eq!(complete, (i == representative).then_some(records.len()));
+                    calls += 1;
+                    true
+                })
+                .unwrap();
+            }
+        }
+        assert_eq!(calls, slots.len() * 3);
+        assert!(page.metadata(&visit, slots.len(), |_| panic!()).is_err());
+        assert!(page.preview(&visit, slots.len(), |_, _| panic!()).is_err());
+    }
+
+    #[test]
+    fn large_edition_visible_count_never_limits_authorized_membership() {
+        for count in [17usize, 32, 33, 113] {
+            // The same position is valid on different discs. Use explicit
+            // totals too, including a short final disc. Filename order need
+            // not coincide with disc order for the three-digit fixture.
+            let edits: Vec<_> = (1..=count)
+                .flat_map(|n| {
+                    let disc = (n - 1) / 16 + 1;
+                    let track = (n - 1) % 16 + 1;
+                    let total = (count - (disc - 1) * 16).min(16);
+                    [
+                        (n, format!("discnumber={disc}/{}", count.div_ceil(16))),
+                        (n, format!("tracknumber={track}/{total}")),
+                    ]
+                })
+                .collect();
+            let changes: Vec<_> = edits.iter().map(|(n, s)| (*n, s.as_str())).collect();
+            album_trial(count, 16, &changes, FRONT, |t| {
+                let rows = table(&t, count, FRONT);
+                fs::rename(&t.files.media, t.files.root.join("offline")).unwrap();
+                let slots: Vec<_> = (0..16).rev().collect();
+                expect(&t, &slots, &rows, 15);
+                expect(&t, &[7], &rows, 0);
+                expect(&t, &[9, 2, 15], &rows, 1);
+                // The old mask-only decision may never claim the missing
+                // members, even though all visible pictures match.
+                t.expect(&slots, vec![group(u16::MAX, 15)], None, &[None; 16]);
+            });
+        }
+    }
+
+    #[test]
+    fn large_edition_split_approval_does_not_accumulate_across_visits() {
+        album_trial(32, 32, &[], FRONT, |t| {
+            let rows = table(&t, 32, FRONT);
+            fs::rename(&t.files.media, t.files.root.join("offline")).unwrap();
+            let mut issuer = Issuer::default();
+            let left: Vec<_> = (0..16).collect();
+            let right: Vec<_> = (16..32).rev().collect();
+            for (slots, partial) in [(&left, &rows[..16]), (&right, &rows[16..])] {
+                let (p, _, d) = request(&t, &mut issuer, slots, partial, 0);
+                assert!(p.admit_edition(d).is_err());
+            }
+            let (p, first_stop, d) = request(&t, &mut issuer, &left, &rows, 0);
+            let (old, mut first) = p.admit_edition(d).unwrap();
+            first
+                .preview(&old, 0, |pixels, n| {
+                    assert_eq!(pixels.unwrap(), [12, 34, 56]);
+                    assert_eq!(n, Some(32usize));
+                    true
+                })
+                .unwrap();
+
+            let (p, _, mut stale) = request(&t, &mut issuer, &right, &rows, 8);
+            stale.page.challenge = old.visit.clone();
+            assert!(p.admit_edition(stale).is_err());
+            assert!(first.preview(&old, 0, |_, _| panic!()).is_err());
+
+            let (p, stop, d) = request(&t, &mut issuer, &right, &rows, 8);
+            let (visit, mut second) = p.admit_edition(d).unwrap();
+            first_stop.withdraw();
+            assert!(second.metadata(&old, 0, |_| panic!()).is_err());
+            second
+                .preview(&visit, 8, |pixels, n| {
+                    assert_eq!(pixels.unwrap(), [12, 34, 56]);
+                    assert_eq!(n, Some(32usize));
+                    true
+                })
+                .unwrap();
+            stop.withdraw();
+            assert!(second.preview(&visit, 8, |_, _| panic!()).is_err());
+            assert!(second.metadata(&visit, 0, |_| panic!()).is_err());
+        });
+    }
+
+    #[test]
+    fn large_edition_missing_source_is_explicit_and_cannot_borrow_a_front() {
+        album_trial(17, 17, &[], None, |t| {
+            let rows = table(&t, 17, None);
+            assert!(rows[16].cover.is_none());
+            fs::rename(&t.files.media, t.files.root.join("offline")).unwrap();
+            expect(&t, &[16, 1, 0], &rows, 1);
+            expect(&t, &[0], &rows, 0);
+            let mut issuer = Issuer::default();
+            let (p, _, d) = request(&t, &mut issuer, &[16, 1, 0], &rows, 0);
+            assert!(p.admit_edition(d).is_err());
+            let (p, _, mut d) = request(&t, &mut issuer, &[0], &rows, 0);
+            // The first decision member is the last catalog recording.
+            d.records[0].cover = Some((Origin::Embedded, sha256(PNG)));
+            assert!(p.admit_edition(d).is_err());
+        });
+    }
+
+    #[test]
+    fn large_edition_rejects_competing_hidden_art_even_with_equal_normalized_pixels() {
+        let other = b"\x89PNG\r\n\x1a\nmetadatb";
+        for last in [(Origin::Embedded, &other[..]), (Origin::External, PNG)] {
+            album_trial(17, 17, &[], Some(last), |t| {
+                let rows = table(&t, 17, Some(last));
+                let images = t.store.descriptors();
+                let a = images[0].artwork.as_ref().unwrap();
+                let b = images[16].artwork.as_ref().unwrap();
+                assert_eq!(a.revision, b.revision);
+                assert!(a.origin != b.origin || a.source != b.source);
+                fs::rename(&t.files.media, t.files.root.join("offline")).unwrap();
+                for slots in [&[0, 1][..], &[16, 1][..]] {
+                    let mut issuer = Issuer::default();
+                    let (p, _, d) = request(&t, &mut issuer, slots, &rows, 0);
+                    assert!(p.admit_edition(d).is_err());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn large_edition_rechecks_hidden_raw_labels_positions_and_release() {
+        for changes in [
+            &[(33, "version=Stereo")][..],
+            &[(33, "date=2001-04-16")],
+            &[(33, "catalognumber=X"), (33, "catalog_number=Y")],
+            &[(33, "tracknumber=1")],
+            &[(33, "discnumber=0")],
+            &[(33, "tracknumber=8/7")],
+            &[(33, "disc=2")],
+            &[(33, "albumartist=Guest")],
+            &[(33, "edition=Second")],
+            &[(33, "musicbrainz_albumid=Other")],
+        ] {
+            album_trial(33, 2, changes, FRONT, |t| {
+                let rows = table(&t, 33, FRONT);
+                fs::rename(&t.files.media, t.files.root.join("offline")).unwrap();
+                let mut issuer = Issuer::default();
+                let (p, _, d) = request(&t, &mut issuer, &[1, 0], &rows, 1);
+                assert!(p.admit_edition(d).is_err());
+            });
+        }
+    }
+
+    #[test]
+    fn large_edition_exact_count_cannot_substitute_a_different_release() {
+        // Same album, artist, edition, date, source, normalized RGB and
+        // distinct positions. Only the folder separates the two releases.
+        let files = Fixture::new();
+        for n in 1..=18 {
+            let folder = if n <= 17 { "a" } else { "b" };
+            files.put(
+                &format!("{folder}/{n:02}.flac"),
+                &flac(
+                    &[
+                        "album=One",
+                        "albumartist=Band",
+                        "edition=First",
+                        "date=2001-04-15",
+                        &format!("tracknumber={n}"),
+                    ],
+                    true,
+                ),
+            );
+        }
+        files.index(false, 18);
+        let (view, v, rows) = publisher(&files);
+        let peer = attached(&files, &v);
+        assert_eq!(rows.len(), 18);
+        let store = view
+            .prepare_page(
+                &v.publication,
+                rows.iter().map(|r| witness(r, Origin::Embedded)).collect(),
+                || true,
+                |_| Ok((1, 1, vec![12, 34, 56])),
+            )
+            .unwrap();
+        let t = AlbumTrial {
+            files,
+            store,
+            peer,
+            cutoff: v.deadline,
+        };
+        let records = table(&t, 18, FRONT);
+        fs::rename(&t.files.media, t.files.root.join("offline")).unwrap();
+        expect(&t, &[3, 7], &records[..17], 1);
+        let mut issuer = Issuer::default();
+        let (p, _, mut d) = request(&t, &mut issuer, &[3, 7], &records[..17], 1);
+        d.records[1] = records[17].clone();
+        assert!(p.admit_edition(d).is_err());
+        // A valid complete roster cannot grant the visible 18th row.
+        let (p, _, d) = request(&t, &mut issuer, &[17], &records[..17], 0);
+        assert!(p.admit_edition(d).is_err());
+    }
+
+    #[test]
+    fn large_edition_rejects_incomplete_competing_and_expired_decisions() {
+        album_trial(33, 17, &[], FRONT, |t| {
+            let rows = table(&t, 33, FRONT);
+            fs::rename(&t.files.media, t.files.root.join("offline")).unwrap();
+            let mut issuer = Issuer::default();
+            let too_many: Vec<_> = (0..17).collect();
+            let (p, _, d) = request(&t, &mut issuer, &too_many, &rows, 0);
+            assert!(p.admit_edition(d).is_err());
+            for case in 0..21 {
+                let (p, stop, mut d) = request(&t, &mut issuer, &[9, 2, 15], &rows, 1);
+                match case {
+                    0 => d.records.clear(),
+                    1 => {
+                        d.records.remove(0);
+                    }
+                    2 => d.records[0] = rows[31].clone(),
+                    3 => d.records[0].version = "0".repeat(64),
+                    4 => d.records[0].track = "0".repeat(32),
+                    5 => d.records[0].cover = None,
+                    6 => d.records[0].cover = Some((Origin::External, sha256(PNG))),
+                    7 => d.records[0].cover = Some((Origin::Embedded, sha256(JPEG))),
+                    8 => d.representative = 3,
+                    9 => d.representative = usize::MAX,
+                    10 => d.page.rows[1].artwork = None,
+                    11 => d.page.rows.swap(0, 1),
+                    12 => d.page.challenge.push('x'),
+                    13 => d.page.expires = SystemTime::UNIX_EPOCH,
+                    14 => d.page.peer.generation.push('x'),
+                    15 => d.page.peer.publication.push('x'),
+                    16 => d.page.rows[0].artwork = Some(cover(Origin::External)),
+                    17 => d.page.rows[1].artwork.as_mut().unwrap().revision = "0".repeat(64),
+                    18 => stop.withdraw(),
+                    // Oversized and duplicated. This checks refusal, not an
+                    // independent proof of the upper bound on unique members.
+                    19 => d.records.resize_with(4097, || rows[0].clone()),
+                    20 => d.page.rows[0].artwork = None,
+                    _ => unreachable!(),
+                }
+                assert!(p.admit_edition(d).is_err(), "invalid decision {case}");
+            }
+        });
+    }
+
+    #[test]
+    fn large_edition_retires_the_full_approval_on_refused_handoff_or_replacement() {
+        album_trial(33, 2, &[], FRONT, |t| {
+            let records = table(&t, 33, FRONT);
+            fs::rename(&t.files.media, t.files.root.join("offline")).unwrap();
+            let mut issuer = Issuer::default();
+            for replace in [false, true] {
+                let (p, _, d) = request(&t, &mut issuer, &[1, 0], &records, 0);
+                let (visit, mut page) = p.admit_edition(d).unwrap();
+                let mut calls = 0;
+                let result = page.preview(&visit, 0, |pixels, n| {
+                    assert_eq!(pixels.unwrap(), [12, 34, 56]);
+                    assert_eq!(n, Some(33usize));
+                    calls += 1;
+                    replace
+                });
+                assert_eq!(calls, 1);
+                if replace {
+                    result.unwrap();
+                    let file = t.files.state.join("library.mpx");
+                    storage::store(&file, &fs::read(&file).unwrap()).unwrap();
+                } else {
+                    assert!(result.is_err());
+                }
+                assert!(page.preview(&visit, 0, |_, _| panic!()).is_err());
+                assert!(page.metadata(&visit, 1, |_| panic!()).is_err());
+            }
+        });
+    }
+}

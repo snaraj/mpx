@@ -219,7 +219,7 @@ if that authority is absent. The recording-only API is unchanged.
 2. Call `Pending::admit_albums` once in place of `admit`. This accepts
    1–16 distinct rows and at least one disjoint, nonempty group. The
    representative must belong to its group. A malformed policy rejects
-   the page. No album image is assigned across pages or for larger groups.
+   the page. A page mask cannot approve a larger group.
    The host checks the pinned index for complete release membership in one
    pass, checking cancellation between batches of at most 4,096 release keys.
    Only the approved group members need additional raw catalog reads.
@@ -250,6 +250,36 @@ To stop using associations, withdraw the visit and clear pending and visible
 copies. A subsequent recording-only page requires its own fresh approval.
 The synthetic `album_page` catalog tests include missing covers, conflicting
 editions, reversed slots, bit 15, a seventeenth recording and replacement.
+
+### Verify an edition spanning multiple pages
+
+A partial mask must never stand in for a larger group. For 17–4,096 members,
+authenticate a separate `display::issuer::album::EditionDecision`. Bind all
+of the following in one decision under the same challenge and deadline.
+
+- The ordinary display page with 1–16 approved rows, all from that edition.
+- The complete ordered list of unique `Member` identities and versions, with
+  an explicit source digest and origin for every indexed front. A missing
+  witness is valid only for a recording with no indexed artwork.
+- One zero-based representative in the visible page. That exact row must be
+  approved for both its preview and this presentation of the complete album.
+
+Use `Pending::admit_edition` only while every contributing page remains
+current and independently verified. Do not combine grants from different
+visits. Reject conflicts, missing members and unavailable evidence. The
+additional scan reads at most 32 MiB of framed catalog data across the
+entire list, one bounded row at a time, then checks complete membership in
+the pinned index. It fetches no additional artwork or recordings. Keep this
+work off the audio thread and stop on cancellation.
+
+Use `EditionPage::metadata` and `EditionPage::preview` on visible rows only.
+The nominated preview alone includes the verified count. This is a
+consistency check against the authenticated roster. Neither a count nor a
+page mask supplies the roster. The consumer must verify exact identity and
+version for the whole displayed edition, even if sorted differently.
+Withhold the cover on incomplete, merged or stale groupings. Clear the
+entire presentation if any contributing page is lost, or on any existing
+withdrawal condition. A failed preview callback retires this visit.
 
 ## Serve an approved page
 

@@ -294,3 +294,161 @@ impl Numbering {
         Ok(position)
     }
 }
+
+/// A separate membership witness. This cannot prepare a preview or
+/// authorize access to an individual recording.
+#[derive(Clone)]
+pub struct Member {
+    pub track: String,
+    pub version: String,
+    pub cover: Option<(Origin, String)>,
+}
+
+/// Authenticate the ordered roster and visible page together. Recheck
+/// every participating page before presentation and withdraw on any loss.
+pub struct EditionDecision {
+    pub page: Decision,
+    pub records: Vec<Member>,
+    pub representative: usize,
+}
+
+pub struct EditionPage<'a> {
+    page: StoredPage<'a>,
+    representative: usize,
+    members: usize,
+}
+
+impl<'a> Pending<'a> {
+    pub fn admit_edition(self, policy: EditionDecision) -> Result<(Visit, EditionPage<'a>)> {
+        let EditionDecision {
+            page,
+            records,
+            representative,
+        } = policy;
+        let n = records.len();
+        if !(17..=4096).contains(&n)
+            || !(1..=16).contains(&self.slots.len())
+            || representative >= self.slots.len()
+        {
+            return Err(BAD);
+        }
+        let generation = self.peer.generation.clone();
+        let store = self.store;
+        let slots = self.slots.clone();
+        let (visit, page) = self.admit(page)?;
+        let index = store.publication.engine.selected_index(&generation)?;
+        let nominee = page.page.tiles[representative].art.as_ref().ok_or(BAD)?;
+        let mut evidence = Edition::default();
+        let mut key = None;
+        let mut seen = HashMap::with_capacity(n);
+        let mut remaining = 32_u64 << 20;
+        let file = index.reader()?;
+        for w in &records {
+            if !hex(&w.track, 32)
+                || !hex(&w.version, 64)
+                || seen.insert(w.track.as_str(), w).is_some()
+            {
+                return Err(BAD);
+            }
+            drop(page.page.checked(&visit)?);
+            let row = index.entry(&w.track)?;
+            let release = row.release.as_ref();
+            if !hex(release, 32) || *key.get_or_insert(release) != release {
+                return Err(BAD);
+            }
+            let mut input =
+                std::io::Read::take(crate::catalog::Cursor(&file, row.offset), remaining);
+            let frame = crate::catalog::read_frame(&mut input, None)?;
+            remaining = input.limit();
+            let entry = crate::catalog::parse(&frame.bytes)?;
+            let data = entry.get("data").ok_or(BAD)?;
+            if string(data, "id")? != w.track
+                || string(data, "version")? != w.version
+                || string(data, "release")? != release
+            {
+                return Err(CHANGED);
+            }
+            // One normalized image. Never read another raster on this path.
+            // Every source witness must agree with its raw association. A
+            // missing witness only works for a genuinely missing raw cover.
+            let art = match &w.cover {
+                Some((origin, source))
+                    if *origin == nominee.origin && *source == nominee.source =>
+                {
+                    Some(nominee)
+                }
+                None => None,
+                _ => return Err(BAD),
+            };
+            evidence.check(&entry, art)?;
+        }
+        for (i, &slot) in slots.iter().enumerate() {
+            let prepared = &store.rows[slot];
+            let Some(member) = seen.get(prepared.track.as_str()) else {
+                return Err(BAD);
+            };
+            let descriptor = page.page.tiles[i].art.as_ref();
+            if prepared.version != member.version
+                || descriptor.is_some_and(|front| front != nominee)
+                || descriptor.is_some() != member.cover.is_some()
+            {
+                return Err(BAD);
+            }
+        }
+        let release = key.ok_or(BAD)?;
+        let mut count = 0usize;
+        for batch in index.rows.chunks(4096) {
+            drop(page.page.checked(&visit)?);
+            count += batch
+                .iter()
+                .filter(|r| r.release.as_ref() == release)
+                .count();
+            if count > n {
+                return Err(BAD);
+            }
+        }
+        if count != n {
+            return Err(BAD);
+        }
+        drop(page.page.checked(&visit)?);
+        Ok((
+            visit,
+            EditionPage {
+                page,
+                representative,
+                members: n,
+            },
+        ))
+    }
+}
+
+impl EditionPage<'_> {
+    pub fn metadata(
+        &mut self,
+        visit: &Visit,
+        slot: usize,
+        commit: impl FnOnce(&str),
+    ) -> Result<()> {
+        self.page.metadata(visit, slot, commit)
+    }
+
+    /// Count is a consistency check for the separately authenticated table.
+    /// No page bitmask and no authorization may be derived from this value.
+    pub fn preview(
+        &mut self,
+        visit: &Visit,
+        slot: usize,
+        commit: impl FnOnce(Option<&[u8]>, Option<usize>) -> bool,
+    ) -> Result<()> {
+        let group = (slot == self.representative).then_some(self.members);
+        let mut accepted = false;
+        self.page.preview(visit, slot, |bytes| {
+            accepted = commit(bytes, bytes.and(group));
+        })?;
+        if !accepted {
+            self.page.page.stop.withdraw();
+            return Err(CHANGED);
+        }
+        Ok(())
+    }
+}
