@@ -781,3 +781,48 @@ fn host_fences_visible_slots_and_warm_art_after_replacement() {
     assert!(final_page.metadata(&visit, 0, |_| panic!()).is_err());
     assert!(final_page.preview(&visit, 0, |_| panic!()).is_err());
 }
+
+#[test]
+fn host_requires_fresh_approval_after_publication_outage() {
+    let f = Fixture::new();
+    f.put("recording.flac", &flac(&["artist=First"], true));
+    f.index(false, 1);
+    let (view, v, mut rows) = publisher(&f);
+    let peer = attached(&f, &v);
+    rows[0].artwork = Some(cover(Origin::Embedded));
+    let store = view
+        .prepare_page(
+            &v.publication,
+            vec![witness(&rows[0], Origin::Embedded)],
+            || true,
+            |_| Ok((1, 1, vec![12, 34, 56])),
+        )
+        .unwrap();
+    let mut issuer = Issuer::default();
+    let mut open = || {
+        let (request, _) = issuer
+            .begin(&store, peer.clone(), &[0], v.deadline)
+            .unwrap();
+        let d = consent(&request, &peer, &rows);
+        let (visit, mut page) = request.admit(d).unwrap();
+        page.preview(&visit, 0, |p| assert_eq!(p.unwrap(), [12, 34, 56]))
+            .unwrap();
+        (visit, page)
+    };
+    let (old, mut first) = open();
+    let inactive = f.root.join("inactive");
+    fs::rename(&f.state, &inactive).unwrap();
+    assert!(first.metadata(&old, 0, |_| panic!()).is_err());
+    // The identical file and directory return. That cannot restore consent.
+    fs::rename(&inactive, &f.state).unwrap();
+    assert!(first
+        .preview(&old, 0, |_| panic!("revived a withdrawn page"))
+        .is_err());
+    let (new, mut second) = open();
+    assert!(issuer.begin(&store, peer, &[], v.deadline).is_err());
+    assert!(second
+        .metadata(&new, 0, |_| panic!(
+            "failed replacement left old page active"
+        ))
+        .is_err());
+}

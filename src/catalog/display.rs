@@ -171,7 +171,12 @@ impl Page<'_> {
         if visit != &self.visit {
             return Err(BAD);
         }
-        self.publication.engine.active(true)?;
+        // A temporarily missing mount can return with the original stamp.
+        // Once this visit observes a loss of currency it cannot revive.
+        self.publication
+            .engine
+            .active(true)
+            .inspect_err(|_| self.stop.withdraw())?;
         let mut stopped = self.stop.0.lock().map_err(|_| CHANGED)?;
         if stopped.withdrawn
             || Instant::now() >= self.visit.deadline

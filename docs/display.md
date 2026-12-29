@@ -117,7 +117,8 @@ that authority keep the existing text shelf.
    **display order**, starting at zero, for metadata and preview calls.
    Recheck at presentation. Never substitute another visit for a queued
    request. A wall clock regression observed during a check, expiry,
-   withdrawal or a changed publication stops delivery.
+   withdrawal or a failed publication check retires the page. Restoring
+   the same files still requires a new decision.
 4. On disconnect, suspend, permission loss or a replacement, withdraw
    immediately. The handle returned by `begin` works during approval
    and after admission. Dropping the issuer withdraws its active page.
