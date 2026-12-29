@@ -132,6 +132,37 @@ The lower-level `Store::approve` remains available for trusted integrations
 that enforce their own lifecycle. It does not consume a visit. Do not
 fall back to it after an issuer rejection.
 
+## Approve additional original tags
+
+Use this optional operation only with an independent decision about the exact
+original tags. An existing recording approval cannot grant a new label. Keep
+the original page path when those fields have no separate approval.
+
+1. For one challenge, authenticate the entire
+   `display::issuer::originals::OriginalsDecision`. Bind the existing page,
+   its expiry, peer and publication and one ordered `FieldGrant` per visible
+   row. Each repeats the track ID and version. Explicitly grant only the
+   needed `Fields`. All four permissions default to false.
+2. Call `Pending::admit_originals` for 1–16 rows. The host checks the complete
+   order before reading additional tags from the pinned catalog. No cover or
+   recording file is read. A malformed grant, conflicting spelling, repeated
+   scalar or unsupported requested label rejects the page.
+3. `OriginalsPage::metadata` has the same document shape and limit as the
+   ordinary page. With the respective approval, a single original `disc`
+   or `track` tag may fill an absent `discNumber` or `trackNumber`. Preserve
+   the string, including leading zeroes and totals. Include the approved
+   values in the receiving client's independent typed comparison.
+4. Call `originals` only if a catalog number or medium is approved. The
+   callback borrows those two optional labels independently. It accepts
+   one of `catalognumber`, `catalog_number` or `catalog number`, and
+   separately `media`. Missing and withheld labels are both absent. Neither
+   replaces the edition or release version. Do not substitute a filename,
+   path, comment or catalog fallback. A client without an independently
+   approved channel for these fields cannot display them.
+5. Follow the same withdrawal and callback rules for all fields and previews.
+   To revert, withdraw, discard all visible and pending copies and request a
+   fresh ordinary decision. No stored authorization changes.
+
 ## Serve an approved page
 
 The host must authenticate the peer, check current display authority, enforce

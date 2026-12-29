@@ -1,6 +1,9 @@
 //! In-process admission for one authenticated display attachment. The host
 //! authenticates the peer and obtains a separate, trusted policy decision.
 //! No value in a listener request is evidence of either.
+#[path = "originals.rs"]
+pub mod originals;
+
 use super::{Approval, Result, Store, StoredPage, Visit, Withdrawal, BAD, CHANGED};
 use crate::storage::nonce;
 use std::time::{Duration, Instant, SystemTime};
