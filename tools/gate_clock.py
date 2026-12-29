@@ -5,6 +5,7 @@ import json
 import os
 import re
 import resource
+import stat
 import subprocess
 import sys
 import time
@@ -118,6 +119,14 @@ def main():
     parser.add_argument("--lock-fd", type=int, help="open descriptor for the existing cooperative queue")
     args = parser.parse_args()
     os.umask(0o077)
+    # Validate before opening the log, which could itself take the missing fd.
+    if args.lock_fd is not None:
+        try:
+            valid = args.lock_fd >= 3 and stat.S_ISREG(os.fstat(args.lock_fd).st_mode)
+        except (OSError, OverflowError):
+            valid = False
+        if not valid:
+            parser.error("--lock-fd requires an inherited queue file descriptor (3 or higher)")
     with open(args.log, "x+b") as log:
         wait = None
         if args.lock_fd is not None:

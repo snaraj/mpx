@@ -482,6 +482,16 @@ class GateClock(unittest.TestCase):
             self.assertFalse(data["boundaries_complete"])
             self.assertEqual(data["spans"][0]["stage"], "signatures")
 
+    def test_missing_lock_descriptor_cannot_alias_the_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory, "trial.log")
+            result = subprocess.run([check.sys.executable, "-IB", self.timing.__file__,
+                                     "delivery", log, "--lock-fd", "3"],
+                                    cwd=directory, close_fds=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(log.exists())
+            self.assertIn(b"--lock-fd", result.stderr)
+
     def test_marks_are_opt_in(self):
         with patch.dict(check.os.environ, clear=True), redirect_stdout(io.StringIO()) as log:
             check.phase("snapshot")

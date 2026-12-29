@@ -242,12 +242,16 @@ the private archive, image and evidence. Keep those artifacts off GitHub.
 
 Use this only for a trusted checkout that is already eligible to run the
 entire gate above. Keep the log and JSON private. Set `PRIVATE` to an
-existing private directory outside both repositories. Use a new log name
-for every run. No result is uploaded or reused.
+existing private directory outside both repositories. Use a fresh directory for
+each run. The subshell refuses to overwrite a prior report. No result is
+uploaded or reused.
 
 ```sh
-umask 077
-python3 -IB tools/gate_clock.py delivery "$PRIVATE/delivery.log" > "$PRIVATE/delivery.json"
+(
+  umask 077
+  set -C
+  python3 -IB tools/gate_clock.py delivery "$PRIVATE/delivery.log" > "$PRIVATE/delivery.json"
+)
 ```
 
 For the Client equivalent, run the next command **from the Client root**.
@@ -256,12 +260,15 @@ two short test signals. Check the local console and idle output first.
 Do not start if the route is busy or uncertain.
 
 ```sh
-umask 077
-python3 -IB "$SERVER/tools/gate_clock.py" verify "$PRIVATE/client.log" > "$PRIVATE/client.json"
+(
+  umask 077
+  set -C
+  python3 -IB "$SERVER/tools/gate_clock.py" verify "$PRIVATE/client.log" > "$PRIVATE/client.json"
+)
 ```
 
 The optional argument `--lock-fd 3` waits on a cooperative Unix file lock
-already opened by the caller, for example with `3<"$QUEUE"` for an existing
+on a regular file opened by the caller, for example with `3<"$QUEUE"` for an existing
 queue file. Use one lock only. A null wait means admission was outside
 the observer. Compare `MPX_CHECK_JOBS=1` with the usual setting at the same
 revision, on the same machine, reversing order on a second pair. Check
