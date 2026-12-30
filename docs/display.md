@@ -29,7 +29,7 @@ and its independent approvals before making it available to that reader.
    artwork even if it matches an embedded image. Never fetch a tag URL, infer
    permission from a matching hash or search the recording's siblings.
 2. Pass the approved source SHA-256, origin and at most 2 MiB of stored cover
-   bytes to `display::prepare`. Use a trusted platform decoder. Reject multiple
+   bytes to `display::prepare`. Use an approved decoder. Reject multiple
    images, incomplete or corrupt containers, dimensions outside 1–4096 or more
    than 4,194,304 source pixels before decoding. If decoding fails or the
    platform has no suitable decoder, omit the descriptor.
@@ -53,6 +53,70 @@ and its independent approvals before making it available to that reader.
    Budget storage and concurrent decodes separately. Keep originals out of the
    preview store. Publish trusted descriptors together with the exact authorized
    device, library, visit, publication digest, track ID and recording version.
+
+### Portable JPEG previews
+
+The optional [Rust decoder](../src/catalog/display/portable.rs) works without a
+platform image framework. Choose a decoder before preparing a publication.
+For example, an approved untagged JFIF source can use
+
+```rust
+let (cover, pixels) = display::prepare(source, origin, encoded, |bytes| {
+    display::portable::decode(bytes, &mut current)
+})?;
+```
+
+The host supplies the exact approved bytes, a verified source association and
+a fast cancellation check. Use a separate serial worker. Check the same
+authority again before committing the result. A failed check makes the
+preview unavailable. Never retry a refused profile as untagged RGB.
+
+- Accept a single 8-bit grayscale, 4:4:4 or 4:2:0 JFIF with sequential or
+  progressive Huffman coding. Limit input to 2 MiB, dimensions to 2,048 on
+  each side, outer markers to 256 and scans to 32. Unsupported encodings
+  including PNG, CMYK and Adobe markers require a different approved
+  publisher. The existing macOS workflow above remains available.
+- Allow only a bounded classic EXIF subset with explicit normal orientation.
+  Inspect the extents of the optional thumbnail without decoding its pixels.
+  Discard annotations, reject overlapping directories and reject unsupported
+  rendering instructions. An additional EXIF profile copy must equal the
+  complete APP2 profile.
+- The default entry point refuses embedded profiles. A trusted publisher
+  may explicitly call `decode_approved(bytes, &mut current, accept_profile)`
+  instead. Compare the entire profile with an independently verified
+  allowlist. Neither a profile name nor its presence in an approved cover
+  establishes this permission. If policy requires a profile, the caller
+  must enforce that requirement separately.
+- Some older v2 profiles end one byte beyond their last tag in an
+  unfinished four-byte word. For a separately verified source with exactly
+  one nonzero byte in that position, choose
+  `decode_legacy_v2(bytes, &mut current, approved_profile, approve_padding)`
+  before starting. It requires both an exact match to the whole approved
+  profile including that byte and separate approval for this layout. It
+  refuses ordinary and untagged input. Never use it to retry a failed
+  decode. Do not infer approval from the layout or treat the source as
+  its own reference.
+- Allow at most eight contiguous ICC segments totaling 128 KiB. Support a
+  limited RGB display or scanner matrix and curve transform from ICC v2 or
+  v4 with a D50 XYZ connection space. Unsupported lookup tables, conflicting
+  color instructions and invalid transforms make the preview unavailable.
+  Validation covers only the supported transform and framing. It cannot
+  establish the correctness of arbitrary optional profile metadata.
+- Reconstruct each block by columns, then rows. The inverse transform
+  keeps two fractional bits between passes and rounds exact ties toward
+  positive infinity. The rounding affects the pixel revision. After any
+  decoder change, recompute and approve the new raster before display.
+- Convert to sRGB with clipping before area averaging. Preserve small
+  dimensions and reduce the longest edge to at most 128 pixels. Derive the
+  revision from these exact output bytes. Different decoders can produce
+  different revisions for the same source.
+- Budget up to 24 MiB for coefficient storage, 384 KiB for the area
+  accumulator and 49,152 bytes for the final raster. Also budget the input,
+  profile, tables, runtime and any retained previews. Polling is cooperative.
+  A blocked host callback can delay cancellation.
+
+Disable this option by using the previous authorized decoder or omitting the
+preview. Playback, the restricted listener and the approved source stay intact.
 
 ## Prepare a page in memory
 
