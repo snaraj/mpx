@@ -3538,3 +3538,687 @@ mod pictures {
         });
     }
 }
+
+mod attachment {
+    use super::*;
+    use crate::display::attachment::{
+        self as optin, Cover, DisclosurePlan, Inspect, Intent, Preparation, Recording, Refusal,
+        Rule,
+    };
+    use crate::display::attachment::{Action, Attachment, Channel, Digest};
+    use crate::display::issuer::{Issuer, Peer};
+    use crate::display::{Origin, Publication, Visit, Withdrawal};
+    use std::cell::Cell;
+    use std::time::{Duration, Instant, SystemTime};
+
+    const IMAGE: &[u8] = PNG;
+    const PIXEL: &[u8; 3] = &[5, 7, 11];
+
+    fn raw(s: &str) -> Digest {
+        std::array::from_fn(|n| u8::from_str_radix(&s[2 * n..2 * n + 2], 16).unwrap())
+    }
+    fn digest(bytes: &[u8]) -> Digest {
+        raw(&sha256(bytes))
+    }
+
+    // Actual PCM container, 441 silent mono samples, embedded RIFF metadata.
+    fn wav(title: &str) -> Vec<u8> {
+        fn chunk(tag: &[u8; 4], content: &[u8]) -> Vec<u8> {
+            let mut bytes = tag.to_vec();
+            bytes.extend((content.len() as u32).to_le_bytes());
+            bytes.extend(content);
+            if bytes.len() % 2 != 0 {
+                bytes.push(0);
+            }
+            bytes
+        }
+        let mut format = Vec::new();
+        format.extend(1u16.to_le_bytes());
+        format.extend(1u16.to_le_bytes());
+        format.extend(44100u32.to_le_bytes());
+        format.extend(88200u32.to_le_bytes());
+        format.extend(2u16.to_le_bytes());
+        format.extend(16u16.to_le_bytes());
+        let mut info = b"INFO".to_vec();
+        info.extend(chunk(b"INAM", title.as_bytes()));
+        info.extend(chunk(b"IART", b"Band"));
+        info.extend(chunk(b"IALB", b"One"));
+        let mut body = b"WAVE".to_vec();
+        body.extend(chunk(b"fmt ", &format));
+        body.extend(chunk(b"LIST", &info));
+        body.extend(chunk(b"data", &[0u8; 882]));
+        chunk(b"RIFF", &body)
+    }
+
+    struct Decline {
+        bound: Attachment,
+        attempts: Vec<Vec<u8>>,
+        challenges: Vec<String>,
+        cleared: usize,
+        resets: usize,
+    }
+
+    impl Decline {
+        fn new(a: &Attachment) -> Self {
+            Self {
+                bound: a.clone(),
+                attempts: vec![],
+                challenges: vec![],
+                cleared: 0,
+                resets: 0,
+            }
+        }
+    }
+    impl Channel for Decline {
+        fn reset(&mut self) {
+            self.resets += 1;
+        }
+        fn current(&self) -> Option<&Attachment> {
+            Some(&self.bound)
+        }
+        fn authorize(&mut self, b: &[u8], statement: &[u8], _: Withdrawal) -> Option<Digest> {
+            assert_eq!(b.len(), 180);
+            assert_eq!(&b[..4], b"MPXB");
+            assert_eq!(&statement[21..53], &b[4..36]);
+            let nonce = std::str::from_utf8(&b[4..36]).unwrap().to_owned();
+            assert!(!self.challenges.contains(&nonce));
+            self.challenges.push(nonce);
+            self.attempts.push(statement.to_vec());
+            None
+        }
+        fn stage(&mut self, _: &Visit, _: &[u8]) -> bool {
+            panic!("payload before approval")
+        }
+        fn flush(&mut self, _: &Visit) -> bool {
+            panic!("flush before approval")
+        }
+        fn action(&mut self, _: usize) -> Action {
+            panic!("control before approval")
+        }
+        fn clear(&mut self, _: &str) {
+            self.cleared += 1;
+        }
+    }
+
+    struct Context {
+        _files: Fixture,
+        publication: Publication,
+        inspection: Preparation,
+        policy: DisclosurePlan,
+        visible: Vec<Recording>,
+    }
+    fn projected(
+        files: Fixture,
+        pub_id: String,
+        gen: String,
+        keys: Vec<Recording>,
+        origin: Origin,
+        images: bool,
+    ) -> Context {
+        let publication = Publication::open(&files.state, &pub_id).unwrap();
+        let peer = Peer {
+            device: "phone".into(),
+            library: "demo".into(),
+            publication: pub_id,
+            generation: gen,
+        };
+        let attachment = Attachment {
+            peer: peer.clone(),
+            server: digest(b"fixture server"),
+            device: digest(b"fixture device"),
+            server_key: digest(b"publisher key"),
+            device_key: digest(b"device key"),
+            operator: digest(b"fixture independent operator"),
+            epoch: digest(b"fixture epoch"),
+        };
+        let inspection = Preparation {
+            library: "demo".into(),
+            publication: peer.publication,
+            generation: peer.generation,
+            rows: keys
+                .iter()
+                .map(|key| Inspect {
+                    recording: key.clone(),
+                    schema1: !images,
+                    verify_edition: !images,
+                    cover: Some(Cover {
+                        origin,
+                        source: sha256(IMAGE),
+                    }),
+                })
+                .collect(),
+        };
+        let visible: Vec<_> = keys.into_iter().rev().collect();
+        let issued = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - 1;
+        let policy = DisclosurePlan {
+            attachment,
+            issued,
+            expires: issued + 60,
+            cutoff: Instant::now() + Duration::from_secs(50),
+            rows: visible
+                .iter()
+                .enumerate()
+                .map(|(i, key)| {
+                    let cover = Cover {
+                        origin,
+                        source: sha256(IMAGE),
+                    };
+                    let intent = if images {
+                        Intent::Picture(cover)
+                    } else {
+                        Intent::Schema1 {
+                            cover: Some(cover),
+                            members: if i == 0 { 3 } else { 0 },
+                        }
+                    };
+                    Rule {
+                        recording: key.clone(),
+                        intent,
+                    }
+                })
+                .collect(),
+        };
+        Context {
+            _files: files,
+            publication,
+            inspection,
+            policy,
+            visible,
+        }
+    }
+
+    fn scan_wave(images: bool, long: bool) -> Context {
+        let files = Fixture::new();
+        let long_title = "Z".repeat(121);
+        files.put("01.wav", &wav("Alpha"));
+        files.put("02.wav", &wav(if long { &long_title } else { "Beta" }));
+        files.put("cover.png", IMAGE);
+        let db = files.index(false, 2);
+        let gen = db.catalog_generation().unwrap();
+        let pub_id = sha256(&fs::read(files.state.join("library.mpx")).unwrap());
+        let keys = items(&search(&db, ""))
+            .iter()
+            .map(|item| Recording {
+                track: text(item, "id").to_owned(),
+                version: text(item, "version").to_owned(),
+            })
+            .collect();
+        drop(db);
+        fs::rename(&files.media, files.root.join("detached")).unwrap();
+        projected(files, pub_id, gen, keys, Origin::External, images)
+    }
+    fn decode(b: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
+        assert_eq!(b, IMAGE);
+        Ok((1, 1, PIXEL.to_vec()))
+    }
+
+    #[test]
+    fn scanned_pcm_and_missing_permissions() {
+        let t = scan_wave(false, false);
+        let mut issuer = Issuer::default();
+        let mut observer = Decline::new(&t.policy.attachment);
+        for i in 0..16 {
+            let mut inspection = t.inspection.clone();
+            let mut policy = t.policy.clone();
+            let mut visible = t.visible.clone();
+            match i {
+                0..=2 => {}
+                3 => inspection.rows[0].schema1 = false,
+                4 => inspection.rows[0].verify_edition = false,
+                5 => inspection.rows[1].cover = None,
+                6 => inspection.rows[0].cover.as_mut().unwrap().origin = Origin::Embedded,
+                7 => inspection.rows[1].recording.version = "0".repeat(64),
+                8 => inspection.publication = "0".repeat(64),
+                9 => visible.reverse(),
+                14 => {
+                    // A reversed pair can also fail the duplicate check.
+                    // Isolate the visible version with order left unchanged.
+                    visible[1].version = "0".repeat(64);
+                    assert_ne!(visible[1].version, t.visible[1].version);
+                }
+                10 => {
+                    policy.rows[0].intent = Intent::Picture(Cover {
+                        origin: Origin::External,
+                        source: sha256(IMAGE),
+                    })
+                }
+                11 => policy.attachment.peer.device.push('x'),
+                12 => policy.expires = policy.issued + 301,
+                13 => policy.rows[1].recording.track = policy.rows[0].recording.track.clone(),
+                _ => policy.cutoff = Instant::now(),
+            }
+            let local = (i != 0).then_some(&inspection);
+            let requested = (i != 1).then_some(&policy);
+            let err = optin::publish(
+                &mut issuer,
+                &t.publication,
+                &visible,
+                local,
+                requested,
+                || i != 2,
+                |_| panic!("unexpected decode {i}"),
+                &mut observer,
+            );
+            assert_eq!(observer.resets, i + 1, "prior view not reset");
+            assert!(
+                matches!(err, Err(Refusal::Mismatch | Refusal::Disabled)),
+                "policy {i}"
+            );
+            assert!(observer.attempts.is_empty());
+        }
+        let mut count = 0;
+        assert_eq!(
+            optin::publish(
+                &mut issuer,
+                &t.publication,
+                &t.visible,
+                Some(&t.inspection),
+                Some(&t.policy),
+                || true,
+                |b| {
+                    count += 1;
+                    decode(b)
+                },
+                &mut observer
+            ),
+            Err(Refusal::Visit)
+        );
+        assert_eq!(count, 1);
+        assert_eq!(observer.attempts.len(), 1);
+        assert_eq!(observer.attempts[0].len(), 740);
+    }
+
+    #[test]
+    fn withholding_never_uses_a_cached_source_or_fabricates_a_downgrade() {
+        let mut t = scan_wave(false, true);
+        let mut issuer = Issuer::default();
+        let mut observer = Decline::new(&t.policy.attachment);
+        let mut request = |c: &Context, slot: &mut Decline| {
+            optin::publish(
+                &mut issuer,
+                &c.publication,
+                &c.visible,
+                Some(&c.inspection),
+                Some(&c.policy),
+                || true,
+                decode,
+                slot,
+            )
+        };
+        assert_eq!(request(&t, &mut observer), Err(Refusal::Projection));
+        assert!(observer.attempts.is_empty());
+        for row in &mut t.policy.rows {
+            row.intent = Intent::Picture(Cover {
+                origin: Origin::External,
+                source: sha256(IMAGE),
+            });
+        }
+        for row in &mut t.inspection.rows {
+            row.schema1 = false;
+            row.verify_edition = false;
+        }
+        assert_eq!(request(&t, &mut observer), Err(Refusal::Visit));
+        assert_eq!(observer.attempts.len(), 1);
+
+        let mut text = scan_wave(false, false);
+        for row in &mut text.policy.rows {
+            row.intent = Intent::Schema1 {
+                cover: None,
+                members: 0,
+            };
+        }
+        let mut observer = Decline::new(&text.policy.attachment);
+        assert_eq!(
+            optin::publish(
+                &mut issuer,
+                &text.publication,
+                &text.visible,
+                Some(&text.inspection),
+                Some(&text.policy),
+                || true,
+                |_| panic!("text-only decode"),
+                &mut observer
+            ),
+            Err(Refusal::Visit)
+        );
+        assert_eq!(observer.attempts.len(), 1);
+        assert_eq!(observer.attempts[0].len(), 672);
+    }
+
+    #[test]
+    fn missing_raster_and_preparation_withdrawal_are_terminal() {
+        let t = scan_wave(true, false);
+        for case in 0..3 {
+            let mut observer = Decline::new(&t.policy.attachment);
+            let active = Cell::new(true);
+            let mut policy = t.policy.clone();
+            let mut inspection = t.inspection.clone();
+            if case == 2 {
+                if let Intent::Picture(c) = &mut policy.rows[0].intent {
+                    c.source = "a".repeat(64);
+                }
+                inspection.rows[1].cover.as_mut().unwrap().source = "a".repeat(64);
+            }
+            let outcome = optin::publish(
+                &mut Issuer::default(),
+                &t.publication,
+                &t.visible,
+                Some(&inspection),
+                Some(&policy),
+                || active.get(),
+                |b| match case {
+                    0 => Err("fixture"),
+                    1 => {
+                        active.set(false);
+                        decode(b)
+                    }
+                    _ => panic!("decoded an unapproved source"),
+                },
+                &mut observer,
+            );
+            assert!(matches!(outcome, Err(Refusal::Source | Refusal::Disabled)));
+            assert!(observer.attempts.is_empty());
+        }
+    }
+
+    // Generated rows only. The real host must independently verify both approvals.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Outcome {
+        Complete,
+        Refuse,
+        Wrong,
+        Lose,
+        Revoke,
+        Cancel,
+        Partial,
+        FailedStage,
+        FailedFlush,
+        Stale,
+        Extra,
+        WithdrawFinal,
+    }
+    struct Memory {
+        bound: Attachment,
+        pass: Outcome,
+        stop: Option<Withdrawal>,
+        accepted: usize,
+        pending: Option<Vec<u8>>,
+        trace: Vec<Vec<u8>>,
+        staged: usize,
+        calls: std::rc::Rc<Cell<usize>>,
+        lose_on: usize,
+        authorizing: usize,
+        nonce: String,
+        clears: usize,
+    }
+    impl Memory {
+        fn new(t: &Context, pass: Outcome) -> Self {
+            Self {
+                bound: t.policy.attachment.clone(),
+                pass,
+                stop: None,
+                accepted: 0,
+                pending: None,
+                trace: vec![],
+                staged: 0,
+                calls: std::rc::Rc::new(Cell::new(0)),
+                lose_on: 0,
+                authorizing: 0,
+                nonce: String::new(),
+                clears: 0,
+            }
+        }
+    }
+    impl Channel for Memory {
+        fn reset(&mut self) {
+            self.pending = None;
+            if let Some(stop) = self.stop.take() {
+                stop.withdraw()
+            }
+        }
+        fn current(&self) -> Option<&Attachment> {
+            let n = self.calls.get() + 1;
+            self.calls.set(n);
+            (n != self.lose_on).then_some(&self.bound)
+        }
+        fn authorize(&mut self, b: &[u8], p: &[u8], stop: Withdrawal) -> Option<Digest> {
+            assert!(self.stop.is_none() && self.pending.is_none());
+            self.authorizing = self.calls.get();
+            self.accepted += 1;
+            assert_eq!(b.len(), 180);
+            assert_eq!(&b[..4], b"MPXB");
+            assert_eq!(&p[..21], b"MPX/display/origin/1\0");
+            assert_eq!(&p[21..69], &b[4..52]);
+            assert_eq!(&p[69..133], &b[52..116]);
+            assert_eq!(&p[133..165], &self.bound.operator);
+            assert_eq!(&p[165..197], &b[148..180]);
+            assert_eq!(&p[165..197], &self.bound.epoch);
+            let n = std::str::from_utf8(&b[4..36]).unwrap();
+            assert_ne!(self.nonce, n);
+            self.nonce = n.to_owned();
+            self.stop = Some(stop.clone());
+            match self.pass {
+                Outcome::Refuse => return None,
+                Outcome::Wrong => return Some(digest(p)),
+                Outcome::Lose => self.bound.epoch = [0; 32],
+                Outcome::Revoke => stop.withdraw(),
+                _ => {}
+            }
+            Some(digest(b))
+        }
+        fn stage(&mut self, v: &Visit, frame: &[u8]) -> bool {
+            assert_eq!(self.nonce, v.visit);
+            self.staged += 1;
+            assert!(self.pending.replace(frame.to_vec()).is_none());
+            self.pass != Outcome::FailedStage
+        }
+        fn flush(&mut self, v: &Visit) -> bool {
+            assert_eq!(self.nonce, v.visit);
+            if self.pass == Outcome::FailedFlush {
+                return false;
+            }
+            let frame = self.pending.take().unwrap();
+            if self.trace.is_empty() {
+                assert_eq!(&frame[..8], b"MPXT\x01\x02\0\0");
+                assert_eq!(frame.len(), 136 + 2 * 164);
+            } else {
+                assert_eq!(&frame[..5], b"MPXD\x01");
+                assert_eq!(&frame[16..48], v.visit.as_bytes());
+                if frame[5] == 1 {
+                    assert_eq!(frame[6] as usize, self.trace.len() - 1);
+                    assert_eq!(&frame[frame.len() - 3..], PIXEL);
+                } else {
+                    assert_eq!(frame[5], 2);
+                    assert_eq!(frame.len(), 48);
+                }
+            }
+            self.trace.push(frame);
+            if self.pass == Outcome::WithdrawFinal && self.trace.len() == 4 {
+                self.stop.as_ref().unwrap().withdraw();
+            }
+            if self.pass == Outcome::Stale {
+                self.bound.server_key = [0; 32];
+            }
+            true
+        }
+        fn action(&mut self, remaining: usize) -> Action {
+            match self.pass {
+                Outcome::Cancel => Action::Cancel,
+                Outcome::Partial if remaining == 1 => Action::Retire,
+                Outcome::Extra => Action::Row,
+                _ if remaining == 0 => Action::Retire,
+                _ => Action::Row,
+            }
+        }
+        fn clear(&mut self, challenge: &str) {
+            if self.nonce.is_empty() {
+                assert_eq!(self.accepted, 0)
+            } else {
+                assert_eq!(challenge, self.nonce)
+            }
+            self.clears += 1;
+            self.reset();
+        }
+    }
+
+    #[test]
+    fn whole_visit_or_clear_including_pending_bytes() {
+        use Outcome::*;
+        for picture in [true, false] {
+            let t = scan_wave(picture, false);
+            let mut issuer = Issuer::default();
+            for (state, frames) in [
+                (Complete, 4),
+                (Refuse, 0),
+                (Wrong, 0),
+                (Lose, 0),
+                (Revoke, 0),
+                (Cancel, 1),
+                (Partial, 3),
+                (FailedStage, 0),
+                (FailedFlush, 0),
+                (Stale, 1),
+                (Extra, 3),
+                (WithdrawFinal, 4),
+            ] {
+                let mut c = Memory::new(&t, state);
+                let result = optin::publish(
+                    &mut issuer,
+                    &t.publication,
+                    &t.visible,
+                    Some(&t.inspection),
+                    Some(&t.policy),
+                    || true,
+                    decode,
+                    &mut c,
+                );
+                assert_eq!(result.is_ok(), state == Complete, "delivery and retirement");
+                assert_eq!(c.trace.len(), frames, "handoff count");
+                assert!(
+                    c.pending.is_none() && c.stop.is_none(),
+                    "pending handoff survived"
+                );
+                assert_eq!((c.accepted, c.clears), (1, 1));
+                if state == Complete {
+                    let pair = &c.trace[1];
+                    let len = u16::from_be_bytes([pair[10], pair[11]]) as usize;
+                    assert_eq!(pair.len(), 48 + len + 3);
+                    assert_eq!(&pair[8..10], if picture { &[0, 0] } else { &[0, 3] });
+                    let doc = std::str::from_utf8(&pair[48..48 + len]).unwrap();
+                    assert_eq!(doc.contains("Beta"), !picture);
+                    assert!(doc.contains(&t.visible[0].track));
+                    assert_eq!(c.trace[3][5], 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn endpoint_keys_must_be_distinct_before_inspection() {
+        let t = scan_wave(true, false);
+        for k in 0..6 {
+            let mut policy = t.policy.clone();
+            let a = &mut policy.attachment;
+            match k {
+                0 => a.server_key = a.device_key,
+                1 => a.server_key = a.operator,
+                2 => a.device_key = a.operator,
+                3 => a.server_key = [0; 32],
+                4 => a.device_key = [0; 32],
+                _ => a.epoch = [0; 32],
+            }
+            let mut c = Memory::new(&t, Outcome::Complete);
+            c.bound = a.clone();
+            let result = optin::publish(
+                &mut Issuer::default(),
+                &t.publication,
+                &t.visible,
+                Some(&t.inspection),
+                Some(&policy),
+                || true,
+                |_| panic!("invalid role reached decoder"),
+                &mut c,
+            );
+            assert_eq!(result, Err(Refusal::Mismatch));
+            assert_eq!(c.accepted, 0);
+        }
+    }
+
+    #[test]
+    fn incomplete_nomination_never_reaches_the_table() {
+        let t = scan_wave(false, false);
+        for representative in 0..2 {
+            let mut c = Memory::new(&t, Outcome::Complete);
+            let mut plan = t.policy.clone();
+            for (i, rule) in plan.rows.iter_mut().enumerate() {
+                if let Intent::Schema1 { members, .. } = &mut rule.intent {
+                    *members = if i == representative { 1 << i } else { 0 }
+                }
+            }
+            let result = optin::publish(
+                &mut Issuer::default(),
+                &t.publication,
+                &t.visible,
+                Some(&t.inspection),
+                Some(&plan),
+                || true,
+                decode,
+                &mut c,
+            );
+            assert_eq!(result, Err(Refusal::Visit));
+            assert_eq!(c.staged, 0, "unverified album reached staging");
+            assert!(c.pending.is_none() && c.trace.is_empty());
+            assert_eq!((c.accepted, c.clears), (1, 1));
+        }
+    }
+
+    #[test]
+    fn withdrawal_at_decode_and_before_challenge_is_terminal() {
+        let t = scan_wave(true, false);
+        let mut issuer = Issuer::default();
+        let mut base = Memory::new(&t, Outcome::Complete);
+        let at_decode = Cell::new(0);
+        let probe = base.calls.clone();
+        optin::publish(
+            &mut issuer,
+            &t.publication,
+            &t.visible,
+            Some(&t.inspection),
+            Some(&t.policy),
+            || true,
+            |b| {
+                at_decode.set(probe.get());
+                decode(b)
+            },
+            &mut base,
+        )
+        .unwrap();
+        assert!(base.authorizing > at_decode.get() && at_decode.get() > 0);
+        for (i, loss) in [at_decode.get(), base.authorizing].into_iter().enumerate() {
+            let mut c = Memory::new(&t, Outcome::Complete);
+            c.lose_on = loss;
+            let result = optin::publish(
+                &mut issuer,
+                &t.publication,
+                &t.visible,
+                Some(&t.inspection),
+                Some(&t.policy),
+                || true,
+                |b| {
+                    assert_ne!(i, 0, "decoder called after cancellation");
+                    decode(b)
+                },
+                &mut c,
+            );
+            assert!(result.is_err());
+            assert_eq!(c.staged, 0);
+            assert_eq!(c.accepted, 0);
+            assert_eq!(c.clears, i);
+            assert!(c.pending.is_none() && c.trace.is_empty());
+        }
+    }
+}

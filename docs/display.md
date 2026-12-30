@@ -118,6 +118,68 @@ preview unavailable. Never retry a refused profile as untagged RGB.
 Disable this option by using the previous authorized decoder or omitting the
 preview. Playback, the restricted listener and the approved source stay intact.
 
+## Approve one display attachment
+
+A trusted host can use [attachment::publish](../src/catalog/display/attachment.rs)
+for a single ordered page. The application supplies no default channel.
+Do not expose the API to a listener. Pairing, selecting a recording and
+authority to inspect a local cache are each insufficient for disclosure.
+
+1. Authenticate the device, server and independent operator. Use SHA-256 of
+   the verified certificate bytes for each endpoint identity. Check the three
+   public keys for equality using the same canonical public key encoding.
+   Supply their distinct SHA-256 digests over DER SubjectPublicKeyInfo.
+   Derive a new channel binding on both sides. Never trust peer-supplied
+   identities or digests. Retire the old attachment before reuse.
+2. Require a separate local inspection policy for each original row,
+   including the exact source and permission to check an edition when
+   applicable. Supply an independent display plan and match the complete
+   visible order. Choose either schema 1 or pictures only for all rows.
+   Neither mode releases supplemental fields or supports a cross-page
+   group. An incompatible profile must fail without a retry.
+3. Provide a monotonic cutoff and a wall-clock interval of at most 300
+   seconds. Check continued eligibility during local preparation. The host
+   must verify both signatures over the same fresh 180-byte binding and
+   compare the local statement against independent policy. Return the
+   digest of the binding that was actually approved. Never send the
+   statement or its private source associations to the device.
+4. Stage a single payload at a time with no I/O or reentry. Check authority
+   during the separate flush, interrupt pending operations on loss and
+   clear staged and visible copies synchronously. Do not wait for the next
+   request. Only a complete page followed by retirement reports success.
+
+The local handoff uses a version 1 table of at most 16 rows, followed by
+ordered recording frames of at most 81,968 bytes each and a 48-byte
+retirement. The receiver must independently validate the binding, slots,
+recording identities, documents, pixels and whole membership before
+presentation. Never infer permission from the table. Disable the host
+adapter and withdraw any outstanding visit to revert to the prior flow.
+
+The 180-byte approval binding is the ASCII marker `MPXB`, the 32 ASCII
+hex digits of the one-use challenge, two big-endian u64 Unix times in
+seconds (issued, expires), then four 32-byte values in order. They are
+the server certificate digest, device certificate digest, table digest
+and channel binding. The table commits to the local statement, including
+the independent operator key digest. Verify this binding on both peers
+before the first handoff. Never take the channel binding or trust anchors
+from the statement. Old signatures cannot approve a replacement.
+
+The host owns the final transfer and interruption. It must serialize the
+handoff with withdrawal, release the publication latch before doing I/O
+and discard any buffered payload on loss. A return from the flush callback
+after withdrawal does not count as success. Receivers must observe expiry
+and clear on disconnect even when a retirement cannot be delivered.
+
+A proposed album cover applies only if the publisher confirms the entire
+membership. If even one nomination is absent, abandon the attachment before
+sending the table. Individual recording approvals cannot repair that table.
+Any different set of rows requires fresh approval.
+
+The eligibility predicate can run under the publication latch. Use a
+nonblocking local check with no I/O or reentry. Invalidate the transport
+outside the latch. Clearance can precede the approval callback if the
+host loses eligibility while it prepares the challenge.
+
 ## Prepare a page in memory
 
 The optional [publisher store](../src/catalog/display/store.rs) reads only

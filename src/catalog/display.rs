@@ -1,6 +1,7 @@
 //! Host-only, separately approved display pages. Never a listener operation.
 //! See docs/display.md for the trusted inputs and presentation contract.
 #![forbid(unsafe_code)]
+pub mod attachment;
 pub mod host;
 pub mod portable;
 #[cfg(target_os = "macos")]
