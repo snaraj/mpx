@@ -9,7 +9,6 @@ use super::{
     store::{Store, Witness},
     token, Disclosure, Origin, Publication, Result, Visit, Withdrawal,
 };
-#[path = "attachment/origin.rs"]
 mod origin;
 pub use origin::{Action, Attachment, Channel, Digest};
 use origin::{Plan, Scope, Selection};
