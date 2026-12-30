@@ -172,6 +172,11 @@ impl Page<'_> {
         if visit != &self.visit {
             return Err(BAD);
         }
+        // Retired work must not touch a missing or slow catalog. Release
+        // the latch before I/O and still check it at the final commit.
+        if self.stop.0.lock().map_err(|_| CHANGED)?.withdrawn {
+            return Err(CHANGED);
+        }
         // A temporarily missing mount can return with the original stamp.
         // Once this visit observes a loss of currency it cannot revive.
         self.publication

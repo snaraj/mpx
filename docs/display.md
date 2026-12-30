@@ -5,6 +5,22 @@ boundary for a trusted publisher and host. The [selected listener](listener.md)
 still supports exactly three scopes. It cannot request these pages. No endpoint,
 enrollment, signing authority, operator access or device UI is included.
 
+## Rescan older catalogs
+
+An earlier catalog can have a cover checksum without a record of where
+the picture came from. The next explicit scan reads them again, even
+if their timestamps and folder artwork are unchanged. Allow for this
+one-time read before preparing a publication. The scanner retains verified
+recording checksums. Run a full scan before publishing a deferred catalog.
+A new snapshot needs a new publication pin and separate display approval.
+Never fill in a missing origin from a matching image checksum.
+
+Linux startup still detects media and sidecar changes. A restart alone does
+not rewrite an otherwise unchanged retained catalog to fill missing origins.
+Before an explicit scan, coordinate any reader that pins the catalog file.
+Preserve its previous publication and rollback data. Recheck the new file
+and its independent approvals before making it available to that reader.
+
 ## Prepare covers offline
 
 1. Start with a complete, immutable publication and an independent source
@@ -87,6 +103,35 @@ time, off the playback worker.
 5. Withdraw and drop the page and discard the store on loss of eligibility.
    Retire visible client content independently. The store provides no
    route, peer authentication or additional listening permission.
+
+### Reuse covers on overlapping pages
+
+A trusted offline publisher can call `Publication::pager(pin, current, decode)`
+for a single uninterrupted preparation permission. Pin one trusted decoder
+and make both it and `current` observe the same permanent withdrawal signal.
+Use `advance` with 1–16 independently witnessed recordings, even if only
+one row changed. This API grants no display rights. Each visible page
+still needs a fresh decision.
+
+A successful call lends the current store. Finish all reads, withdraw that
+visit and clear its copies before asking for another page. On cancellation,
+expiry or a change of publisher, publication, decoder or permission, interrupt
+the decoder and retire or drop the pager. An idle pager does no polling.
+The host must act on revocation even when no requests arrive. An error
+from `advance` retires the pager. Missing or invalid art still leaves an
+individual row without pixels.
+
+Only a verified raster in the immediately preceding window can save a decode.
+The publisher reopens the source and checks the actual content, origin and
+association every time. It moves matching pixels into the new page and drops
+everything left over, including negative results. Reuse never carries over a
+row's previous provenance or a visit's permissions. If two different encoded
+sources share one raster, one may require another decode after the move.
+
+One 16-image window holds at most 786,432 bytes of RGB. During replacement
+the two windows together hold at most 1,572,864 bytes of RGB. Budget the
+source read, decoder and descriptors separately. Use `prepare_page` directly
+for unrelated requests or to disable reuse.
 
 ## Admit a single visible page
 
@@ -172,6 +217,159 @@ decision belongs to the host. Without all three, show the existing shelf.
    visit. Restart with a fresh independent decision. Never downgrade to
    direct approval after a refusal.
 
+## Associate a cover with an approved album
+
+A recording decision says nothing about reuse on an album tile. Only an
+authority that independently knows the edition and may verify complete
+membership can authorize this opt-in operation. Use the existing text shelf
+if that authority is absent. The recording-only API is unchanged.
+
+1. During the same fresh challenge authenticate a single
+   `display::issuer::album::AlbumDecision`. Bind its entire `page` decision
+   and its ordered `groups` together. Each `Group` names one complete
+   edition and one explicitly approved `representative`. Use the zero-based
+   slot of the representative. In `members`, bit 0 means the first approved
+   row and bit 15 means the sixteenth. For example, positions 0 and 2 use
+   mask 5. Reject a different order, another grouping or a different visit.
+   Do not use a client label or a search result as the decision.
+2. Call `Pending::admit_albums` once in place of `admit`. This accepts
+   1–16 distinct rows and at least one disjoint, nonempty group. The
+   representative must belong to its group. A malformed policy rejects
+   the page. A page mask cannot approve a larger group.
+   The host checks the pinned index for complete release membership in one
+   pass, checking cancellation between batches of at most 4,096 release keys.
+   Only the approved group members need additional raw catalog reads.
+   No media or cover is fetched during association. On the same immutable
+   store each nominee can reuse a count from a completed scan. The 32-byte
+   table stores 0 for unknown and 17 for all larger counts. Every new
+   decision still checks all member tags, positions and covers. Dropping
+   the store drops its counts. No permission or previous grouping is cached.
+3. An incomplete set, mixed catalog keys, missing original album or artist
+   identity, incompatible edition tags or duplicate disc and track position
+   suppresses the association. Declared totals must agree for the edition's
+   discs and separately for the tracks of each disc. A publication may
+   contain fewer tracks than the stated total. Every indexed front in the
+   group must be individually approved, present and identical in source, origin and
+   verified descriptor. A member with no indexed front may be included.
+   Never promote a thumbnail or try another member after a refusal.
+   Catalog grouping cannot prove a commercial edition by itself.
+4. Use `AlbumPage::metadata` and `AlbumPage::preview` for the exact visit
+   and slot. Only the nominated row can return an additional membership
+   mask with its verified pixels. No other recording gains those pixels.
+   Return false from the synchronous preview commit to retire the page.
+   The host must match the complete set of recording IDs and versions in
+   the displayed album to the approved slots before drawing, including
+   after filtering. Otherwise keep the album placeholder. Apply every
+   withdrawal, expiry and clearing rule above to album copies as well.
+
+To stop using associations, withdraw the visit and clear pending and visible
+copies. A subsequent recording-only page requires its own fresh approval.
+The synthetic `album_page` catalog tests include missing covers, conflicting
+editions, reversed slots, bit 15, a seventeenth recording and replacement.
+
+### Verify an edition spanning multiple pages
+
+A partial mask must never stand in for a larger group. For 17–4,096 members,
+authenticate a separate `display::issuer::album::EditionDecision`. Bind all
+of the following in one decision under the same challenge and deadline.
+
+- The ordinary display page with 1–16 approved rows, all from that edition.
+- The complete ordered list of unique `Member` identities and versions, with
+  an explicit source digest and origin for every indexed front. A missing
+  witness is valid only for a recording with no indexed artwork.
+- One zero-based representative in the visible page. That exact row must be
+  approved for both its preview and this presentation of the complete album.
+
+Use `Pending::admit_edition` only while every contributing page remains
+current and independently verified. Do not combine grants from different
+visits. Reject conflicts, missing members and unavailable evidence. The
+additional scan reads at most 32 MiB of framed catalog data across the
+entire list, one bounded row at a time, then checks complete membership in
+the pinned index. It fetches no additional artwork or recordings. Keep this
+work off the audio thread and stop on cancellation.
+
+Use `EditionPage::metadata` and `EditionPage::preview` on visible rows only.
+The nominated preview alone includes the verified count. This is a
+consistency check against the authenticated roster. Neither a count nor a
+page mask supplies the roster. The consumer must verify exact identity and
+version for the whole displayed edition, even if sorted differently.
+Withhold the cover on incomplete, merged or stale groupings. Clear the
+entire presentation if any contributing page is lost, or on any existing
+withdrawal condition. A failed preview callback retires this visit.
+
+## Approve additional original tags
+
+Use this optional operation only with an independent decision about the exact
+original tags. An existing recording approval cannot grant a new label. Keep
+the original page path when those fields have no separate approval.
+
+1. For one challenge, authenticate the entire
+   `display::issuer::originals::OriginalsDecision`. Bind the existing page,
+   its expiry, peer and publication and one ordered `FieldGrant` per visible
+   row. Each repeats the track ID and version. Explicitly grant only the
+   needed `Fields`. All four permissions default to false.
+2. Call `Pending::admit_originals` for 1–16 rows. The host checks the complete
+   order before reading additional tags from the pinned catalog. No cover or
+   recording file is read. A malformed grant, conflicting spelling, repeated
+   scalar or unsupported requested label rejects the page.
+   Additional labels reject Unicode bidirectional controls, including the
+   Arabic, left-to-right and right-to-left marks. Ordinary right-to-left
+   text remains valid. A zero-width space alone cannot supply a label.
+   Keep it inside actual text. Do not rewrite a tag to force a match.
+3. `OriginalsPage::metadata` has the same document shape and limit as the
+   ordinary page. With the respective approval, a single original `disc`
+   or `track` tag may fill an absent `discNumber` or `trackNumber`. Preserve
+   the string, including leading zeroes and totals. Include the approved
+   values in the receiving client's independent typed comparison.
+4. Call `originals` only if a catalog number or medium is approved. The
+   callback borrows those two optional labels independently. It accepts
+   one of `catalognumber`, `catalog_number` or `catalog number`, and
+   separately `media`. Missing and withheld labels are both absent. Neither
+   replaces the edition or release version. Do not substitute a filename,
+   path, comment or catalog fallback. A client without an independently
+   approved channel for these fields cannot display them.
+5. Follow the same withdrawal and callback rules for all fields and previews.
+   To revert, withdraw, discard all visible and pending copies and request a
+   fresh ordinary decision. No stored authorization changes.
+
+## Present approved fields and covers together
+
+Use [gallery](../src/catalog/display/gallery.rs) when a single display
+decision covers recording labels, optional original fields and album art.
+This is a local Rust interface. The host still authenticates the operator,
+the attachment and the complete decision. Keep display disabled without
+that authority. The selected listener has no display operation.
+
+1. Begin a fresh challenge with the issuer for this attachment. Authenticate
+   one `display::issuer::gallery::GalleryDecision` binding the peer, pinned
+   publication, generation, challenge, expiry, ordered page, association
+   and ordered field grants together. Include each exact track, version and
+   approved image descriptor. Never join decisions from separate visits.
+2. Include one `FieldGrant` per visible slot, even for a slot with no
+   additional permissions. Choose `Association::Recordings` to show each
+   recording on its own, `Albums` for disjoint complete groups within the
+   1–16 visible rows, or `Edition` for one separately verified roster of
+   17–4,096 recordings. Use the same membership checks described above.
+   Only a representative can carry the extra album permission.
+3. Call `Pending::admit_gallery` once. Capture `GalleryPage::visit()` with
+   each scheduled slot. Call `present` on the serial worker. The callback
+   receives the exact visit, zero-based visible slot, canonical document,
+   verified RGB if approved, optional original fields and any nomination.
+   The originals are present only for a catalog number or medium grant.
+   A permitted but missing value remains absent. A declined small-group
+   association leaves only the individually approved rows available.
+4. Copy the bounded values synchronously. Never block, reenter the issuer
+   or send over a transport from the callback. Return false on failure.
+   Recheck the authenticated visit before transport and presentation.
+   Verify the complete current group before using `Nomination::Mask` or
+   `Nomination::Members`. A count alone cannot prove membership. Keep
+   unapproved track thumbnails empty even when the album has a cover.
+5. A refused handoff, invalid current slot, withdrawal, expiry, replacement
+   or loss of publication ends the page. Discard in-flight, staged and
+   visible data for that visit immediately. A delayed call with an old visit
+   cannot clear the replacement. To return to a simpler presentation,
+   withdraw and request a fresh decision for the narrower set of fields.
+
 ## Serve an approved page
 
 The host must authenticate the peer, check current display authority, enforce
@@ -216,6 +414,9 @@ withdrawal latch and must perform only a short, non-reentrant assignment.
 Recheck the current authenticated visit at transport and presentation.
 On source change, suspension, permission loss or restart, withdraw, interrupt
 I/O, discard pending work and clear all copies, including visible pixels.
+A withdrawn page rejects late work before consulting the catalog again.
+Do not retry it when the mount returns. Active requests still check the
+publication and recheck withdrawal at commit.
 A catalog change detected before commit rejects the result. Never reissue old
 approvals on restart. Fall back to the existing text shelf on failure.
 

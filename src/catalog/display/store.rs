@@ -2,6 +2,9 @@
 //! fetches descriptors and grants an independent visit. No persistent cache.
 #[path = "issuer.rs"]
 pub mod issuer;
+#[path = "overlap.rs"]
+mod overlap;
+pub use overlap::Pager;
 
 use super::{
     hex, prepare, string, Approval, Artwork, Origin, Page, Publication, Result, Visit, Withdrawal,
@@ -22,6 +25,9 @@ pub struct Store<'a> {
     publication: &'a Publication,
     rows: Vec<Approval>,
     pixels: HashMap<String, Box<[u8]>>,
+    // One byte per preparation slot, scoped to this immutable publication.
+    // Zero means uncounted. Seventeen represents all larger releases.
+    release_sizes: [std::sync::atomic::AtomicU8; 32],
 }
 
 /// The page borrows the store so its read cannot reach any other snapshot.
@@ -114,11 +120,17 @@ impl Publication {
             publication: self,
             rows,
             pixels,
+            release_sizes: Default::default(),
         })
     }
 }
 
 impl Store<'_> {
+    #[cfg(test)]
+    pub(crate) fn counted_release(&self, slot: usize) -> u8 {
+        self.release_sizes[slot].load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Descriptors for the publisher. This list conveys no visit authority.
     pub fn descriptors(&self) -> &[Approval] {
         &self.rows

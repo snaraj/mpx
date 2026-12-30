@@ -744,3 +744,57 @@ fn probe_requires_exact_empty_page_and_bounded_complete_line() {
     assert!(!valid_probe(&[vec![b' '; 256], valid.to_vec()].concat()));
     assert!(!valid_probe(b"\xff\n"));
 }
+
+#[test]
+fn startup_keeps_unchanged_legacy_cover_until_explicit_scan() {
+    use crate::{catalog_tests::flac, codec::sha256, json, storage};
+    let dir = Volume::new();
+    let root = &dir.0;
+    let media = root.join("media");
+    fs::create_dir(&media).unwrap();
+    let song = media.join("one.flac");
+    fs::write(&song, flac(&["title=One"], true)).unwrap();
+    assert_eq!(rescan(root, true).unwrap().count(), 1);
+
+    // Downgrade just the origin field, retaining the original signature,
+    // checksum and the same recording. The publication pins the file itself.
+    let path = root.join("library.mpx");
+    let current = fs::read(&path).unwrap();
+    let length = |p| u32::from_le_bytes(current[p..p + 4].try_into().unwrap()) as usize;
+    let start = 8 + 68 + length(8) + 8;
+    let end = start + 68 + length(start);
+    let raw = std::str::from_utf8(&current[start + 68..end]).unwrap();
+    let json::Value::Object(mut row) = json::parse(raw).unwrap() else {
+        panic!();
+    };
+    assert_eq!(row.remove("embedded"), Some(true.into()));
+    let body = json::Value::Object(row).stringify();
+    let mut earlier = current[..start].to_vec();
+    earlier.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    earlier.extend_from_slice(sha256(body.as_bytes()).as_bytes());
+    earlier.extend_from_slice(body.as_bytes());
+    earlier.extend_from_slice(&current[end..]);
+    storage::store(&path, &earlier).unwrap();
+    let stamp = || storage::signature(&path.metadata().unwrap());
+    let pin = stamp();
+    assert_eq!(rescan(root, true).unwrap().count(), 1);
+    assert_eq!(stamp(), pin);
+    assert_eq!(fs::read(&path).unwrap(), earlier);
+
+    explicit_scan(root).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), current);
+    let repaired = stamp();
+    explicit_scan(root).unwrap();
+    assert_eq!(stamp(), repaired);
+    assert_eq!(rescan(root, true).unwrap().count(), 1);
+    assert_eq!(stamp(), repaired);
+
+    // Startup must still process real changes, including on older catalogs.
+    storage::store(&path, &earlier).unwrap();
+    fs::write(song, flac(&["title=Changed"], true)).unwrap();
+    assert_eq!(rescan(root, true).unwrap().count(), 1);
+    let changed = fs::read(&path).unwrap();
+    let changed = String::from_utf8_lossy(&changed);
+    assert!(changed.contains("\"title\":\"Changed\""));
+    assert!(changed.contains("\"embedded\":true"));
+}
