@@ -17,6 +17,21 @@ writes replaceable private files in `sleeves-v1`, leaving original art and
 audio alone. Keep this cache outside backups. It can be rebuilt by rerunning
 the command. A single writer enforces a 512 MiB disk budget. Full caches skip
 new derivatives and keep existing files. No automatic deletion occurs.
+For tagged RGB photos and RGB or palette PNGs, use a Pillow build with
+ImageCms. The tool converts bounded previews to sRGB using relative
+colorimetric intent before compositing transparency over white. Untagged
+images keep the usual RGB interpretation. Missing color management or
+an invalid or unsupported embedded profile skips that cover. Check the
+reported skip count and the original before relying on a prepared image.
+
+Update the producer, native reader and desktop player together. Rerun the
+command after upgrading. Older previews may contain unconverted colors.
+The revised reader ignores the old checksums and the updated player
+replaces older browser thumbnails as needed. The gallery checks for
+`sRGB-1` in the `conversion` field of each contact sheet and grid reply.
+With an older server or a full cache it can fall back to the original artwork.
+No manual cache purge is needed.
+
 The server never starts an image decoder. Portable installations without
 precomputed images retain the browser thumbnail fallback.
 
@@ -30,7 +45,7 @@ batch reports how many keys were considered so the rest can be retried.
 A missing, damaged or obsolete derivative falls back to normal artwork
 loading. The browser accepts 1 to 24 artwork hashes in a batch from the
 current player origin. Only live catalog hashes are eligible. Each checksum covers the
-original digest, the tier and the actual JPEG. This detects accidental
+conversion version, original digest, tier and actual JPEG. This detects accidental
 corruption and swaps within the private cache. It cannot authenticate a
 malicious catalog owner.
 

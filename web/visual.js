@@ -1,6 +1,9 @@
 // Disposable display data only. Each source has its own WebKit origin and
 // database. Nothing here can select a file, authorize an edit or start audio.
 const HASH=/^[0-9a-f]{64}$/;
+// The original image digest did not change when preview color conversion
+// changed. Retire old display blobs lazily, keeping the existing size ledger.
+const CONVERSION='sRGB-1';
 const CARD_LIMIT=240, MAX_PREVIEW=512*1024;
 const MEMORY=24*1024*1024, DISK=96*1024*1024;
 const scope=location.hostname;
@@ -62,7 +65,7 @@ let epoch=0;
 // Serialize eviction and insertion in a single transaction across windows.
 // Only the compact length ledger is read when adding a new thumbnail.
 async function storeMany(blobs,stamp){
-  const values=await Promise.all(blobs.map(async([key,blob])=>({key,data:await blob.arrayBuffer(),type:blob.type})));
+  const values=await Promise.all(blobs.map(async([key,blob])=>({key,conversion:CONVERSION,data:await blob.arrayBuffer(),type:blob.type})));
   const conn=await db;
   if(!conn||epoch!==stamp)return;
   const tx=conn.transaction(['pictures','catalog'],'readwrite');
@@ -192,7 +195,7 @@ window.addEventListener('focus',resumeSleeves);
 async function load(key,stamp,local,signal){
   const hit=await read('pictures',key).catch(()=>null);
   if(signal.aborted)return false;
-  if(hit?.key===key&&hit.data instanceof ArrayBuffer&&hit.data.byteLength>0&&
+  if(hit?.key===key&&hit.conversion===CONVERSION&&hit.data instanceof ArrayBuffer&&hit.data.byteLength>0&&
       hit.data.byteLength<=MAX_PREVIEW&&['image/jpeg','image/png'].includes(hit.type)){
     return new Blob([hit.data],{type:hit.type});
   }
@@ -229,10 +232,11 @@ export function primeShelf(page,request){
     batchRequest={generation,request};
   missed.clear();
   if(!HASH.test(generation))return;
-  const {cards,pictures}=page.shelf||{};
+  const {cards,pictures,conversion}=page.shelf||{};
   if(!Array.isArray(cards)||cards.length>CARD_LIMIT||!cards.every(validCard))return;
   contact.clear();
   strip={cards,generation,scope};
+  if(conversion!==CONVERSION)return;
   for(const {cover} of cards){
     const blob=cover&&jpeg(pictures?.[cover],8192);
     if(blob)contact.set(cover,blob);
@@ -257,7 +261,8 @@ async function batch(keys,stamp,idleKeys){
   try{
     const result=await source.request('previews',{hashes:keys});
     if(stamp!==epoch||source!==batchRequest)return;
-    if(!Number.isSafeInteger(result?.count)||result.count<1||result.count>keys.length)throw Error();
+    if(result?.conversion!==CONVERSION)throw Error();
+    if(!Number.isSafeInteger(result.count)||result.count<1||result.count>keys.length)throw Error();
     const blobs=[];
     for(const key of keys.slice(0,result.count)){
       const blob=jpeg(result.pictures?.[key],196608);

@@ -25,6 +25,7 @@ use std::{
 };
 pub mod display;
 const MAX_ART: usize = 8 << 20;
+const PREVIEW_CONVERSION: &str = "sRGB-1";
 const MAX_ROW: usize = 4 << 20;
 const MAGIC: &[u8] = b"MPXIDX02";
 const CATALOG: &str = "library.mpx";
@@ -574,8 +575,9 @@ fn derivative(dir: &Path, hash: &str, tier: &str) -> Result<Vec<u8>> {
         return Err(BAD);
     }
     let data = blob.split_off(64);
-    let mut bound = hash.as_bytes().to_vec();
-    bound.extend_from_slice(tier.as_bytes());
+    // Match the color-managed envelope from tools/preview.py. Earlier
+    // checksums can bind the correct cover to unconverted RGB values.
+    let mut bound = format!("MPX-{PREVIEW_CONVERSION}\0{hash}{tier}").into_bytes();
     bound.extend_from_slice(&data);
     if sha256(&bound).as_bytes() != blob {
         return Err(CHANGED);
@@ -644,6 +646,7 @@ impl Index {
         }
         Ok(object([
             ("cards", V::Array(cards)),
+            ("conversion", PREVIEW_CONVERSION.into()),
             ("pictures", V::Object(pictures)),
         ]))
     }
@@ -673,6 +676,7 @@ impl Index {
         }
         Ok(object([
             ("count", V::from(count as usize)),
+            ("conversion", PREVIEW_CONVERSION.into()),
             ("pictures", V::Object(result)),
         ]))
     }

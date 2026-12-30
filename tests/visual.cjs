@@ -88,7 +88,7 @@ async function visual(browser) {
             const pictures={};
             if(req.hashes.includes(hashes[0]))pictures[hashes[0]]=grid;
             if(req.hashes.includes(hashes[1]))pictures[hashes[1]]='invalid';
-            return ok({count:req.hashes.length,pictures});
+            return ok({conversion:'sRGB-1',count:req.hashes.length,pictures});
           }
           errors.push('Unexpected operation '+req.op);
           return {ok:false,error:'invalid'};
@@ -121,6 +121,35 @@ async function visual(browser) {
       },hashes[0]);
       assert.deepEqual(invalid,Array(6).fill(400));
       assert.equal(batches.length,3);
+      // Keep the original digest but restore a valid, obsolete one-pixel
+      // display record. Current records must remain usable on this reload.
+      await page.evaluate(async({database,key})=>{
+        const open=indexedDB.open(database);
+        const db=await new Promise((resolve,reject)=>{
+          open.onsuccess=()=>resolve(open.result);
+          open.onerror=()=>reject(open.error);
+        });
+        try{
+          const canvas=document.createElement('canvas');
+          canvas.width=canvas.height=1;
+          const data=Uint8Array.from(atob(canvas.toDataURL('image/jpeg').split(',')[1]),
+            c=>c.charCodeAt(0)).buffer;
+          const tx=db.transaction('pictures','readwrite');
+          tx.objectStore('pictures').put({key,data,type:'image/jpeg'},key);
+          await new Promise((resolve,reject)=>{
+            tx.oncomplete=resolve;
+            tx.onabort=()=>reject(tx.error);
+          });
+        }finally{db.close();}
+      },{database,key:hashes[0]});
+      await page.reload({waitUntil:'domcontentloaded'});
+      await page.waitForFunction(()=>{
+        const tiles=document.querySelectorAll('#collection[aria-busy=false] .tile .art img');
+        return tiles.length===3&&[...tiles].every(img=>img.complete&&img.naturalWidth);
+      });
+      assert.deepEqual(await page.locator('#collection .tile .art img')
+        .evaluateAll(images=>images.map(i=>i.naturalWidth)),[448,1,1]);
+      assert.deepEqual(batches.slice(3),[hashes[0]]);
       assert.deepEqual(errors,[]);
     }finally{await fresh.close();}
   }
@@ -161,7 +190,7 @@ async function visual(browser) {
             previewBytes+=Buffer.byteLength(encoded,'base64');
           }
           assert.deepEqual(req.hashes,[current.cover]);
-          return ok({count:1,pictures:{[current.cover]:encoded}});
+          return ok({conversion:'sRGB-1',count:1,pictures:{[current.cover]:encoded}});
         },
         async cover(key,small){
           const data=art.get(key).data;
@@ -395,10 +424,25 @@ async function visual(browser) {
             return canvas.toDataURL('image/jpeg').split(',')[1];
           };
           const pixels=jpeg(96),grid=jpeg(448);
-          api.primeShelf({items:rows,previews:true,shelf:{cards:rows,
+          // A live legacy server can return both unconverted sizes even
+          // after the local player has upgraded. Fall back to the original.
+          const {cover}=rows[0],legacy=document.createElement('div');
+          document.body.append(legacy);
+          api.primeShelf({items:rows,previews:true,
+            shelf:{cards:rows,pictures:{[cover]:pixels}}},
+            async()=>({pictures:{[cover]:grid},count:1}));
+          api.sleeve(legacy,cover);
+          const stale=!!legacy.firstChild;
+          for(let i=0;i<100&&!legacy.firstChild?.naturalWidth;i++)
+            await new Promise(requestAnimationFrame);
+          const fallback=legacy.firstChild?.naturalWidth;
+          api.dropSleeve(legacy);
+          legacy.remove();
+          try{await api.clearVisuals();}catch{}
+          api.primeShelf({items:rows,previews:true,shelf:{conversion:'sRGB-1',cards:rows,
             pictures:Object.fromEntries(rows.map(row=>[row.cover,pixels]))}},async(op,{hashes})=>{
               calls.push([op,hashes.length]);
-              return {pictures:{[hashes[0]]:grid},count:1};
+              return {conversion:'sRGB-1',pictures:{[hashes[0]]:grid},count:1};
           });
           const nodes=rows.map(({cover})=>{
             const tile=document.createElement('div');
@@ -411,10 +455,10 @@ async function visual(browser) {
             await new Promise(requestAnimationFrame);
           const widths=nodes.map(n=>n.firstChild?.naturalWidth);
           for(const n of nodes){api.dropSleeve(n);n.remove();}
-          return {calls,widths,placeholders};
+          return {calls,widths,placeholders,stale,fallback};
         },rows);
         assert.deepEqual(batches,{calls:[['previews',3],['previews',2],['previews',1]],
-          widths:[448,448,448],placeholders:true});
+          widths:[448,448,448],placeholders:true,stale:false,fallback:1});
         const fairness=await page.evaluate(async rows=>{
           const originalFetch=window.fetch,seen=new Set();
           const api=await import('/visual.js');
@@ -433,7 +477,7 @@ async function visual(browser) {
             };
             api.primeShelf({items:rows,previews:true},async(op,{hashes})=>{
               requested+=hashes.length;
-              return {count:hashes.length,pictures:{}};
+              return {conversion:'sRGB-1',count:hashes.length,pictures:{}};
             });
             // Simulate many visible misses. A full batch must not consume
             // every slot before the first fallback can start.
@@ -481,7 +525,7 @@ async function visual(browser) {
             };
             api.primeShelf({items:rows,previews:true},async(op,{hashes})=>{
               probes+=hashes.length;
-              return {count:hashes.length,pictures:{}};
+              return {conversion:'sRGB-1',count:hashes.length,pictures:{}};
             });
             for(let k=500;k<548;k++)add(k,holder);
             for(let i=0;i<60&&probes<35;i++)await new Promise(requestAnimationFrame);
