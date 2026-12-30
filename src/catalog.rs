@@ -273,8 +273,8 @@ fn make_row(
             .collect(),
     );
     Ok(object([
-        // Private provenance only. Older rows without it are reprobed when
-        // the sidecar changes, since equal hashes do not prove provenance.
+        // Private provenance only. Explicitly rescan earlier covered rows once, even
+        // with an unchanged sidecar. Equal hashes do not prove origin.
         ("embedded", info.art.is_some().into()),
         ("path", rel.into()),
         ("sig", sig.into()),
@@ -1273,6 +1273,7 @@ struct Prior {
     sig: Box<str>,
     folder: Arc<str>,
     hashed: bool,
+    needs_origin: bool,
 }
 struct Scanner<'a> {
     dir: &'a Path,
@@ -1354,6 +1355,11 @@ impl Scanner<'_> {
             };
             key.hash = prepared;
             data.insert("sha256".into(), key.hash.clone().into());
+        }
+        // Keep the verified hash above, but only a fresh media probe can
+        // distinguish an embedded picture from identical folder artwork.
+        if row.needs_origin {
+            return Ok(false);
         }
         if row.folder.as_ref() != folder {
             match embedded {
@@ -1462,7 +1468,8 @@ impl Scanner<'_> {
                 }
             }
             let reusable = self.paths.get(rel).is_some_and(|row| {
-                row.sig.as_ref() == sig
+                !row.needs_origin
+                    && row.sig.as_ref() == sig
                     && row.folder.as_ref() == folder
                     && ((self.defer && !weak) || row.hashed)
             });
@@ -1702,6 +1709,23 @@ pub(crate) fn sync_catalog_dir(parent: &File) -> Result<()> {
 }
 
 pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
+    scan_with_origins(dir, source, defer, true)
+}
+
+// A retained publication can pin the exact catalog file. Keep the same
+// change detection at startup without rewriting an otherwise unchanged
+// catalog solely for cover provenance. An explicit scan opts into repair.
+#[cfg(unix)]
+pub(crate) fn scan_at_startup(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
+    scan_with_origins(dir, source, defer, false)
+}
+
+fn scan_with_origins(
+    dir: &Path,
+    source: &Path,
+    defer: bool,
+    repair_origins: bool,
+) -> Result<usize> {
     if !dir.is_absolute() || dir.canonicalize().map_err(|_| IO)? != dir || dir.starts_with(source) {
         return Err(BAD);
     }
@@ -1743,6 +1767,9 @@ pub fn scan(dir: &Path, source: &Path, defer: bool) -> Result<usize> {
             sig: string(item, "sig")?.into(),
             folder: folders.label(string(item, "folder")?),
             hashed: !hash.is_empty(),
+            needs_origin: repair_origins
+                && matches!(data.get("cover"), Some(V::Str(_)))
+                && item.get("embedded").and_then(V::as_bool).is_none(),
         };
         // Only non-embedded rows identify the selected folder image.
         if !row.folder.is_empty() && item.get("embedded") == Some(&V::Bool(false)) {

@@ -203,7 +203,11 @@ fn rescan(dir: &Path, startup: bool) -> Result<Engine> {
     // Only Linux startup passes startup=true. A retained manifest must
     // never turn a later startup or an explicit scan into a deferred scan.
     let defer = startup && first && inspect(&dir.join("migration.mpx"))?.is_some();
-    crate::scan(dir, &media, defer)?;
+    if startup {
+        crate::catalog::scan_at_startup(dir, &media, defer)?;
+    } else {
+        crate::scan(dir, &media, defer)?;
+    }
     check(dir)
 }
 
