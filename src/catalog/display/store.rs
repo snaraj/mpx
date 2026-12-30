@@ -7,8 +7,8 @@ mod overlap;
 pub use overlap::Pager;
 
 use super::{
-    hex, prepare, string, Approval, Artwork, Origin, Page, Publication, Result, Visit, Withdrawal,
-    BAD, CHANGED,
+    hex, prepare, string, Approval, Artwork, Disclosure, Origin, Page, Publication, Result, Visit,
+    Withdrawal, BAD, CHANGED,
 };
 use crate::{catalog::small, storage::private_file};
 use std::collections::{HashMap, HashSet};
@@ -143,6 +143,15 @@ impl Store<'_> {
         visit: Visit,
         rows: Vec<Approval>,
     ) -> Result<(StoredPage<'_>, Withdrawal)> {
+        self.approve_with(visit, rows, Disclosure::Ordinary)
+    }
+
+    fn approve_with(
+        &self,
+        visit: Visit,
+        rows: Vec<Approval>,
+        disclosure: Disclosure,
+    ) -> Result<(StoredPage<'_>, Withdrawal)> {
         if !(1..=self.rows.len()).contains(&rows.len()) {
             return Err(BAD);
         }
@@ -155,7 +164,7 @@ impl Store<'_> {
                 return Err(BAD);
             }
         }
-        let (page, stop) = self.publication.approve(visit, rows)?;
+        let (page, stop) = self.publication.approve_with(visit, rows, disclosure)?;
         Ok((
             StoredPage {
                 page,
@@ -184,6 +193,28 @@ impl StoredPage<'_> {
         commit: impl FnOnce(Option<&[u8]>),
     ) -> Result<()> {
         self.present(visit, slot, |_, pixels| commit(pixels))
+    }
+
+    // A stale worker cannot retire its replacement. Any failure to hand
+    // off a current result withdraws the entire visit.
+    pub(super) fn handoff(
+        &mut self,
+        expected: &Visit,
+        slot: usize,
+        commit: impl FnOnce(&Visit, usize, &str, Option<&[u8]>) -> bool,
+    ) -> Result<()> {
+        if expected != &self.page.visit {
+            return Err(BAD);
+        }
+        let mut accepted = false;
+        let delivered = self.present(expected, slot, |doc, pixels| {
+            accepted = commit(expected, slot, doc, pixels);
+        });
+        if !accepted {
+            self.page.stop.withdraw();
+            return Err(CHANGED);
+        }
+        delivered
     }
 
     // One linearization point for the document and its exact pixels. A

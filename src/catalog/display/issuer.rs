@@ -10,6 +10,10 @@ pub mod gallery;
 #[path = "originals.rs"]
 pub mod originals;
 
+#[path = "pictures.rs"]
+pub mod pictures;
+
+use super::super::Disclosure;
 use super::{Approval, Result, Store, StoredPage, Visit, Withdrawal, BAD, CHANGED};
 use crate::storage::nonce;
 use std::time::{Duration, Instant, SystemTime};
@@ -138,6 +142,14 @@ impl<'a> Pending<'a> {
     /// a new challenge, including after a host restart. Never extend the
     /// lifetime by time spent waiting for consent or preparing the page.
     pub fn admit(self, decision: Decision) -> Result<(Visit, StoredPage<'a>)> {
+        self.admit_with(decision, Disclosure::Ordinary)
+    }
+
+    fn admit_with(
+        self,
+        decision: Decision,
+        disclosure: Disclosure,
+    ) -> Result<(Visit, StoredPage<'a>)> {
         if decision.peer != self.peer
             || decision.challenge != self.challenge
             || decision.rows.len() != self.slots.len()
@@ -178,10 +190,11 @@ impl<'a> Pending<'a> {
             visit: self.challenge,
             deadline,
         };
-        // Store::approve binds each picture to the independently witnessed
-        // descriptor, allowing text-only narrowing. Nothing is exposed until
-        // the original withdrawal handle guards the resulting page.
-        let (mut stored, _) = self.store.approve(visit.clone(), decision.rows)?;
+        // Both modes require the prepared descriptor for every approved
+        // picture. Only ordinary rows allow a text-only narrowing.
+        let (mut stored, _) = self
+            .store
+            .approve_with(visit.clone(), decision.rows, disclosure)?;
         stored.page.stop = self.stop;
         drop(stored.page.checked(&visit)?);
         Ok((visit, stored))

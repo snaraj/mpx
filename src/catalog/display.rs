@@ -81,6 +81,14 @@ pub struct Approval {
     pub artwork: Option<Artwork>,
 }
 
+// The public approval paths always request ordinary labels. Only the
+// separate, one-use picture decision can withhold them all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Disclosure {
+    Ordinary,
+    Pictures,
+}
+
 struct Tile {
     document: String,
     art: Option<Artwork>,
@@ -130,6 +138,15 @@ impl Publication {
     /// Only the trusted host supplies this exact, current page after checking
     /// separate display authority. Never fill it from a peer request.
     pub fn approve(&self, visit: Visit, rows: Vec<Approval>) -> Result<(Page<'_>, Withdrawal)> {
+        self.approve_with(visit, rows, Disclosure::Ordinary)
+    }
+
+    fn approve_with(
+        &self,
+        visit: Visit,
+        rows: Vec<Approval>,
+        disclosure: Disclosure,
+    ) -> Result<(Page<'_>, Withdrawal)> {
         if !token(&visit.device)
             || !token(&visit.library)
             || !token(&visit.visit)
@@ -151,7 +168,7 @@ impl Publication {
                 return Err(BAD);
             }
             let entry = index.raw(index.entry(&row.track)?)?;
-            tiles.push(project(&entry, row)?);
+            tiles.push(project(&entry, row, disclosure)?);
         }
         self.engine.active(true)?;
         let stop = Withdrawal(Arc::default());
@@ -260,12 +277,18 @@ fn values<'a>(tags: &'a V, aliases: &[&str]) -> Result<&'a [V]> {
     Ok(labels)
 }
 
-fn project(entry: &V, row: Approval) -> Result<Tile> {
+fn project(entry: &V, row: Approval, disclosure: Disclosure) -> Result<Tile> {
     let data = entry.get("data").ok_or(BAD)?;
     if string(data, "id")? != row.track || string(data, "version")? != row.version {
         return Err(CHANGED);
     }
-    let tags = entry.get("tags").ok_or(BAD)?;
+    // Use the same canonical serializer and role order for both modes.
+    // A picture approval never projects or validates a recording label.
+    let withheld = V::Object(Default::default());
+    let tags = match disclosure {
+        Disclosure::Ordinary => entry.get("tags").ok_or(BAD)?,
+        Disclosure::Pictures => &withheld,
+    };
     if !matches!(tags, V::Object(_)) {
         return Err(BAD);
     }
@@ -309,6 +332,9 @@ fn project(entry: &V, row: Approval) -> Result<Tile> {
             && string(data, "cover") == Ok(a.source.as_str())
             && entry.get("embedded").and_then(V::as_bool) == Some(a.origin == Origin::Embedded)
     });
+    if disclosure == Disclosure::Pictures && art.is_none() {
+        return Err(CHANGED);
+    }
     let picture = match &art {
         Some(a) => object([
             ("source", a.source.as_str().into()),
@@ -351,4 +377,36 @@ fn project(entry: &V, row: Approval) -> Result<Tile> {
         return Err(BAD);
     }
     Ok(Tile { document, art })
+}
+
+#[cfg(test)]
+mod pictures {
+    use super::*;
+
+    #[test]
+    fn picture_projection_requires_explicit_origin_and_exact_source() {
+        let row = Approval {
+            track: "a".repeat(32),
+            version: "b".repeat(64),
+            artwork: Some(Artwork {
+                source: "c".repeat(64),
+                origin: Origin::Embedded,
+                revision: "d".repeat(64),
+                width: 1,
+                height: 1,
+            }),
+        };
+        for (origin, source) in [(V::Null, "c"), (false.into(), "c"), (true.into(), "e")] {
+            let data = object([
+                ("id", row.track.clone().into()),
+                ("version", row.version.clone().into()),
+                ("cover", source.repeat(64).into()),
+            ]);
+            let entry = object([("data", data), ("embedded", origin)]);
+            assert!(
+                project(&entry, row.clone(), Disclosure::Pictures).is_err(),
+                "unverified front"
+            );
+        }
+    }
 }

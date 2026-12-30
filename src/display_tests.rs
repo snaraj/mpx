@@ -2919,3 +2919,213 @@ mod gallery {
         });
     }
 }
+
+mod pictures {
+    use super::*;
+    use display::issuer::pictures::{PictureDecision, PictureRule};
+
+    // Independent fixture rules. Identical source and raster, different
+    // row provenance. The optional final external cover is always explicit.
+    fn request<'a>(
+        t: &'a AlbumTrial<'_>,
+        issuer: &mut Issuer,
+        slots: &[usize],
+        external: Option<usize>,
+    ) -> (Pending<'a>, display::Withdrawal, PictureDecision) {
+        let (p, stop) = issuer
+            .begin(&t.store, t.peer.clone(), slots, t.cutoff)
+            .unwrap();
+        let d = PictureDecision {
+            peer: t.peer.clone(),
+            challenge: p.challenge().to_owned(),
+            expires: SystemTime::now() + Duration::from_secs(30),
+            rows: slots
+                .iter()
+                .map(|&slot| {
+                    let row = &t.store.descriptors()[slot];
+                    let origin = if external == Some(slot) {
+                        Origin::External
+                    } else {
+                        Origin::Embedded
+                    };
+                    PictureRule {
+                        track: row.track.clone(),
+                        version: row.version.clone(),
+                        artwork: cover(origin),
+                    }
+                })
+                .collect(),
+        };
+        (p, stop, d)
+    }
+
+    #[test]
+    fn exact_pictures_withhold_even_valid_labels_and_preserve_full_policy() {
+        let edits = [
+            (1, "title=One"),
+            (1, "title=Two"),
+            (1, "composer=Private"),
+            (2, "title=Separate"),
+            (2, "performer=Private"),
+            (2, "media=Medium"),
+            (2, "catalog_number=CT-01"),
+        ];
+        album_trial(2, 2, &edits, Some((Origin::External, PNG)), |t| {
+            fs::rename(&t.files.media, t.files.root.join("offline")).unwrap();
+            fs::rename(t.files.state.join("art"), t.files.root.join("images")).unwrap();
+            let mut issuer = Issuer::default();
+            let (p, _, full) = t.request(&mut issuer, &[0], vec![]);
+            let prior = p.challenge().to_owned();
+            assert!(
+                p.admit(full.page).is_err(),
+                "ordinary policy must still reject ambiguity"
+            );
+            let (p, _, mut stale) = request(&t, &mut issuer, &[0], None);
+            stale.challenge = prior;
+            assert!(
+                p.admit_pictures(stale).is_err(),
+                "ordinary challenge must not authorize pictures"
+            );
+
+            let (p, _, d) = request(&t, &mut issuer, &[1, 0], Some(1));
+            let mut page = p.admit_pictures(d).unwrap();
+            let visit = page.visit().clone();
+            let mut calls = 0;
+            for _ in 0..2 {
+                for (i, slot) in [1, 0].into_iter().enumerate() {
+                    page.present(&visit, i, |key, ordinal, bytes, rgb| {
+                        assert!(key == &visit);
+                        assert_eq!(ordinal, i);
+                        let expected = &t.store.descriptors()[slot];
+                        let doc = json::parse(bytes).unwrap();
+                        assert_eq!(text(&doc, "track"), expected.track);
+                        assert_eq!(text(&doc, "version"), expected.version);
+                        for name in [
+                            "title",
+                            "album",
+                            "edition",
+                            "releaseVersion",
+                            "date",
+                            "year",
+                            "originalDate",
+                            "discNumber",
+                            "trackNumber",
+                        ] {
+                            assert_eq!(doc.get(name), Some(&V::Null), "disclosed {name}");
+                        }
+                        assert_eq!(doc.get("credits"), Some(&V::Array(vec![])));
+                        let absent = ["artist", "albumArtist", "performer", "composer", "arranger"];
+                        assert_eq!(
+                            doc.get("unavailable"),
+                            Some(&V::Array(absent.map(V::from).into()))
+                        );
+                        assert!(doc.get("media").is_none() && doc.get("catalogNumber").is_none());
+                        let art = doc.get("art").unwrap();
+                        assert_eq!(text(art, "source"), sha256(PNG));
+                        assert_eq!(
+                            text(art, "origin"),
+                            if i == 0 { "external" } else { "embedded" }
+                        );
+                        assert_eq!(text(art, "revision"), sha256(rgb));
+                        assert_eq!(rgb, [12, 34, 56]);
+                        calls += 1;
+                        true
+                    })
+                    .unwrap();
+                }
+            }
+            assert_eq!(calls, 4);
+            let (p, _, full) = t.request(&mut issuer, &[1], vec![]);
+            let (current, mut labels) = p.admit(full.page).unwrap();
+            labels
+                .metadata(&current, 0, |bytes| {
+                    assert_eq!(text(&json::parse(bytes).unwrap(), "title"), "Separate");
+                })
+                .unwrap();
+            assert!(page.present(&visit, 0, |_, _, _, _| panic!()).is_err());
+        });
+    }
+
+    #[test]
+    fn missing_front_and_wrong_exact_grants_refuse_the_whole_page() {
+        album_trial(3, 3, &[], None, |t| {
+            let mut issuer = Issuer::default();
+            let (p, _, d) = request(&t, &mut issuer, &[0, 2], None);
+            assert!(p.admit_pictures(d).is_err(), "missing prepared front");
+            for fault in 0..13 {
+                let (p, stop, mut d) = request(&t, &mut issuer, &[1, 0], None);
+                match fault {
+                    0 => d.rows[1].artwork.origin = Origin::External,
+                    1 => d.rows[1].artwork.source = "0".repeat(64),
+                    2 => d.rows[1].artwork.revision = "0".repeat(64),
+                    3 => d.rows[1].artwork.width = 2,
+                    4 => d.rows[0].version = "0".repeat(64),
+                    5 => d.rows.swap(0, 1),
+                    6 => d.peer.publication = "0".repeat(64),
+                    7 => d.peer.device.push('x'),
+                    8 => d.peer.generation = "0".repeat(64),
+                    9 => d.peer.library.push('x'),
+                    10 => d.expires = SystemTime::UNIX_EPOCH,
+                    11 => stop.withdraw(),
+                    _ => {
+                        d.rows.pop();
+                    }
+                }
+                assert!(p.admit_pictures(d).is_err(), "picture fault {fault}");
+            }
+        });
+    }
+
+    #[test]
+    fn page_bound_and_ambiguous_credits_are_independent() {
+        album_trial(17, 17, &[(1, "album_artist=Other")], FRONT, |t| {
+            let mut issuer = Issuer::default();
+            let (p, _, full) = t.request(&mut issuer, &[0], vec![]);
+            assert!(p.admit(full.page).is_err());
+            let slots: Vec<_> = (0..17).rev().collect();
+            let (p, _, d) = request(&t, &mut issuer, &slots, None);
+            assert!(p.admit_pictures(d).is_err(), "seventeenth picture");
+            let (p, _, d) = request(&t, &mut issuer, &slots[1..], None);
+            let mut page = p.admit_pictures(d).unwrap();
+            let v = page.visit().clone();
+            page.present(&v, 15, |_, i, _, bytes| i == 15 && bytes == [12, 34, 56])
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn live_failures_are_terminal_and_old_calls_do_not_retire_the_successor() {
+        album_trial(2, 2, &[], FRONT, |t| {
+            let mut issuer = Issuer::default();
+            let (p, _, d) = request(&t, &mut issuer, &[0], None);
+            let mut old = p.admit_pictures(d).unwrap();
+            let stale = old.visit().clone();
+            old.present(&stale, 0, |_, _, _, _| true).unwrap();
+            for fault in 0..5 {
+                let (p, stop, d) = request(&t, &mut issuer, &[1, 0], None);
+                let mut page = p.admit_pictures(d).unwrap();
+                let v = page.visit().clone();
+                assert!(old.present(&stale, 0, |_, _, _, _| panic!()).is_err());
+                assert!(page.present(&stale, 0, |_, _, _, _| panic!()).is_err());
+                page.present(&v, 0, |_, _, _, _| true).unwrap();
+                match fault {
+                    0 => assert!(page.present(&v, 0, |_, _, _, _| false).is_err()),
+                    1 => assert!(page.present(&v, 2, |_, _, _, _| panic!()).is_err()),
+                    2 => stop.withdraw(),
+                    3 => drop(std::mem::take(&mut issuer)),
+                    _ => {
+                        let offline = t.files.root.join("retired");
+                        fs::rename(&t.files.state, &offline).unwrap();
+                        assert!(page.present(&v, 0, |_, _, _, _| panic!()).is_err());
+                        fs::rename(&offline, &t.files.state).unwrap();
+                    }
+                }
+                for i in 0..2 {
+                    assert!(page
+                        .present(&v, i, |_, _, _, _| panic!("late picture"))
+                        .is_err());
+                }
+            }
+        });
+    }
+}

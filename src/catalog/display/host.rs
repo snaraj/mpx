@@ -171,18 +171,7 @@ impl Session<'_> {
         slot: usize,
         commit: impl FnOnce(&Visit, usize, &str, Option<&[u8]>) -> bool,
     ) -> Result<()> {
-        if expected != &self.visit {
-            return Err(BAD);
-        }
-        let mut accepted = false;
-        let delivered = self.page.present(expected, slot, |doc, pixels| {
-            accepted = commit(expected, slot, doc, pixels);
-        });
-        if !accepted {
-            self.stop.withdraw();
-            return Err(CHANGED);
-        }
-        delivered
+        self.page.handoff(expected, slot, commit)
     }
 }
 

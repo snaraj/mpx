@@ -370,6 +370,36 @@ that authority. The selected listener has no display operation.
    cannot clear the replacement. To return to a simpler presentation,
    withdraw and request a fresh decision for the narrower set of fields.
 
+## Approve only the recording’s picture
+
+The trusted publisher can authorize a recording’s own cover independently
+of every original label. This works even when a label is ambiguous or too
+long for the ordinary display. Nothing retries a failed text decision.
+The selected listener has no picture operation.
+
+1. Prepare the exact sources as above. Obtain a fresh challenge with
+   `Issuer::begin`. Independently authenticate picture-only scope, peer,
+   publication, generation, expiry, challenge and ordered rules together.
+   Never infer permission from preparation, an earlier decision or playback.
+2. Supply one `display::issuer::pictures::PictureDecision` for 1–16
+   visible rows. Each `PictureRule` names a track, version and required
+   `Artwork` descriptor, including its exact source, origin, pixel revision
+   and dimensions. An unavailable or mismatched front rejects the decision.
+   Call `Pending::admit_pictures` once. The ordinary text policy stays strict.
+3. Capture the returned page’s `visit()` when scheduling the slot. Call
+   `PicturePage::present` on the serial worker. Its callback receives the
+   visit, zero-based slot, canonical schema 1 document and verified RGB
+   together. The document contains the exact track, version and picture.
+   All nine original labels are null. Credits are empty and all five roles
+   appear in `unavailable` in schema order. This describes disclosure only.
+   It says nothing about the presence of original tags in the library.
+4. Use the [same handoff and retirement rules](#admit-a-single-visible-page).
+   Only copy the bounded result in the callback. Return false on failure.
+   Recheck the independent visit at presentation and clear pending and
+   visible data immediately on withdrawal. No album association, other
+   recording, original field or later visit inherits this permission.
+   To show labels, withdraw and request a new decision for the desired fields.
+
 ## Serve an approved page
 
 The host must authenticate the peer, check current display authority, enforce
