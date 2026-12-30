@@ -28,7 +28,10 @@ def read(fd, name, maximum):
 
 
 def envelope(key, tier, data):
-    return hashlib.sha256(key.encode() + tier.encode() + data).hexdigest().encode() + data
+    # Older producers ignored embedded profiles. A matching source digest
+    # alone cannot make those pixels safe to reuse.
+    bound = b"MPX-sRGB-1\0" + key.encode() + tier.encode() + data
+    return hashlib.sha256(bound).hexdigest().encode() + data
 
 
 def valid(fd, key, tier, maximum):
@@ -54,6 +57,24 @@ def publish(fd, name, data):
             pass
 
 
+def color_managed(base, profile):
+    # Only RGB input profiles can describe the RGB channels after decoding.
+    if (not isinstance(profile, bytes) or not 128 <= len(profile) <= 1 << 20
+            or int.from_bytes(profile[:4], "big") != len(profile)
+            or profile[16:20] != b"RGB " or profile[36:40] != b"acsp"):
+        raise ValueError("unsupported image profile")
+    try:
+        from PIL import ImageCms
+    except ImportError:
+        raise ValueError("color management unavailable") from None
+    try:
+        source = ImageCms.ImageCmsProfile(io.BytesIO(profile))
+        return ImageCms.profileToProfile(base, source, ImageCms.createProfile("sRGB"),
+                                         renderingIntent=1, outputMode="RGB")
+    except (ImportError, OSError, ImageCms.PyCMSError):
+        raise ValueError("unreadable image profile") from None
+
+
 def render(raw, todo):
     from PIL import Image, ImageOps
     with warnings.catch_warnings():
@@ -61,11 +82,17 @@ def render(raw, todo):
         with Image.open(io.BytesIO(raw), formats=["JPEG", "PNG"]) as img:
             if img.width * img.height > 32_000_000 or max(img.size) > 16384:
                 raise ValueError("dimensions")
+            tagged = "icc_profile" in img.info
+            if tagged and img.mode not in ("RGB", "RGBA", "P"):
+                raise ValueError("unsupported image mode")
             img.draft("RGB", (448, 448))
             img.thumbnail((448, 448), Image.Resampling.LANCZOS)
             base = ImageOps.exif_transpose(img).convert("RGBA")
             flat = Image.new("RGB", base.size, "white")
-            flat.paste(base, mask=base.getchannel("A"))
+            # Convert the bounded image once. Keep the source alpha for
+            # compositing in sRGB and discard metadata on the fresh matte.
+            pixels = color_managed(base, img.info["icc_profile"]) if tagged else base
+            flat.paste(pixels, mask=base.getchannel("A"))
             for tier, edge, quality, limit in todo:
                 out = flat.copy()
                 out.thumbnail((edge, edge), Image.Resampling.LANCZOS)
@@ -130,7 +157,7 @@ def build():
                             made += 1
                         if made != len(todo):
                             counts["skipped"] += 1
-                    except (ValueError, OSError, SyntaxError, Warning, OverflowError,
+                    except (ValueError, OSError, SyntaxError, Warning, OverflowError, IndexError,
                             Image.DecompressionBombError):
                         counts["skipped"] += 1
             os.fsync(dest)
