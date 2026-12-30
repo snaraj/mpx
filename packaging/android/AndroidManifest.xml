@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="local.mpx.portable" android:versionCode="9" android:versionName="0.7.0">
+    package="local.mpx.portable" android:versionCode="10" android:versionName="0.8.0">
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />
     <application android:label="MPX" android:icon="@drawable/icon"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
