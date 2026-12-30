@@ -1,6 +1,6 @@
 //! Optional album associations, available only under an explicit trusted
 //! decision. This is independent of permission to show each recording.
-use super::{Decision, Pending, Result, StoredPage, Visit, BAD, CHANGED};
+use super::{Decision, Pending, Result, Store, StoredPage, Visit, BAD, CHANGED};
 use crate::catalog::display::{hex, string, values, Origin, V};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering::Relaxed;
@@ -177,6 +177,15 @@ impl Edition {
     }
 
     fn check(&mut self, entry: &V, art: Option<&crate::display::Artwork>) -> Result<()> {
+        self.check_fields(entry, art, false)
+    }
+
+    fn check_fields(
+        &mut self,
+        entry: &V,
+        art: Option<&crate::display::Artwork>,
+        native: bool,
+    ) -> Result<()> {
         let tags = entry.get("tags").ok_or(BAD)?;
         let fields = [
             &["album"][..],
@@ -194,14 +203,27 @@ impl Edition {
             &["asin"],
         ];
         let mut labels = Vec::with_capacity(fields.len());
-        for (i, keys) in fields.iter().enumerate() {
+        if native {
+            // These four exact field slots also preserve absence. Never
+            // silently merge artist spellings or use a fallback performer.
+            labels = super::labels::album_identity(tags)?;
+        }
+        for (i, keys) in fields.iter().enumerate().skip(if native { 2 } else { 0 }) {
             let field = values(tags, keys)?;
             if (i == 0 && field.is_empty()) || (i != 1 && field.len() > 1) {
                 return Err(BAD);
             }
             labels.push(field.to_vec());
         }
-        if labels[1].is_empty() {
+        if native {
+            for key in ["originalyear", "upc"] {
+                let field = values(tags, &[key])?;
+                if field.len() > 1 {
+                    return Err(BAD);
+                }
+                labels.push(field.to_vec());
+            }
+        } else if labels[1].is_empty() {
             let artist = values(tags, &["artist"])?;
             if artist.is_empty() {
                 return Err(BAD);
@@ -216,7 +238,12 @@ impl Edition {
 
         let disc = self
             .discs
-            .observe(tags, &["discnumber", "disc"], &["disctotal", "totaldiscs"])?
+            .observe(
+                tags,
+                &["discnumber", "disc"],
+                &["disctotal", "totaldiscs"],
+                native,
+            )?
             .unwrap_or(1);
         let (members, numbering) = self.tracks.entry(disc).or_default();
         *members += 1;
@@ -224,6 +251,7 @@ impl Edition {
             tags,
             &["tracknumber", "track"],
             &["tracktotal", "totaltracks"],
+            native,
         )? {
             if !self.positions.insert((disc, track)) {
                 return Err(BAD);
@@ -258,7 +286,13 @@ struct Numbering {
 }
 
 impl Numbering {
-    fn observe(&mut self, tags: &V, ordinal: &[&str], total: &[&str]) -> Result<Option<u32>> {
+    fn observe(
+        &mut self,
+        tags: &V,
+        ordinal: &[&str],
+        total: &[&str],
+        native: bool,
+    ) -> Result<Option<u32>> {
         let number = |part: &str| {
             if !part.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(BAD);
@@ -276,7 +310,16 @@ impl Numbering {
             [v] => declare(number(v.as_str().ok_or(BAD)?)?)?,
             _ => return Err(BAD),
         }
-        let position = match values(tags, ordinal)? {
+        let positions = if native && ordinal.iter().all(|k| tags.get(k).is_some()) {
+            let first = values(tags, &ordinal[..1])?;
+            if first != values(tags, &ordinal[1..])? {
+                return Err(BAD);
+            }
+            first
+        } else {
+            values(tags, ordinal)?
+        };
+        let position = match positions {
             [] => None,
             [v] => {
                 let s = v.as_str().ok_or(BAD)?;
@@ -336,25 +379,68 @@ impl<'a> Pending<'a> {
         {
             return Err(BAD);
         }
-        let generation = self.peer.generation.clone();
-        let store = self.store;
-        let slots = self.slots.clone();
+        let roster = Roster::from(&self);
         let (visit, page) = self.admit(page)?;
-        let index = store.publication.engine.selected_index(&generation)?;
+        roster.verify(&page, &records, representative, None)?;
+        Ok((
+            visit,
+            EditionPage {
+                page,
+                representative,
+                members: n,
+            },
+        ))
+    }
+}
+
+// Capture only immutable publication facts before the pending challenge
+// is consumed. Both callers must admit the same visible page first.
+pub(super) struct Roster<'a> {
+    store: &'a Store<'a>,
+    generation: String,
+    slots: Vec<usize>,
+}
+
+impl<'a> From<&Pending<'a>> for Roster<'a> {
+    fn from(request: &Pending<'a>) -> Self {
+        Self {
+            store: request.store,
+            generation: request.peer.generation.clone(),
+            slots: request.slots.clone(),
+        }
+    }
+}
+
+impl Roster<'_> {
+    pub(super) fn verify(
+        &self,
+        page: &StoredPage<'_>,
+        records: &[Member],
+        representative: usize,
+        expected: Option<&str>,
+    ) -> Result<()> {
+        let Self {
+            store,
+            generation,
+            slots,
+        } = self;
+        let n = records.len();
+        let visit = &page.page.visit;
+        let index = store.publication.engine.selected_index(generation)?;
         let nominee = page.page.tiles[representative].art.as_ref().ok_or(BAD)?;
         let mut evidence = Edition::default();
         let mut key = None;
         let mut seen = HashMap::with_capacity(n);
         let mut remaining = 32_u64 << 20;
         let file = index.reader()?;
-        for w in &records {
+        for w in records {
             if !hex(&w.track, 32)
                 || !hex(&w.version, 64)
                 || seen.insert(w.track.as_str(), w).is_some()
             {
                 return Err(BAD);
             }
-            drop(page.page.checked(&visit)?);
+            drop(page.page.checked(visit)?);
             let row = index.entry(&w.track)?;
             let release = row.release.as_ref();
             if !hex(release, 32) || *key.get_or_insert(release) != release {
@@ -384,7 +470,7 @@ impl<'a> Pending<'a> {
                 None => None,
                 _ => return Err(BAD),
             };
-            evidence.check(&entry, art)?;
+            evidence.check_fields(&entry, art, expected.is_some())?;
         }
         for (i, &slot) in slots.iter().enumerate() {
             let prepared = &store.rows[slot];
@@ -400,9 +486,12 @@ impl<'a> Pending<'a> {
             }
         }
         let release = key.ok_or(BAD)?;
+        if expected.is_some_and(|id| id != release) {
+            return Err(BAD);
+        }
         let mut count = 0usize;
         for batch in index.rows.chunks(4096) {
-            drop(page.page.checked(&visit)?);
+            drop(page.page.checked(visit)?);
             count += batch
                 .iter()
                 .filter(|r| r.release.as_ref() == release)
@@ -414,15 +503,8 @@ impl<'a> Pending<'a> {
         if count != n {
             return Err(BAD);
         }
-        drop(page.page.checked(&visit)?);
-        Ok((
-            visit,
-            EditionPage {
-                page,
-                representative,
-                members: n,
-            },
-        ))
+        drop(page.page.checked(visit)?);
+        Ok(())
     }
 }
 
