@@ -332,6 +332,44 @@ the original page path when those fields have no separate approval.
    To revert, withdraw, discard all visible and pending copies and request a
    fresh ordinary decision. No stored authorization changes.
 
+## Present approved fields and covers together
+
+Use [gallery](../src/catalog/display/gallery.rs) when a single display
+decision covers recording labels, optional original fields and album art.
+This is a local Rust interface. The host still authenticates the operator,
+the attachment and the complete decision. Keep display disabled without
+that authority. The selected listener has no display operation.
+
+1. Begin a fresh challenge with the issuer for this attachment. Authenticate
+   one `display::issuer::gallery::GalleryDecision` binding the peer, pinned
+   publication, generation, challenge, expiry, ordered page, association
+   and ordered field grants together. Include each exact track, version and
+   approved image descriptor. Never join decisions from separate visits.
+2. Include one `FieldGrant` per visible slot, even for a slot with no
+   additional permissions. Choose `Association::Recordings` to show each
+   recording on its own, `Albums` for disjoint complete groups within the
+   1–16 visible rows, or `Edition` for one separately verified roster of
+   17–4,096 recordings. Use the same membership checks described above.
+   Only a representative can carry the extra album permission.
+3. Call `Pending::admit_gallery` once. Capture `GalleryPage::visit()` with
+   each scheduled slot. Call `present` on the serial worker. The callback
+   receives the exact visit, zero-based visible slot, canonical document,
+   verified RGB if approved, optional original fields and any nomination.
+   The originals are present only for a catalog number or medium grant.
+   A permitted but missing value remains absent. A declined small-group
+   association leaves only the individually approved rows available.
+4. Copy the bounded values synchronously. Never block, reenter the issuer
+   or send over a transport from the callback. Return false on failure.
+   Recheck the authenticated visit before transport and presentation.
+   Verify the complete current group before using `Nomination::Mask` or
+   `Nomination::Members`. A count alone cannot prove membership. Keep
+   unapproved track thumbnails empty even when the album has a cover.
+5. A refused handoff, invalid current slot, withdrawal, expiry, replacement
+   or loss of publication ends the page. Discard in-flight, staged and
+   visible data for that visit immediately. A delayed call with an old visit
+   cannot clear the replacement. To return to a simpler presentation,
+   withdraw and request a fresh decision for the narrower set of fields.
+
 ## Serve an approved page
 
 The host must authenticate the peer, check current display authority, enforce

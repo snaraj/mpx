@@ -123,7 +123,11 @@ impl<'a> Pending<'a> {
     }
 }
 
-impl AlbumPage<'_> {
+impl<'a> AlbumPage<'a> {
+    pub(super) fn into_parts(self) -> (StoredPage<'a>, [Option<u16>; 16]) {
+        (self.page, self.masks)
+    }
+
     pub fn metadata(
         &mut self,
         visit: &Visit,
@@ -422,7 +426,11 @@ impl<'a> Pending<'a> {
     }
 }
 
-impl EditionPage<'_> {
+impl<'a> EditionPage<'a> {
+    pub(super) fn into_parts(self) -> (StoredPage<'a>, usize, usize) {
+        (self.page, self.representative, self.members)
+    }
+
     pub fn metadata(
         &mut self,
         visit: &Visit,
