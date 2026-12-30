@@ -1,9 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="110" height="22" role="img" aria-label="source 0.6.0">
-  <title>source 0.6.0</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="110" height="22" role="img" aria-label="source 0.7.0">
+  <title>source 0.7.0</title>
   <rect width="110" height="22" rx="4" fill="#26352e"/>
   <path d="M58 0h48q4 0 4 4v14q0 4-4 4h-48Z" fill="#a54118"/>
   <g fill="#fff" font-family="Verdana, sans-serif" font-size="12" text-anchor="middle">
     <text x="29" y="15">source</text>
-    <text x="84" y="15">0.6.0</text>
+    <text x="84" y="15">0.7.0</text>
   </g>
 </svg>
