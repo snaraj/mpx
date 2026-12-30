@@ -53,11 +53,11 @@ const ttl=300000,duration=900000,capacity=960,lead=64;
 // become part of a new capture. Export remaps them to report-local numbers.
 export function recorder(){
   let rows,first,last=0,count=0,origin,wall,until=0,stopped=false,seq=0,oldest=0;
-  let pinned=0,firstId=0,current=0,serial=0,revision=0,faults=0;
+  let pinned=0,firstId=0,current=0,serial=0,revision=0,faults=0,expired=0;
   function reset(){
     rows?.fill(0);
     rows=null;
-    current=first=last=count=seq=oldest=pinned=firstId=faults=0;
+    current=first=last=count=seq=oldest=pinned=firstId=faults=expired=0;
     stopped=false;
     revision++;
   }
@@ -76,14 +76,17 @@ export function recorder(){
     last=Math.max(last,Math.floor(performance.now()-origin),Date.now()-wall);
     if(last>=until+ttl){reset();return 0;}
     if(last>=until&&!stopped){stopped=true;revision++;}
+    // Count a reserved copy only if it already left the rolling store.
+    // Use the same boundary as read(), before advancing the rolling head.
+    while(oldest<pinned&&last-rows[(capacity+oldest)*4]>=ttl){
+      const at=(capacity+oldest++)*4;
+      if(rows[at+1]<=seq-count)expired++;
+      rows.fill(0,at,at+4);revision++;
+    }
     while(count&&last-rows[first*4]>=ttl){
       rows.fill(0,first*4,first*4+4);
       first=(first+1)%capacity;
-      count--;revision++;
-    }
-    while(oldest<pinned&&last-rows[(capacity+oldest)*4]>=ttl){
-      const at=(capacity+oldest++)*4;
-      rows.fill(0,at,at+4);revision++;
+      count--;expired++;revision++;
     }
     return last;
   }
@@ -146,12 +149,17 @@ export function recorder(){
     get version(){return revision;},
     get serial(){return serial;},
     get size(){return seq;},
+    get expired(){return expired;},
     get faults(){return faults;},
     get on(){return !!rows;}
   };
 }
 
-function project(events,lost,critical){
+function lossText(lost,expired){
+  return expired+' expired · '+(lost-expired)+' overwritten';
+}
+
+function project(events,lost,expired,critical){
   const ids=new Map(),zero=events[0].ms;
   const lines=[{v:1,src:'client',seq:0,ms:0,op:0,event:'capture.begin'}];
   const summary=[];
@@ -162,10 +170,10 @@ function project(events,lost,critical){
       ...(failed(code)?{result:'failed'}:{})});
     summary.push('+'+elapsed+' ms · '+op+' · '+labels[code]);
   }
-  const gap=lost?'Incomplete · '+lost+' earlier events lost across this capture':'No recorder loss';
+  const gap=lost?'Incomplete capture · '+lossText(lost,expired):'No recorder loss';
   lines.push({v:1,src:'client',seq:lines.length,ms:events.at(-1).ms-zero,op:0,
     event:'capture.end',lost,suppressed:0,complete:!lost,
-    ...(lost?{overwritten:lost,contended:0,writer_dropped:0,critical_lost:critical}:{})});
+    ...(lost?{expired,overwritten:lost-expired,contended:0,writer_dropped:0,critical_lost:critical}:{})});
   return {json:lines.map(row=>JSON.stringify(row)).join('\n')+'\n',
     text:['MPX · Selected events',gap,...summary,'Audio at the speakers is unverified.'].join('\n')};
 }
@@ -345,7 +353,7 @@ export function diagnostics(entry,explain,reindex,playing,
       update();
       if(!shown.length)return;
       dismiss();
-      const {text,json}=project(shown,loss,critical);
+      const {text,json}=project(shown,loss,store.expired,critical);
       const field=node('textarea');
       field.readOnly=true;field.spellcheck=false;field.value=json;
       field.setAttribute('aria-label','Report preview');
@@ -421,7 +429,7 @@ export function diagnostics(entry,explain,reindex,playing,
         (code+' '+labels[code]).toLowerCase().includes(query));
       const newest=shown.at(-1);
       status.textContent=(newest?labels[newest.code]+' · '+visible.length+' matching'+(visible.length>50?' · newest 50':''):
-        'Waiting for activity. Press Play or open a collection.')+(loss?' · '+loss+' expired or overwritten':'');
+        'Waiting for activity. Press Play or open a collection.')+(loss?' · '+lossText(loss,store.expired):'');
       const list=visible.slice(-50).reverse().map(({id,ms,code})=>{
         const row=node('li',null,failed(code)?'diag-failure':'');
         row.append(node('span','+'+(ms/1000).toFixed(3)+' s'),node('span',labels[code]),node('small','#'+id+' · '+code));
