@@ -2,6 +2,7 @@
 //! See docs/display.md for the trusted inputs and presentation contract.
 #![forbid(unsafe_code)]
 pub mod host;
+pub mod portable;
 #[cfg(target_os = "macos")]
 pub mod raster;
 pub mod store;
@@ -37,7 +38,7 @@ fn size(width: usize, height: usize) -> Result<usize> {
     Ok(width * height * 3)
 }
 
-/// Publisher only. Use a trusted platform decoder with the source limits
+/// Publisher only. Use an approved decoder with the source limits
 /// in docs/display.md. The returned raster has no container or metadata.
 pub fn prepare(
     source: &str,
