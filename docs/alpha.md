@@ -1,4 +1,4 @@
-# MPX 0.7.0 listening and recovery checks
+# MPX 0.8.0 listening and recovery checks
 
 Start with an indexed folder or a connected private library. Keep the server and controllers on the same version. Back up the catalog before changing versions. A 0.1 controller cannot manage shared lists or seek another player. Old lists remain private and existing offline copies upgrade on opening the player. Close other windows during the upgrade. A previous client may be unable to open the upgraded device store.
 
@@ -18,6 +18,19 @@ See the [alpha acceptance table](release.md#alpha-acceptance) for tests beyond t
 The [portable player](portable.md) can play selected files entirely on the phone. A compatible browser can remember them on that device. It has no transport to the hosted library. A device needs an authorized connected player for server streaming and handoff. Browser emulation cannot establish performance on a physical phone.
 
 Use the [incremental watcher](transfer.md#incremental-import) for a verified read-only music share. Disconnect the share during import and restore it. Check that completed copies survive, conflicts remain untouched and the importer retries unpublished batches.
+
+## Check artwork before playback
+
+Use a synthetic library with an independently approved
+[display attachment](display.md#approve-one-display-attachment). Check
+the cover and ordered credits before selecting a recording. Try a
+picture-only approval separately and check that it reveals no labels or
+album association. Withdraw the visit and verify that the host clears the
+page. Neither check should request audio.
+
+The restricted listener cannot supply this approval. An installation
+without a display host cannot complete this check. Record the missing
+capability separately from any artwork shown during playback.
 
 ## Diagnose a delayed start
 

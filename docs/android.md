@@ -2,7 +2,7 @@
 
 [Diagnose a playback problem](diagnostics.md) in **Settings → Developer**. Recording starts off.
 
-MPX 0.7.0 (build 9) runs the [Portable player](portable.md) inside Android
+MPX 0.8.0 (build 10) runs the [Portable player](portable.md) inside Android
 System WebView. It needs Android 9 (API 28) or later and a current WebView.
 The app opens without a server, account, network connection or music library.
 Its package name is `local.mpx.portable`. The launcher shows the standard
@@ -71,7 +71,7 @@ and `MPX_ANDROID_ALIAS`. Supply the two passwords in the environment as
 outside the checkout and out of command lines and logs. Run
 
 ```sh
-python3 -IB packaging/android/build.py --sign --out .local/MPX-0.7.0-9.apk
+python3 -IB packaging/android/build.py --sign --out .local/MPX-0.8.0-10.apk
 ```
 
 The builder passes password references to apksigner and verifies the
