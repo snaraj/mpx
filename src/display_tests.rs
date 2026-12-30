@@ -1861,6 +1861,228 @@ mod large_editions {
         assert!(page.preview(&visit, slots.len(), |_, _| panic!()).is_err());
     }
 
+    mod native_roster {
+        use super::*;
+        use crate::display::issuer::{
+            labels::{Field::*, LabelAlbumDecision, LabelDecision, Permission},
+            pictures::{PictureDecision, PictureRule},
+        };
+
+        fn native<'a>(
+            trial: &'a AlbumTrial<'_>,
+            owner: &mut Issuer,
+            members: &[Member],
+        ) -> (Pending<'a>, display::Withdrawal, LabelAlbumDecision) {
+            let (p, stop, d) = if trial.store.descriptors().len() == 1 {
+                request(trial, owner, &[0], members, 0)
+            } else {
+                request(trial, owner, &[1, 0], members, 1)
+            };
+            let permissions = d
+                .page
+                .rows
+                .iter()
+                .map(|r| Permission {
+                    track: r.track.clone(),
+                    version: r.version.clone(),
+                    fields: vec![Album, AlbumArtist, AlbumArtistSpace],
+                })
+                .collect();
+            let pictures = PictureDecision {
+                peer: d.page.peer,
+                challenge: d.page.challenge,
+                expires: d.page.expires,
+                rows: d
+                    .page
+                    .rows
+                    .into_iter()
+                    .map(|row| PictureRule {
+                        track: row.track,
+                        version: row.version,
+                        artwork: row.artwork.unwrap(),
+                    })
+                    .collect(),
+            };
+            // Independently computed from the fixture's Python JSON
+            // [".", "One", "Band", "First", ""] with "." as the parent.
+            let release = "6c845e9eeb3e55b0a76e2747b7dc0bbe".to_owned();
+            (
+                p,
+                stop,
+                LabelAlbumDecision {
+                    page: LabelDecision {
+                        pictures,
+                        permissions,
+                    },
+                    release,
+                    records: d.records,
+                    representative: d.representative,
+                },
+            )
+        }
+
+        #[test]
+        fn complete_native_roster_only_nominates_one_visible_copy() {
+            let long = "音".repeat(512);
+            let tag = format!("album={long}");
+            for n in [2, 16, 17, 33] {
+                let mut tags = Vec::new();
+                for i in 1..=n {
+                    tags.extend([
+                        (i, tag.as_str()),
+                        (i, "album artist=A + B"),
+                        (i, "disc=1"),
+                        (i, "comment=private"),
+                    ]);
+                }
+                album_trial(n, 2, &tags, FRONT, |t| {
+                    let mut owner = Issuer::default();
+                    let members = table(&t, n, FRONT);
+                    let (p, _, ordinary) = t.request(&mut owner, &[1, 0], vec![group(3, 1)]);
+                    assert!(p.admit_albums(ordinary).is_err());
+                    let (p, stop, mut d) = native(&t, &mut owner, &members);
+                    // Same independent calculation with the full Unicode album.
+                    d.release = "2cd62d5f3b97988d2ed5c23253f2b046".to_owned();
+                    let release = d.release.clone();
+                    let mut page = p.admit_label_album(d).unwrap();
+                    let visit = page.visit().clone();
+                    let mut calls = 0;
+                    for i in [0, 1, 0, 1] {
+                        page.present(&visit, i, |_, slot, doc, rgb, labels, nomination| {
+                            calls += 1;
+                            assert_eq!(slot, i);
+                            assert_eq!(nomination, (i == 1).then_some(release.as_str()));
+                            assert_eq!(rgb, [12, 34, 56]);
+                            assert!(!doc.contains("private") && !doc.contains("A + B"));
+                            assert_eq!(labels.len(), 3);
+                            assert_eq!(labels[0].values, [long.as_str()]);
+                            assert_eq!(labels[1].values, ["Band"]);
+                            assert_eq!(labels[2].values, ["A + B"]);
+                            true
+                        })
+                        .unwrap();
+                    }
+                    assert_eq!(calls, 4);
+                    stop.withdraw();
+                    assert!(page
+                        .present(&visit, 1, |_, _, _, _, _, _| panic!())
+                        .is_err());
+                });
+            }
+        }
+
+        #[test]
+        fn native_roster_refuses_inexact_policy() {
+            album_trial(3, 2, &[], FRONT, |t| {
+                let mut owner = Issuer::default();
+                let members = table(&t, 3, FRONT);
+                for change in 0..10 {
+                    let (p, _, mut d) = native(&t, &mut owner, &members);
+                    match change {
+                        0 => d.release = "f".repeat(32),
+                        1 => {
+                            d.records.remove(0);
+                        }
+                        2 => d.records[0] = d.records[2].clone(),
+                        3 => d.records[0].version = "f".repeat(64),
+                        4 => d.representative = 2,
+                        5 => d.page.permissions.swap(0, 1),
+                        6 => d.records[0].cover = None,
+                        7 => d.page.pictures.expires = std::time::UNIX_EPOCH,
+                        8 => d.records.truncate(1),
+                        _ => d.records.resize(4097, members[0].clone()),
+                    }
+                    assert!(p.admit_label_album(d).is_err(), "accepted change {change}");
+                }
+                let (p, _, d) = native(&t, &mut owner, &members);
+                let mut page = p.admit_label_album(d).unwrap();
+                let v = page.visit().clone();
+                assert!(page.present(&v, 1, |_, _, _, _, _, _| false).is_err());
+                assert!(page.present(&v, 0, |_, _, _, _, _, _| panic!()).is_err());
+                let (p, _, d) = native(&t, &mut owner, &members);
+                let mut next = p.admit_label_album(d).unwrap();
+                let now = next.visit().clone();
+                assert!(next.present(&v, 1, |_, _, _, _, _, _| panic!()).is_err());
+                owner.withdraw();
+                assert!(next.present(&now, 1, |_, _, _, _, _, _| panic!()).is_err());
+            });
+        }
+
+        // Genuine complete rosters at both sides of the size limit. Only
+        // one copy needs to be prepared and no witness is duplicated.
+        #[test]
+        fn native_roster_size_limits_survive_complete_membership() {
+            for n in [1, 4096, 4097] {
+                album_trial(n, 1, &[], FRONT, |t| {
+                    let db = t.files.open();
+                    let mut after = 0usize;
+                    let mut records = Vec::with_capacity(n);
+                    loop {
+                        let response = db
+                            .request(&object([
+                                ("op", "search".into()),
+                                ("limit", 200usize.into()),
+                                ("after", after.into()),
+                            ]))
+                            .unwrap();
+                        let (origin, source) = FRONT.unwrap();
+                        for row in items(&response) {
+                            records.push(Member {
+                                track: text(row, "id").into(),
+                                version: text(row, "version").into(),
+                                cover: Some((origin, sha256(source))),
+                            });
+                        }
+                        let Some(next) = response.get("next").and_then(V::as_u64) else {
+                            break;
+                        };
+                        assert!(next > after as u64 && records.len() < n);
+                        after = next as usize;
+                    }
+                    assert_eq!(records.len(), n);
+                    let mut owner = Issuer::default();
+                    let (p, _, d) = native(&t, &mut owner, &records);
+                    let result = p.admit_label_album(d);
+                    assert_eq!(result.is_ok(), n == 4096, "roster size {n}");
+                });
+            }
+        }
+
+        #[test]
+        fn native_roster_checks_even_unprepared_members() {
+            for tag in [
+                "album artist=Another",
+                "disc=01",
+                "track=2",
+                "tracknumber=2",
+                "tracktotal=2",
+                "upc=hidden",
+                "version=Stereo",
+                "originalyear=2000",
+                "album=Other",
+            ] {
+                album_trial(3, 2, &[(3, tag)], FRONT, |t| {
+                    let mut owner = Issuer::default();
+                    let members = table(&t, 3, FRONT);
+                    let (p, _, d) = native(&t, &mut owner, &members);
+                    assert!(p.admit_label_album(d).is_err(), "accepted {tag}");
+                });
+            }
+            for source in [
+                Some((Origin::External, PNG)),
+                Some((Origin::Embedded, &b"\x89PNG\r\n\x1a\nmetadatb"[..])),
+                None,
+            ] {
+                album_trial(3, 2, &[], source, |t| {
+                    let mut owner = Issuer::default();
+                    let members = table(&t, 3, source);
+                    let (p, _, d) = native(&t, &mut owner, &members);
+                    assert_eq!(p.admit_label_album(d).is_ok(), source.is_none());
+                });
+            }
+        }
+    }
+
     #[test]
     fn large_edition_visible_count_never_limits_authorized_membership() {
         for count in [17usize, 32, 33, 113] {

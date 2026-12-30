@@ -207,3 +207,90 @@ impl LabelPage<'_> {
             })
     }
 }
+
+// Keep the position of each native key even when it is absent. This is
+// verification only. The visible fields still require separate permission.
+pub(super) fn album_identity(tags: &V) -> Result<Vec<Vec<V>>> {
+    use Field::*;
+    let labels = project(
+        tags,
+        &[Album, AlbumArtist, AlbumArtistUnderscore, AlbumArtistSpace],
+    )?;
+    if labels[0].values.is_empty() || labels[1..].iter().all(|row| row.values.is_empty()) {
+        return Err(BAD);
+    }
+    Ok(labels
+        .into_iter()
+        .map(|row| row.values.into_iter().map(V::Str).collect())
+        .collect())
+}
+
+/// Authenticate as one independent decision. Each member describes
+/// verification evidence, never permission to display that member.
+pub struct LabelAlbumDecision {
+    pub page: LabelDecision,
+    pub release: String,
+    pub records: Vec<super::album::Member>,
+    /// Zero-based slot of the nominated image on this visible page.
+    pub representative: usize,
+}
+
+pub struct LabelAlbumPage<'a> {
+    page: LabelPage<'a>,
+    release: String,
+    representative: usize,
+}
+
+impl<'a> Pending<'a> {
+    /// An ordinary, picture-only or labels-only decision cannot be
+    /// upgraded to an album decision after admission.
+    pub fn admit_label_album(self, policy: LabelAlbumDecision) -> Result<LabelAlbumPage<'a>> {
+        let LabelAlbumDecision {
+            page,
+            release,
+            records,
+            representative,
+        } = policy;
+        if !(2..=4096).contains(&records.len())
+            || representative >= self.slots.len()
+            || !crate::catalog::display::hex(&release, 32)
+        {
+            return Err(BAD);
+        }
+        let roster = super::album::Roster::from(&self);
+        let page = self.admit_labels(page)?;
+        roster.verify(
+            page.pictures.verified_page(),
+            &records,
+            representative,
+            Some(&release),
+        )?;
+        Ok(LabelAlbumPage {
+            page,
+            release,
+            representative,
+        })
+    }
+}
+
+impl LabelAlbumPage<'_> {
+    pub fn visit(&self) -> &Visit {
+        self.page.visit()
+    }
+
+    /// Only the representative callback carries the approved release key.
+    /// Stage the entire page under this visit before displaying anything.
+    /// The callback is synchronous and must not block or reenter.
+    pub fn present(
+        &mut self,
+        expected: &Visit,
+        slot: usize,
+        commit: impl FnOnce(&Visit, usize, &str, &[u8], &[Original], Option<&str>) -> bool,
+    ) -> Result<()> {
+        let release = (slot == self.representative).then_some(self.release.as_str());
+        self.page
+            .present(expected, slot, |visit, i, doc, pixels, labels| {
+                commit(visit, i, doc, pixels, labels, release)
+            })
+    }
+}

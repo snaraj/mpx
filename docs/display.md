@@ -498,6 +498,30 @@ same. A failed request grants no alternative access.
 
 This local operation supplies no transport, enrollment or listening rights.
 
+### Verify a common front with original labels
+
+An approved recording can show its own front while its album still needs
+an illustration. To use one front for the album, authenticate a separate
+`LabelAlbumDecision`. Bind the same visit and original field plan to the
+exact stored release key, the complete ordered roster of 2–4,096 copies
+and one nominated visible slot. Use a fresh challenge. Keep each member's
+recording ID, version, origin and original cover digest together. A member
+with no source picture needs an explicit absent witness.
+
+Call `Pending::admit_label_album` once with this decision. Every visible
+recording must belong to the release. All copies, including those beyond
+the current page, must agree on the release evidence and the front when
+present. Different spellings of album artist stay separate. If two disc
+or track keys occur together, their full values must agree. A shared
+title or a matching pixel digest alone cannot establish membership.
+
+Stage the entire visible page before display. Only the nominated
+`LabelAlbumPage::present` callback includes the approved release key.
+A verification-only member supplies no visible recording details. Retire
+the entire page when any contributing identity, approval or visit changes.
+For conflicting artwork, keep the illustration until a separate decision
+permits each recording to present its own front.
+
 ## Serve an approved page
 
 The host must authenticate the peer, check current display authority, enforce

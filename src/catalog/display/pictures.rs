@@ -29,6 +29,10 @@ pub struct PicturePage<'a> {
 }
 
 impl PicturePage<'_> {
+    pub(super) fn verified_page(&self) -> &StoredPage<'_> {
+        &self.page
+    }
+
     pub fn visit(&self) -> &Visit {
         &self.page.page.visit
     }
