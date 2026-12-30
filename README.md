@@ -5,12 +5,12 @@
   <img src="docs/icon/wizard-day.gif" width="96" height="96" alt="The MPX wizard with musical notes drifting from his pipe.">
 </picture>
 
-# MPX 0.6.0
+# MPX 0.7.0
 
 Music Library Management and Streaming
 
-[![Source version 0.6.0](docs/version.svg)](src/version.rs)
-[![Helm chart 0.7.0](docs/chart.svg)](deploy/mpx/Chart.yaml)
+[![Source version 0.7.0](docs/version.svg)](src/version.rs)
+[![Helm chart 0.8.0](docs/chart.svg)](deploy/mpx/Chart.yaml)
 
 **[Portable](docs/portable.md)** · [Mac](docs/macos.md) · [Android](docs/android.md) · [Add an album](docs/project.md#add-an-album) · [Playlists](docs/project.md#make-a-playlist) · [Roadmap](#project-roadmap) · [Builds](docs/release.md#choose-a-download)
 

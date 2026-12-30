@@ -1,4 +1,4 @@
-# MPX 0.6.0 listening and recovery checks
+# MPX 0.7.0 listening and recovery checks
 
 Start with an indexed folder or a connected private library. Keep the server and controllers on the same version. Back up the catalog before changing versions. A 0.1 controller cannot manage shared lists or seek another player. Old lists remain private and existing offline copies upgrade on opening the player. Close other windows during the upgrade. A previous client may be unable to open the upgraded device store.
 
@@ -18,6 +18,28 @@ See the [alpha acceptance table](release.md#alpha-acceptance) for tests beyond t
 The [portable player](portable.md) can play selected files entirely on the phone. A compatible browser can remember them on that device. It has no transport to the hosted library. A device needs an authorized connected player for server streaming and handoff. Browser emulation cannot establish performance on a physical phone.
 
 Use the [incremental watcher](transfer.md#incremental-import) for a verified read-only music share. Disconnect the share during import and restore it. Check that completed copies survive, conflicts remain untouched and the importer retries unpublished batches.
+
+## Diagnose a delayed start
+
+Play a generated track with the default settings first. Ordinary playback
+needs no diagnostics or monitoring setup. In the desktop player, open
+**Settings → Developer** and choose **Enable diagnostics**. Repeat the
+attempt, then choose **All operations** to see whether library work
+overlapped playback. Overlap alone cannot explain a delay.
+
+Choose **Stop**, then **Preview report**. Check the final line before
+sharing. Events can expire after five minutes or be overwritten when the
+buffer fills. Both counts cover the whole capture, even when you select
+one attempt. Repeat an incomplete test with a fresh capture. See the
+[diagnostic guide](diagnostics.md) for stage meanings, live sharing
+and how to stop a local reader.
+
+For an optional server check, enable [operator metrics](observability.md)
+on a disposable instance. Try the same search with the test media available
+and temporarily unavailable. Request a recording in each case. Verify that
+the media read fails when the files are missing and succeeds after they
+return. Stop the consumer and repeat the read to check that playback stays
+independent of the observer. Return to the original configuration.
 
 ## Deployment and recovery
 
