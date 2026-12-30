@@ -1,6 +1,6 @@
 //! Separately authorized pictures. No recording labels or album grants.
 use super::{Approval, Decision, Disclosure, Peer, Pending, Result, StoredPage, Visit, BAD};
-use crate::display::Artwork;
+use crate::display::{string, Artwork, CHANGED, V};
 use std::time::SystemTime;
 
 /// Permission for this copy's exact, independently approved picture.
@@ -24,11 +24,38 @@ pub struct PictureDecision {
 /// No individual metadata, original tag or album association operation.
 pub struct PicturePage<'a> {
     page: StoredPage<'a>,
+    generation: String,
+    rows: Vec<&'a Approval>,
 }
 
 impl PicturePage<'_> {
     pub fn visit(&self) -> &Visit {
         &self.page.page.visit
+    }
+
+    // Only for an issuer sibling admitting a separately authenticated,
+    // narrower projection. Its caller must bind its complete field plan
+    // into this same fresh challenge and discard the page on any failure.
+    // Keep raw values internal. No operation on an existing public visit
+    // can grant a new permission.
+    pub(super) fn project<T>(&self, slot: usize, map: impl FnOnce(&V) -> Result<T>) -> Result<T> {
+        let expected = self.rows.get(slot).ok_or(BAD)?;
+        let page = &self.page.page;
+        drop(page.checked(self.visit())?);
+        let index = page.publication.engine.selected_index(&self.generation)?;
+        let entry = index.raw(index.entry(&expected.track)?)?;
+        let data = entry.get("data").ok_or(BAD)?;
+        if string(data, "id")? != expected.track || string(data, "version")? != expected.version {
+            return Err(CHANGED);
+        }
+        let tags = entry.get("tags").ok_or(BAD)?;
+        if !matches!(tags, V::Object(_)) {
+            return Err(BAD);
+        }
+        drop(page.checked(self.visit())?);
+        let projected = map(tags)?;
+        drop(page.checked(self.visit())?);
+        Ok(projected)
     }
 
     /// Commit a canonical label-free document and exact RGB together.
@@ -74,7 +101,15 @@ impl<'a> Pending<'a> {
                 })
                 .collect(),
         };
+        let generation = self.peer.generation.clone();
+        let slots = self.slots.clone();
+        let store = self.store;
         let (_, page) = self.admit_with(page, Disclosure::Pictures)?;
-        Ok(PicturePage { page })
+        let rows = slots.into_iter().map(|slot| &store.rows[slot]).collect();
+        Ok(PicturePage {
+            page,
+            generation,
+            rows,
+        })
     }
 }

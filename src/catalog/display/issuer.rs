@@ -10,6 +10,9 @@ pub mod gallery;
 #[path = "originals.rs"]
 pub mod originals;
 
+#[path = "labels.rs"]
+pub mod labels;
+
 #[path = "pictures.rs"]
 pub mod pictures;
 
