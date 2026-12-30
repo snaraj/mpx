@@ -2130,6 +2130,193 @@ mod original_labels {
     use super::*;
     use crate::display::issuer::originals::{FieldGrant, Fields, OriginalsDecision};
 
+    mod separate_labels {
+        use super::*;
+        use crate::display::issuer::{
+            labels::{Field::*, LabelDecision, Permission},
+            pictures::{PictureDecision, PictureRule},
+        };
+
+        fn request<'a>(
+            trial: &'a Trial<'_>,
+            issuer: &mut Issuer,
+        ) -> (Pending<'a>, display::Withdrawal, LabelDecision) {
+            let (request, stop, originals) = trial.request(issuer, &[1, 0], vec![]);
+            let decision = originals.page;
+            let permissions = decision
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, r)| Permission {
+                    track: r.track.clone(),
+                    version: r.version.clone(),
+                    fields: if i == 0 {
+                        vec![
+                            Title,
+                            Album,
+                            AlbumArtist,
+                            AlbumArtistSpace,
+                            DiscNumber,
+                            Disc,
+                            Composer,
+                        ]
+                    } else {
+                        vec![]
+                    },
+                })
+                .collect();
+            let pictures = PictureDecision {
+                peer: decision.peer,
+                challenge: decision.challenge,
+                expires: decision.expires,
+                rows: decision
+                    .rows
+                    .into_iter()
+                    .map(|r| PictureRule {
+                        track: r.track,
+                        version: r.version,
+                        artwork: r.artwork.unwrap(),
+                    })
+                    .collect(),
+            };
+            (
+                request,
+                stop,
+                LabelDecision {
+                    pictures,
+                    permissions,
+                },
+            )
+        }
+
+        #[test]
+        fn original_keys_and_repeated_values_stay_separate() {
+            let name = "音".repeat(512);
+            let title = format!("title={name}");
+            let album = format!("album={}", "🌒".repeat(300));
+            trial(
+                &[
+                    FIRST,
+                    &[
+                        &title,
+                        &album,
+                        "albumartist=A",
+                        "albumartist=B",
+                        "album artist=A + B",
+                        "discnumber=02",
+                        "disc=02",
+                        "comment=private",
+                    ],
+                ],
+                |t| {
+                    let mut issuer = Issuer::default();
+                    let (p, _, ordinary) = t.request(&mut issuer, &[1], vec![]);
+                    assert!(p.admit(ordinary.page).is_err());
+                    let (p, stop, decision) = request(&t, &mut issuer);
+                    let mut page = p.admit_labels(decision).unwrap();
+                    let visit = page.visit().clone();
+                    for _ in 0..2 {
+                        page.present(&visit, 0, |v, slot, document, pixels, labels| {
+                            assert!(v == &visit);
+                            assert_eq!(slot, 0);
+                            assert_eq!(pixels, [12, 34, 56]);
+                            assert!(!document.contains("private") && !document.contains('音'));
+                            assert_eq!(labels.len(), 7);
+                            assert_eq!(
+                                labels.iter().map(|l| l.field.key()).collect::<Vec<_>>(),
+                                [
+                                    "title",
+                                    "album",
+                                    "albumartist",
+                                    "album artist",
+                                    "discnumber",
+                                    "disc",
+                                    "composer"
+                                ]
+                            );
+                            assert_eq!(labels[0].values, [name.as_str()]);
+                            assert_eq!(labels[1].values, [&album["album=".len()..]]);
+                            assert_eq!(labels[2].values, ["A", "B"]);
+                            assert_eq!(labels[3].values, ["A + B"]);
+                            assert_eq!(labels[4].values, ["02"]);
+                            assert_eq!(labels[5].values, ["02"]);
+                            assert!(labels[6].values.is_empty());
+                            true
+                        })
+                        .unwrap();
+                        page.present(&visit, 1, |_, _, _, _, labels| labels.is_empty())
+                            .unwrap();
+                    }
+                    stop.withdraw();
+                    assert!(page.present(&visit, 0, |_, _, _, _, _| panic!()).is_err());
+                },
+            );
+        }
+
+        #[test]
+        fn admission_rejects_wrong_bindings_and_overbroad_requests() {
+            trial(&[FIRST, SECOND], |t| {
+                for change in 0..8 {
+                    let mut issuer = Issuer::default();
+                    let (p, stop, mut d) = request(&t, &mut issuer);
+                    match change {
+                        0 => d.permissions.swap(0, 1),
+                        1 => d.permissions[0].version = "0".repeat(64),
+                        2 => d.permissions[0].track = "0".repeat(32),
+                        3 => d.permissions[0].fields.push(Title),
+                        4 => d.permissions.truncate(1),
+                        5 => d.pictures.challenge.push('x'),
+                        6 => d.pictures.expires = std::time::SystemTime::UNIX_EPOCH,
+                        _ => stop.withdraw(),
+                    }
+                    assert!(p.admit_labels(d).is_err());
+                }
+            });
+        }
+
+        #[test]
+        fn labels_enforce_scalar_and_credit_limits_only_for_permitted_fields() {
+            let too_long = format!("title={}", "a".repeat(513));
+            let credit = format!("albumartist={}", "a".repeat(121));
+            for invalid in [
+                vec![&too_long[..]],
+                vec![&credit[..]],
+                vec!["title=A", "title=B"],
+                vec!["disc=\u{202e}5"],
+                vec!["album=\u{200b}"],
+                vec!["albumartist=A"; 33],
+            ] {
+                trial(&[FIRST, &invalid], |t| {
+                    let mut issuer = Issuer::default();
+                    let (p, _, d) = request(&t, &mut issuer);
+                    assert!(p.admit_labels(d).is_err());
+                    let (p, _, mut d) = request(&t, &mut issuer);
+                    d.permissions[0].fields.clear();
+                    let mut page = p.admit_labels(d).unwrap();
+                    let visit = page.visit().clone();
+                    page.present(&visit, 0, |_, _, _, _, labels| labels.is_empty())
+                        .unwrap();
+                });
+            }
+        }
+
+        #[test]
+        fn stale_page_or_rejected_commit_never_delivers_again() {
+            trial(&[FIRST, SECOND], |t| {
+                let mut issuer = Issuer::default();
+                let (p, _, d) = request(&t, &mut issuer);
+                let mut old = p.admit_labels(d).unwrap();
+                let past = old.visit().clone();
+                let (p, _, d) = request(&t, &mut issuer);
+                let mut fresh = p.admit_labels(d).unwrap();
+                let active = fresh.visit().clone();
+                assert!(old.present(&past, 0, |_, _, _, _, _| panic!()).is_err());
+                assert!(fresh.present(&active, 0, |_, _, _, _, _| false).is_err());
+                assert!(fresh.present(&active, 0, |_, _, _, _, _| panic!()).is_err());
+            });
+        }
+    }
+
     const ALL: Fields = Fields {
         disc: true,
         track: true,

@@ -400,6 +400,40 @@ The selected listener has no picture operation.
    recording, original field or later visit inherits this permission.
    To show labels, withdraw and request a new decision for the desired fields.
 
+## Keep original spellings with a picture
+
+Use [labels](../src/catalog/display/labels.rs) only when the operator has
+separately approved a recording's picture and the precise original keys
+to show with it. This preserves long titles and different album artist
+credits under their own keys. The ordinary page and its limits stay the
+same. A failed request grants no alternative access.
+
+1. Authenticate one complete `display::issuer::labels::LabelDecision`.
+   Bind the peer, publication, generation, one fresh challenge, deadline
+   and all ordered picture rules and field permissions. Require one
+   `Permission` per slot with the same track and version. For 1–16 rows
+   explicitly name each allowed `Field` once in the desired order.
+   An empty field list approves only the picture.
+2. Call `Pending::admit_labels` once. Treat any error as a refusal for
+   the entire page. Each chosen key keeps its own ordered values.
+   `albumartist`, `album_artist` and `album artist` are separate choices.
+   A missing approved key has no values. A withheld key has no entry.
+   Do not choose between spellings, fill gaps or infer an album grant.
+3. Check the exact original key and values against the independent plan.
+   Title and album allow one value each of up to 512 Unicode scalars and
+   2,048 UTF-8 bytes. Other values allow 120 scalars and 480 bytes.
+   Artist, the three album artist spellings, performer, composer and
+   arranger allow 32 credits in total. All other keys are single valued.
+   Blank values, controls and bidirectional formatting marks fail closed.
+4. Call `LabelPage::present` with the same visit and slot. The callback
+   receives the picture document, RGB bytes and separate labels together.
+   Keep the callback short and nonblocking. Stage only for this visit and
+   refuse any mismatch. Clear every pending and visible copy on failure,
+   withdrawal, expiry, replacement or disconnect. To return to ordinary
+   pages withdraw the visit and obtain a fresh ordinary decision.
+
+This local operation supplies no transport, enrollment or listening rights.
+
 ## Serve an approved page
 
 The host must authenticate the peer, check current display authority, enforce
