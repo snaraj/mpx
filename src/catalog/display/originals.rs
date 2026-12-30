@@ -3,7 +3,7 @@
 //! with the exact page, peer, challenge, expiry and row identities. A table
 //! alone, a listener request or prior pairing is never a decision.
 
-use super::{Decision, Pending, Result, StoredPage, Visit, BAD, CHANGED};
+use super::{Decision, Pending, Result, Store, StoredPage, Visit, BAD, CHANGED};
 use crate::catalog::display::{string, values, V};
 
 /// Disc and track flags concern only the additional original spellings.
@@ -142,7 +142,29 @@ impl<'a> Pending<'a> {
         decision: OriginalsDecision,
     ) -> Result<(Visit, OriginalsPage<'a>)> {
         let OriginalsDecision { page, fields } = decision;
-        if !(1..=16).contains(&fields.len()) || fields.len() != self.slots.len() {
+        let projection = Projection::new(&self, &page, fields)?;
+        let (visit, page) = self.admit(page)?;
+        let originals = projection.apply(&visit, page)?;
+        Ok((visit, originals))
+    }
+}
+
+// Validate the dense table before consuming a challenge. Nothing can be
+// projected until admission has produced the actual checked page.
+pub(super) struct Projection<'a> {
+    store: &'a Store<'a>,
+    slots: Vec<usize>,
+    generation: String,
+    fields: Vec<FieldGrant>,
+}
+
+impl<'a> Projection<'a> {
+    pub(super) fn new(
+        pending: &Pending<'a>,
+        page: &Decision,
+        fields: Vec<FieldGrant>,
+    ) -> Result<Self> {
+        if !(1..=16).contains(&fields.len()) || fields.len() != pending.slots.len() {
             return Err(BAD);
         }
         if fields.len() != page.rows.len()
@@ -153,23 +175,33 @@ impl<'a> Pending<'a> {
         {
             return Err(BAD);
         }
-        let store = self.store;
-        let slots = self.slots.clone();
-        let generation = self.peer.generation.clone();
-        // Authenticate the entire ordinary approval before looking up any
-        // additional tag. This consumes the challenge and retains the
-        // original monotonic deadline, wall clock and withdrawal latch.
-        let (visit, mut page) = self.admit(page)?;
-        let index = store.publication.engine.selected_index(&generation)?;
-        let mut extra = Vec::with_capacity(fields.len());
-        for (i, (slot, grant)) in slots.into_iter().zip(fields).enumerate() {
+        Ok(Self {
+            store: pending.store,
+            slots: pending.slots.clone(),
+            generation: pending.peer.generation.clone(),
+            fields,
+        })
+    }
+
+    pub(super) fn apply(
+        self,
+        visit: &Visit,
+        mut page: StoredPage<'a>,
+    ) -> Result<OriginalsPage<'a>> {
+        let index = self
+            .store
+            .publication
+            .engine
+            .selected_index(&self.generation)?;
+        let mut extra = Vec::with_capacity(self.fields.len());
+        for (i, (slot, grant)) in self.slots.into_iter().zip(self.fields).enumerate() {
             let permit = grant.permit;
             if !permit.disc && !permit.track && !permit.catalog_number && !permit.media {
                 extra.push(None);
                 continue;
             }
-            drop(page.page.checked(&visit)?);
-            let approved = &store.rows[slot];
+            drop(page.page.checked(visit)?);
+            let approved = &self.store.rows[slot];
             let entry = index.raw(index.entry(&approved.track)?)?;
             let data = entry.get("data").ok_or(BAD)?;
             if string(data, "id")? != approved.track || string(data, "version")? != approved.version
@@ -183,12 +215,43 @@ impl<'a> Pending<'a> {
             fill(&mut page.page.tiles[i].document, tags, permit)?;
             extra.push(originals(tags, permit)?);
         }
-        drop(page.page.checked(&visit)?);
-        Ok((visit, OriginalsPage { page, extra }))
+        drop(page.page.checked(visit)?);
+        Ok(OriginalsPage { page, extra })
+    }
+}
+
+impl Extra {
+    fn borrowed(&self) -> Originals<'_> {
+        Originals {
+            catalog_number: self.catalog_number.as_deref(),
+            media: self.media.as_deref(),
+        }
     }
 }
 
 impl OriginalsPage<'_> {
+    // No partially validated row. An approved picture requires the exact
+    // verified bytes, even when this row has no album nomination.
+    pub(super) fn present(
+        &mut self,
+        visit: &Visit,
+        slot: usize,
+        commit: impl FnOnce(&str, Option<&[u8]>, Option<Originals<'_>>) -> bool,
+    ) -> Result<()> {
+        let expected = self.page.page.tiles.get(slot).ok_or(BAD)?.art.is_some();
+        let extra = self
+            .extra
+            .get(slot)
+            .ok_or(BAD)?
+            .as_ref()
+            .map(Extra::borrowed);
+        let mut accepted = false;
+        self.page.present(visit, slot, |document, pixels| {
+            accepted = expected == pixels.is_some() && commit(document, pixels, extra);
+        })?;
+        accepted.then_some(()).ok_or(CHANGED)
+    }
+
     pub fn metadata(
         &mut self,
         visit: &Visit,
@@ -208,10 +271,7 @@ impl OriginalsPage<'_> {
     ) -> Result<()> {
         let entry = self.extra.get(slot).and_then(Option::as_ref).ok_or(BAD)?;
         let _active = self.page.page.checked(visit)?;
-        commit(Originals {
-            catalog_number: entry.catalog_number.as_deref(),
-            media: entry.media.as_deref(),
-        });
+        commit(entry.borrowed());
         Ok(())
     }
 

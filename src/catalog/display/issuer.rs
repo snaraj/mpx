@@ -4,6 +4,9 @@
 #[path = "album.rs"]
 pub mod album;
 
+#[path = "gallery.rs"]
+pub mod gallery;
+
 #[path = "originals.rs"]
 pub mod originals;
 

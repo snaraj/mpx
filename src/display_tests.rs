@@ -2633,3 +2633,289 @@ fn withdrawn_display_ignores_later_catalog_outages() {
     assert_eq!(current.metadata(&live, 0, |_| panic!()), Err(storage::CHANGED));
     assert_eq!(page.metadata(&visit, 0, |_| panic!()), Err(storage::CHANGED));
 }
+
+mod gallery {
+    use super::*;
+    use display::issuer::{
+        album::Member,
+        gallery::{Association, GalleryDecision, Nomination},
+        originals::{FieldGrant, Fields},
+    };
+
+    fn trial(count: usize, check: impl FnOnce(AlbumTrial<'_>)) {
+        let mut tags = Vec::new();
+        for row in 1..=count {
+            tags.extend([
+                (row, "catalog number=CT-010"),
+                (row, "media=قرص"),
+                (row, "discnumber="),
+                (row, "disc=01"),
+            ]);
+        }
+        // The last recording genuinely lacks a front.
+        album_trial(count, count, &tags, None, check);
+    }
+
+    fn request<'a>(
+        t: &'a AlbumTrial<'_>,
+        issuer: &mut Issuer,
+    ) -> (Pending<'a>, display::Withdrawal, GalleryDecision) {
+        let (pending, stop, album) = t.request(issuer, &[2, 0, 1], vec![group(7, 1)]);
+        let fields = album
+            .page
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| FieldGrant {
+                track: row.track.clone(),
+                version: row.version.clone(),
+                permit: Fields {
+                    disc: i == 0,
+                    catalog_number: i == 1,
+                    media: i == 2,
+                    ..Fields::default()
+                },
+            })
+            .collect();
+        let descriptors = t.store.descriptors();
+        let association = if descriptors.len() <= 16 {
+            Association::Albums(album.groups)
+        } else {
+            Association::Edition {
+                records: descriptors
+                    .iter()
+                    .rev()
+                    .map(|row| Member {
+                        track: row.track.clone(),
+                        version: row.version.clone(),
+                        cover: row.artwork.as_ref().map(|a| (a.origin, a.source.clone())),
+                    })
+                    .collect(),
+                representative: 1,
+            }
+        };
+        (
+            pending,
+            stop,
+            GalleryDecision {
+                page: album.page,
+                fields,
+                association,
+            },
+        )
+    }
+
+    #[test]
+    fn one_decision_binds_order_pixels_nomination_and_permitted_labels() {
+        for count in [3, 22] {
+            trial(count, |t| {
+                fs::rename(&t.files.media, t.files.root.join("offline")).unwrap();
+                fs::rename(t.files.state.join("art"), t.files.root.join("images")).unwrap();
+                let mut issuer = Issuer::default();
+                let (p, _, d) = request(&t, &mut issuer);
+                let mut page = p.admit_gallery(d).unwrap();
+                let key = page.visit().clone();
+                let mut calls = 0;
+                for _ in 0..2 {
+                    for (i, slot) in [2, 0, 1].into_iter().enumerate() {
+                        page.present(&key, i, |row| {
+                            assert!(row.visit == &key);
+                            assert_eq!(row.slot, i);
+                            let doc = json::parse(row.document).unwrap();
+                            let expected = &t.store.descriptors()[slot];
+                            assert_eq!(text(&doc, "track"), expected.track);
+                            assert_eq!(text(&doc, "version"), expected.version);
+                            assert_eq!(
+                                doc.get("discNumber").unwrap().as_str(),
+                                (i == 0).then_some("01")
+                            );
+                            assert_eq!(
+                                row.pixels,
+                                expected.artwork.as_ref().map(|_| &[12, 34, 56][..])
+                            );
+                            assert_eq!(doc.get("art") == Some(&V::Null), row.pixels.is_none());
+                            let proof = if count == 3 {
+                                Nomination::Mask(7)
+                            } else {
+                                Nomination::Members(count)
+                            };
+                            assert_eq!(row.nomination, (i == 1).then_some(proof));
+                            assert_eq!(row.originals.is_some(), i != 0);
+                            if let Some(extra) = row.originals {
+                                assert_eq!(extra.catalog_number, (i == 1).then_some("CT-010"));
+                                assert_eq!(extra.media, (i == 2).then_some("قرص"));
+                            }
+                            calls += 1;
+                            true
+                        })
+                        .unwrap();
+                    }
+                }
+                assert_eq!(calls, 6);
+            });
+        }
+    }
+
+    #[test]
+    fn field_table_and_page_cannot_be_substituted() {
+        for count in [3, 22] {
+            trial(count, |t| {
+                let mut issuer = Issuer::default();
+                for fault in 0..11 {
+                    let (pending, stop, mut d) = request(&t, &mut issuer);
+                    match fault {
+                        0 => d.fields.swap(0, 2),
+                        1 => d.fields[1].version = "0".repeat(64),
+                        2 => {
+                            d.fields.pop();
+                        }
+                        3 => d.fields.push(d.fields[1].clone()),
+                        4 => d.page.peer.device.push('x'),
+                        5 => d.page.peer.generation = "0".repeat(64),
+                        6 => d.page.expires = SystemTime::UNIX_EPOCH,
+                        7 => d.page.rows[1].artwork.as_mut().unwrap().source = "0".repeat(64),
+                        8 => {
+                            d.page.rows.swap(0, 2);
+                            d.fields.swap(0, 2);
+                        }
+                        9 => stop.withdraw(),
+                        _ => d.page.peer.publication = "0".repeat(64),
+                    }
+                    assert!(pending.admit_gallery(d).is_err(), "fault {fault}");
+                }
+                let (_, _, old) = request(&t, &mut issuer);
+                let (next, _, _) = request(&t, &mut issuer);
+                assert!(next.admit_gallery(old).is_err(), "challenge replay");
+            });
+        }
+    }
+
+    #[test]
+    fn membership_proof_cannot_be_replaced_by_a_count_or_mask() {
+        trial(22, |t| {
+            let mut issuer = Issuer::default();
+            for fault in 0..4 {
+                let (p, _, mut d) = request(&t, &mut issuer);
+                let Association::Edition {
+                    ref mut records, ..
+                } = d.association
+                else {
+                    panic!()
+                };
+                // The last recording in the catalog is hidden from this
+                // visible page. Same count and same visible rows in 0..3.
+                match fault {
+                    0 => records[0].version = "0".repeat(64),
+                    1 => records[0].cover = Some((Origin::Embedded, sha256(PNG))),
+                    2 => records[0] = records[1].clone(),
+                    _ => {
+                        records.pop();
+                    }
+                }
+                assert!(p.admit_gallery(d).is_err(), "roster fault {fault}");
+            }
+            let (p, _, mut d) = request(&t, &mut issuer);
+            d.association = Association::Albums(vec![group(7, 1)]);
+            let mut page = p.admit_gallery(d).unwrap();
+            let key = page.visit().clone();
+            page.present(&key, 1, |row| {
+                assert!(row.pixels.is_some() && row.nomination.is_none());
+                true
+            })
+            .unwrap();
+        });
+        trial(3, |t| {
+            let mut issuer = Issuer::default();
+            let (p, _, mut d) = request(&t, &mut issuer);
+            d.association = Association::Albums(vec![group(7, 1), group(4, 2)]);
+            assert!(p.admit_gallery(d).is_err(), "overlapping masks");
+        });
+    }
+
+    #[test]
+    fn narrowed_rows_and_missing_fields_do_not_borrow_authority() {
+        album_trial(3, 3, &[], FRONT, |t| {
+            let mut issuer = Issuer::default();
+            for recordings_only in [false, true] {
+                let (p, _, mut d) = request(&t, &mut issuer);
+                if recordings_only {
+                    d.association = Association::Recordings;
+                } else {
+                    d.page.rows[0].artwork = None;
+                }
+                let mut page = p.admit_gallery(d).unwrap();
+                let key = page.visit().clone();
+                for i in [1, 0] {
+                    page.present(&key, i, |row| {
+                        assert_eq!(row.pixels.is_some(), recordings_only || i == 1);
+                        assert!(row.nomination.is_none());
+                        if i == 1 {
+                            let extra = row.originals.unwrap();
+                            assert!(extra.catalog_number.is_none() && extra.media.is_none());
+                        } else {
+                            assert!(row.originals.is_none());
+                        }
+                        true
+                    })
+                    .unwrap();
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn ambiguous_requested_alias_refuses_the_entire_page() {
+        album_trial(3, 3, &[(3, "disc=1")], FRONT, |t| {
+            let mut issuer = Issuer::default();
+            let (p, _, mut d) = request(&t, &mut issuer);
+            d.association = Association::Recordings;
+            assert!(p.admit_gallery(d).is_err());
+        });
+    }
+
+    #[test]
+    fn replacement_fences_stale_work_and_failure_retires_current_page() {
+        for count in [3, 22] {
+            trial(count, |t| {
+                let mut issuer = Issuer::default();
+                let (p, _, d) = request(&t, &mut issuer);
+                let mut old = p.admit_gallery(d).unwrap();
+                let stale = old.visit().clone();
+                old.present(&stale, 1, |_| true).unwrap();
+                for stop_reason in 0..4 {
+                    let (p, stop, d) = request(&t, &mut issuer);
+                    let mut page = p.admit_gallery(d).unwrap();
+                    let live = page.visit().clone();
+                    assert!(old.present(&stale, 1, |_| panic!()).is_err());
+                    assert!(page.present(&stale, 1, |_| panic!()).is_err());
+                    page.present(&live, 1, |_| true).unwrap();
+                    match stop_reason {
+                        0 => assert!(page.present(&live, 1, |_| false).is_err()),
+                        1 => assert!(page.present(&live, usize::MAX, |_| panic!()).is_err()),
+                        2 => stop.withdraw(),
+                        _ => drop(std::mem::take(&mut issuer)),
+                    }
+                    assert!(page
+                        .present(&live, 1, |_| panic!("retired commit"))
+                        .is_err());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn warm_page_cannot_revive_after_publication_loss() {
+        trial(3, |t| {
+            let mut issuer = Issuer::default();
+            let (p, _, d) = request(&t, &mut issuer);
+            let mut page = p.admit_gallery(d).unwrap();
+            let live = page.visit().clone();
+            page.present(&live, 1, |_| true).unwrap();
+            let detached = t.files.root.join("detached");
+            fs::rename(&t.files.state, &detached).unwrap();
+            assert!(page.present(&live, 1, |_| panic!()).is_err());
+            fs::rename(&detached, &t.files.state).unwrap();
+            assert!(page.present(&live, 1, |_| panic!()).is_err());
+        });
+    }
+}
